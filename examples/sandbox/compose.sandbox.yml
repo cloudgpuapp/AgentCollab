@@ -31,3 +31,6 @@ services:
   payments-mock:                                   # canned answers for an API you do not own
     image: wiremock/wiremock:3
     volumes: ["./sandbox/wiremock:/home/wiremock"]
+  # cloud:                                         # AWS emulated locally (S3, SQS, DynamoDB…): give the app
+  #   image: ministackorg/ministack                #   AWS_ENDPOINT_URL=http://cloud:4566
+  #   ports: ["127.0.0.1::4566"]
