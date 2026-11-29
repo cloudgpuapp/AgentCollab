@@ -22,6 +22,7 @@ class FakeAtlassian:
         self.pages: dict[str, dict] = {}
         self.spaces = {"ENG": "9001"}
         self.issue_types = {"Task", "Story", "Epic", "Bug"}
+        self.labels_on_create_screen = True
         # workflow: from a status category, the transitions offered: (id, target category)
         self.workflow = {"new": [("11", "indeterminate"), ("31", "done")],
                          "indeterminate": [("21", "new"), ("31", "done")],
@@ -123,6 +124,9 @@ class FakeAtlassian:
             if f["issuetype"]["name"] not in self.issue_types:
                 return httpx.Response(400, json={"errorMessages": [], "errors": {
                     "issuetype": "Specify a valid issue type"}})
+            if f.get("labels") and not self.labels_on_create_screen:
+                return httpx.Response(400, json={"errorMessages": [], "errors": {
+                    "labels": "Field 'labels' cannot be set. It is not on the appropriate screen, or unknown."}})
             key = self.add_issue(f["summary"], f.get("description") or "", f["issuetype"]["name"],
                                  f.get("labels") or [], f["project"]["key"])
             if self.lose_next_create:

@@ -1426,6 +1426,10 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         t = store.require_task(tid)
         if body.purpose not in ("work", "review"):
             raise StoreError("purpose must be work or review")
+        working = {t["claimed_by"]} | {c["claimed_by"] for c in store.list_tasks(parent_id=tid)
+                                       if c["kind"] in ("fix", "review") and c["status"] == "claimed"}
+        if me["kind"] != "human" and me["name"] not in working:
+            raise HTTPException(403, f"only the agents working on task {tid} record its sandbox runs")
         run = store.add_sandbox_run(tid, me["name"], body.status, body.command, body.services, body.output,
                                     body.logs, body.commit_sha, body.duration, body.purpose)
         await log(me["name"], "sandbox.run", f"task:{tid}", {"status": body.status, "services": body.services})

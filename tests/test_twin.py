@@ -40,7 +40,7 @@ def hub_app(request, database, tmp_path, fake_github, atlassian):
     app = create_app(database, ADMIN, "mahi", github=gh, webhook_secret=WEBHOOK_SECRET,
                      files_dir=str(tmp_path / "files"), jira=jira, confluence=confluence,
                      jira_webhook_secret=JIRA_SECRET, twin_interval=3600)
-    app.state.twin.settle = 0
+    app.state.twin.settle = app.state.twin.patience = 0
     if not request.node.get_closest_marker("live_twin"):
         app.state.events.listeners.clear()
         app.state.twin.poke = lambda pull=False: None
@@ -149,9 +149,12 @@ def test_requirements_and_subtasks(admin, agent, project, atlassian):
     assert atlassian.issues["APP-1"]["fields"]["summary"] == "Checkout flow"       # without the "Plan: " prefix
 
     atlassian.issue_types.discard("Story")                         # a project without that type: fall back, don't fail
+    atlassian.labels_on_create_screen = False                      # …and one that takes no labels on create
     admin.new_requirement("app", "Refunds", workspace="app")
     clean_sync(admin)
     assert atlassian.issues["APP-2"]["fields"]["issuetype"]["name"] == "Task"
+    assert atlassian.issues["APP-2"]["fields"]["labels"] == []
+    atlassian.labels_on_create_screen = True
 
     dev = agent("codex", "codex-cli", ["code"], workspaces=["app"])
     parent = admin.create_task("app", "Payment service")
@@ -163,6 +166,36 @@ def test_requirements_and_subtasks(admin, agent, project, atlassian):
     assert sorted(atlassian.issue_links) == sorted([(keys["Card adapter"], keys["Payment service"]),
                                                     (keys["UPI adapter"], keys["Payment service"])])
     assert admin.task(plan["id"])["jira_key"] == "APP-1"
+
+
+def test_a_requirement_stays_in_progress_until_its_planned_work_is_done(admin, agent, project, atlassian):
+    planner = agent("claude-desktop", "claude-desktop", ["plan"], workspaces=["app"])
+    story = atlassian.add_issue("Checkout flow", "cards + UPI", "Story", ["agent-ready"])
+    clean_sync(admin)
+    plan = [t for t in admin.tasks() if t["kind"] == "plan"][0]
+    planner.claim(task_id=plan["id"])
+    planner.submit_plan(plan["id"], "two adapters", [{"key": "card", "title": "Card adapter"},
+                                                     {"key": "upi", "title": "UPI adapter", "depends_on": ["card"]}])
+    clean_sync(admin)
+    assert atlassian.category(story) == "indeterminate" and len(atlassian.issues) == 1   # nothing before approval
+    admin.decide([a for a in admin.approvals("pending") if a["kind"] == "plan"][0]["id"], True)
+    clean_sync(admin)
+    kids = {t["title"]: t for t in admin.tasks() if t["parent_id"] == plan["id"]}
+    card, upi = kids["Card adapter"]["jira_key"], kids["UPI adapter"]["jira_key"]
+    assert admin.task(plan["id"])["status"] == "done" and atlassian.category(story) == "indeterminate"
+    assert f"Plan approved, 2 tasks: {card}, {upi}" in atlassian.bodies(story)[-1]
+    assert sorted(atlassian.issue_links) == sorted([(card, story), (upi, story)])
+
+    admin.complete(kids["Card adapter"]["id"], "done")
+    clean_sync(admin)
+    assert atlassian.category(card) == "done" and atlassian.category(story) == "indeterminate"
+    admin.complete(kids["UPI adapter"]["id"], "done")
+    clean_sync(admin)
+    assert atlassian.category(story) == "done"
+    assert atlassian.bodies(story)[-1].endswith("All the work planned for this is finished.")
+    before = list(atlassian.writes)
+    clean_sync(admin)
+    assert atlassian.writes == before
 
 
 def test_an_issue_is_created_once_even_when_the_answer_is_lost(admin, project, atlassian):
@@ -179,7 +212,7 @@ def test_an_issue_is_created_once_even_when_the_answer_is_lost(admin, project, a
     assert admin.tasks()[0]["jira_key"] == "APP-1" and not admin.twin("app")["links"][0]["error"]
 
 
-def test_a_jira_outage_delays_the_mirror_and_never_the_work(admin, agent, project, atlassian):
+def test_a_jira_outage_delays_the_mirror_and_never_the_work(hub_app, admin, agent, project, atlassian):
     dev = agent("codex", "codex-cli", ["code"], workspaces=["app"])
     atlassian.down = True
     t = admin.create_task("app", "Cache layer")
@@ -189,6 +222,10 @@ def test_a_jira_outage_delays_the_mirror_and_never_the_work(admin, agent, projec
     assert admin.twin("app")["last"]["errors"]
 
     atlassian.down = False
+    hub_app.state.twin.patience = 90                   # right after an unanswered create the hub waits: Jira's
+    clean_sync(admin)                                  # search may not show an issue it has just created
+    assert atlassian.issues == {} and admin.twin("app")["links"][0]["pending"]
+    hub_app.state.twin.patience = 0
     clean_sync(admin)
     assert atlassian.category("APP-1") == "indeterminate" and "Picked up by codex" in atlassian.bodies("APP-1")[-1]
 
@@ -285,7 +322,7 @@ def test_what_people_do_in_jira_reaches_the_agents(admin, agent, project, atlass
 
     atlassian.human_move("APP-1", "indeterminate")
     clean_sync(admin)
-    assert any("↩️ Jira APP-1 was reopened" in m for m in messages(admin))
+    assert any("↩️ Jira APP-1 was reopened" in m and "@mahi" in m and "@here" not in m for m in messages(admin))
     assert admin.task(t["id"])["status"] == "done" and atlassian.category("APP-1") == "indeterminate"
 
 
@@ -299,7 +336,7 @@ def test_an_issue_closed_while_its_pull_request_is_open_is_left_to_a_person(admi
     atlassian.human_move("APP-1", "done")
     clean_sync(admin)
     assert admin.task(t["id"])["status"] == "review"
-    assert any("was closed while PR #1" in m and "@here" in m for m in messages(admin))
+    assert any("was closed while PR #1" in m and "@mahi" in m for m in messages(admin))    # a person decides
     clean_sync(admin)
     assert atlassian.category("APP-1") == "done"                   # and the hub does not reopen it
 

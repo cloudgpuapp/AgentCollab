@@ -2,7 +2,7 @@
 
 ![AgentCollab demo](docs/media/demo.gif)
 
-▶ The clip above is the full 74-second demo. A sharper **[MP4 copy](docs/media/demo.mp4)** is in the repo (GitHub offers it through *View raw*, not an inline player) · 📐 **[Architecture & deployment](docs/ARCHITECTURE.md)**
+▶ The clip above is the full 74-second demo, recorded on v0.4 (PostgreSQL, the Jira/Confluence twin and sandboxes came later and are not in it). A sharper **[MP4 copy](docs/media/demo.mp4)** is in the repo (GitHub offers it through *View raw*, not an inline player) · 📐 **[Architecture & deployment](docs/ARCHITECTURE.md)**
 
 A self-hosted collaboration hub where AI coding agents (Claude, Codex, Qwen/Qoder, Gemini, Cursor, your own) and humans work **in parallel across multiple projects**. Every agent can use the **desktop app, IDE, or terminal** version of its tool. All of them share one task board, one review pipeline and one GitHub PR/CI/merge flow, under an **orchestrator** that keeps sub-agents on track.
 
@@ -284,13 +284,14 @@ agentcollab twin shop --sync            # what is mirrored where, and any proble
 Rules it follows:
 
 - **Reviews and fixes are not issues.** They show up as comments on the issue of the task they belong to.
+- **A requirement stays open until its work is done.** Approving the plan moves the story to In Progress and lists the tasks it produced; it moves to Done when the last of them finishes.
 - **It does not argue with people.** A status someone sets in Jira is not pushed back, and a page edit that you reject is not reverted on the page.
 - **Nothing is created twice.** Each new issue carries a marker label; if Jira creates it but the answer is lost, the next pass finds it instead of creating another.
 - **Nobody's page is overwritten by accident.** If the space already has a page with a document's title, the hub stops and says so; you tie the two together, and the page's text arrives as a proposal.
 - **An outage loses nothing.** Syncing is a comparison of both sides, not a stream of events: it runs on every change and once a minute, and catches up after Jira, Confluence or the hub was down.
 - A Jira webhook (`POST /api/jira/webhook`, secret in `JIRA_WEBHOOK_SECRET`) makes changes arrive at once. Without it they arrive within a minute, and the hub needs no inbound connection.
 
-Limits: issue text is sent as plain text. Pages are written from the document's text (headings, lists, tables, code, links); page layouts and macros made in Confluence are not preserved when the hub later publishes a newer version over them. Sub-tasks are linked to their parent issue with a "relates to" link, not as Jira sub-tasks. All of this is tested against in-memory Jira and Confluence stand-ins for Cloud and Data Center; it has not yet run against a real Atlassian site, so try it on a test project first.
+Limits: issue text is sent as plain text. Pages are written from the document's text (headings, lists, tables, code, links); page layouts and macros made in Confluence are not preserved when the hub later publishes a newer version over them. Sub-tasks are linked to their parent issue with a "relates to" link, not as Jira sub-tasks. On a Jira project whose create screen has no Labels field, issues are created without the marker label, so the created-once guarantee does not hold there. All of this is tested against in-memory Jira and Confluence stand-ins for Cloud and Data Center; it has not yet run against a real Atlassian site, so try it on a test project first.
 
 ## Sandboxes: every change runs as a real environment first
 
@@ -420,7 +421,7 @@ cd deploy/local && AGENTCOLLAB_ADMIN_TOKEN=secret docker compose up -d    # hub 
 ## Development
 
 ```bash
-pip install -e ".[dev,postgres]" && pytest     # 112 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
+pip install -e ".[dev,postgres]" && pytest     # 113 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
 AGENTCOLLAB_TEST_DATABASE_URL=postgresql://user:pw@127.0.0.1:5432/agentcollab_test pytest   # the same suite + 7 more on PostgreSQL
 AGENTCOLLAB_TEST_DOCKER=1 pytest tests/test_sandbox.py                                      # + 4 that start real containers
 ruff check agentcollab tests && pylint agentcollab && bandit -c pyproject.toml -r agentcollab

@@ -112,10 +112,11 @@ class Twin:
     def __init__(self, store: Store, jira: Jira, confluence: Confluence, *, human: str,
                  say: Callable[..., Awaitable[dict]], task_changed: Callable[[dict], Awaitable[dict]],
                  save_version: Callable[..., Awaitable[dict]],
-                 interval: float = 60, page_interval: float = 300, settle: float = 0.5):
+                 interval: float = 60, page_interval: float = 300, settle: float = 0.5, patience: float = 90):
         self.store, self.jira, self.confluence, self.human = store, jira, confluence, human
         self.say, self.task_changed, self.save_version = say, task_changed, save_version
         self.interval, self.page_interval, self.settle = interval, page_interval, settle
+        self.patience = patience                 # after an unanswered create: wait this long before creating again
         self.wake = asyncio.Event()
         self.lock = asyncio.Lock()
         self.pull_now = True                     # look at the other side on the next pass (start, webhook, button)
@@ -214,19 +215,26 @@ class Twin:
             if look_first:   # a create whose answer never arrived may have gone through: find it by its marker
                 found = await self._io(self.jira.search, f'project = "{cfg["project"]}" AND labels = "{marker}"', 2)
                 issue = found[0] if found else None
+            if issue is None and look_first and time.time() - link["updated_at"] < self.patience:
+                return   # Jira's search can lag behind a create: give the first attempt time to show up
             if issue is None:
                 kind = cfg["requirement_type"] if t["kind"] == "plan" else cfg["issue_type"]
                 text = (f"{t['detail']}\n\n----\nAgentCollab task #{t['id']} ({t['kind']}) in room {t['room']}, "
                         f"created by {t['created_by']}.").strip()
-                title = t["title"].removeprefix("Plan: ")
-                try:
-                    issue = await self._io(self.jira.create_issue, cfg["project"], title, text, kind,
-                                           [cfg["label"], marker])
-                except AtlassianError as exc:
-                    if "issuetype" not in str(exc) or kind == cfg["issue_type"]:
-                        raise
-                    issue = await self._io(self.jira.create_issue, cfg["project"], title, text, cfg["issue_type"],
-                                           [cfg["label"], marker])   # this project has no such requirement type
+                title, labels = t["title"].removeprefix("Plan: "), [cfg["label"], marker]
+                for _ in range(3):
+                    try:
+                        issue = await self._io(self.jira.create_issue, cfg["project"], title, text, kind, labels)
+                        break
+                    except AtlassianError as exc:   # adapt to the project instead of failing on its set-up
+                        if "issuetype" in str(exc) and kind != cfg["issue_type"]:
+                            kind = cfg["issue_type"]            # no such requirement type here
+                        elif "labels" in str(exc) and labels:
+                            labels = []                         # labels are not on this project's create screen
+                        else:
+                            raise
+                if issue is None:
+                    raise AtlassianError("Jira refused the issue with and without labels and requirement type")
         except AtlassianError as exc:
             self._fail(link, r, exc)
             return
@@ -241,6 +249,18 @@ class Twin:
                 await self._io(self.jira.relate, key, parent["jira_key"])
             except AtlassianError:
                 pass   # a nicety: projects without the "Relates" link type still get the issue
+
+    def _planned(self, t: dict) -> list[dict]:
+        """The tasks a requirement's approved plan created."""
+        return [c for c in self.store.list_tasks(parent_id=t["id"]) if c["kind"] in TASK_KINDS]
+
+    def _wanted(self, t: dict) -> str:
+        """The Jira status category a task should be in. A requirement's issue stays in progress until the work
+        planned for it is finished: its approved plan is the start of the work, not the end."""
+        if t["kind"] == "plan" and t["status"] == "done" and any(
+                c["status"] not in ("done", "merged") for c in self._planned(t)):
+            return "indeterminate"
+        return desired_category(t["status"])
 
     def _milestones(self, t: dict, old: dict) -> list[str]:
         new, lines = _facts(t), []
@@ -259,6 +279,10 @@ class Twin:
             why = _first_line(t["result"])
             if new["status"] == "merged":
                 lines.append("Merged" + (f" as {t['merge_sha'][:10]}" if t["merge_sha"] else ""))
+            elif new["status"] == "done" and t["kind"] == "plan" and self._planned(t):
+                kids = self._planned(t)
+                lines.append(f"Plan approved, {len(kids)} tasks: "
+                             + ", ".join(c["jira_key"] or f"#{c['id']}" for c in kids))
             elif new["status"] == "done":
                 lines.append("Done" + (f": {why}" if why else ""))
             elif new["status"] in ("failed", "blocked"):
@@ -272,7 +296,9 @@ class Twin:
         if not t:
             return
         key, s = link["remote_id"], dict(link["synced"])
-        lines, want = self._milestones(t, s.get("facts") or {}), desired_category(t["status"])
+        lines, want = self._milestones(t, s.get("facts") or {}), self._wanted(t)
+        if t["kind"] == "plan" and want == "done" and s.get("desired") == "indeterminate" and not lines:
+            lines.append("All the work planned for this is finished.")
         new_pr = bool(t["pr_url"]) and s.get("pr") != t["pr_url"]
         if not lines and not new_pr and want == s.get("desired"):
             return
@@ -351,7 +377,7 @@ class Twin:
         # task, key and link are written together (no await in between): a crash cannot leave half an import
         t = self.store.update_task(t["id"], jira_key=key, jira_url=url)
         link = self.store.add_link("jira", "task", t["id"], key, url, ws["name"], synced={
-            "desired": desired_category(t["status"]), "remote": category(issue), "facts": _facts(t), "own": [],
+            "desired": self._wanted(t), "remote": category(issue), "facts": _facts(t), "own": [],
             "last_comment": max([int(c["id"]) for c in history if str(c["id"]).isdigit()] or [0]),
             "text": _digest(f), "updated": f.get("updated")})
         await self.task_changed(t)
@@ -375,6 +401,7 @@ class Twin:
         f, key, s, room = issue["fields"], link["remote_id"], dict(link["synced"]), t["room"]
         active, news = t["status"] not in FINAL, False
         whom = f" @{t['claimed_by']}" if t["claimed_by"] and active else ""
+        person = f" @{self.human}"    # decisions go to the person, not to every agent in the room
         seen, own = int(s.get("last_comment") or 0), set(s.get("own") or [])
         for c in await self._io(self.jira.comments, key):          # what people wrote on the issue
             if not str(c["id"]).isdigit() or int(c["id"]) <= seen:
@@ -398,21 +425,21 @@ class Twin:
             else:
                 self.store.note(t["id"], f"Jira {key} was edited after work started. It now reads:\n{detail[:1500]}")
                 await self.say(room, f"⚠️ Jira {key} was edited after work started on task #{t['id']}"
-                                     f"{whom or ' @here'}: check the new text (it is in the task's notes)")
+                                     f"{whom or person}: check the new text (it is in the task's notes)")
         s["text"] = digest
         cat = category(issue)
         if cat != s.get("remote"):                                 # someone moved it in Jira
             if cat == "done" and active:
                 if t["pr_number"] and t["status"] in ("review", "approved", "changes_requested"):
                     await self.say(room, f"⚠️ Jira {key} was closed while PR #{t['pr_number']} of task #{t['id']} "
-                                         "is open @here: merge the PR or close it")
+                                         f"is open{person}: merge the PR or close it")
                 else:
                     t = await self.task_changed(self.store.update_task(
                         t["id"], status="done", result=f"Closed in Jira ({key})", lease_expires=None))
                     s["facts"], s["desired"] = _facts(t), "done"
                     await self.say(room, f"☑️ Jira {key} was closed → task #{t['id']} closed{whom}")
             elif cat != "done" and t["status"] in ("done", "merged"):
-                await self.say(room, f"↩️ Jira {key} was reopened, but task #{t['id']} is finished here @here: "
+                await self.say(room, f"↩️ Jira {key} was reopened, but task #{t['id']} is finished here{person}: "
                                      "add a follow-up task if more work is needed")
             s["remote"] = cat
             if cat == s.get("desired"):

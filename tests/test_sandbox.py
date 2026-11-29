@@ -163,6 +163,8 @@ def test_a_project_can_require_a_passing_run(admin, agent, fake_github):
     for attempt in (lambda: dev.open_pr(t["id"]), lambda: dev.mr(t["id"], "diff --git a/x b/x\n+1\n")):
         with pytest.raises(HubError, match="no sandbox run yet"):
             attempt()
+    with pytest.raises(HubError, match="403"):
+        reviewer.sandbox_report(t["id"], "passed", "pytest -q")              # not somebody else's task
     dev.sandbox_report(t["id"], "failed", "pytest -q", ["db (running)"], "1 failed", "db-1 | FATAL")
     with pytest.raises(HubError, match="the latest sandbox run failed"):
         dev.open_pr(t["id"])
