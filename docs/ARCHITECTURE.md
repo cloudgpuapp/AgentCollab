@@ -273,7 +273,7 @@ health · token required · session cookie flags · UI served · CSRF refusal ·
 | The whole path on github.com: clone, push, pull request, diff, review comment, merge | run once by hand with `agentcollab pilot` and the stand-in agent (0.8.1), in a private throwaway repository. CI runs the same command against a stand-in GitHub on every push |
 | A real agent CLI (`claude`, `codex`, `qwen`, `gemini`) driven by a worker | not run yet. The flags each is started with come from its documentation (docs/PILOT.md) |
 | A pipeline run in a real Data Factory (linked services, integration runtime, connectors), a real deployment (quota, permissions, network), identity rules | not covered by any sandbox here |
-| Jira and Confluence (Cloud and Data Center) | in-memory stand-ins on SQLite and PostgreSQL; not yet a real Atlassian site |
+| Jira and Confluence (Cloud and Data Center) | in-memory stand-ins on SQLite and PostgreSQL, on every push. On a real Cloud site (Free plan, November 2026) each kind of call the hub makes was made once by hand and the API's answers were read; the stand-ins answer the same way since 0.8.2 and the answers are kept in `tests/samples/`. The hub itself has not run against a real site: `agentcollab pilot --jira-project … --confluence-space …` is that run |
 
 ```bash
 AGENTCOLLAB_URL=https://agents.example.com AGENTCOLLAB_ADMIN_TOKEN=… GITHUB_WEBHOOK_SECRET=… ./deploy/smoke.sh

@@ -2,11 +2,27 @@
 
 import base64
 import json
+import re
+import uuid
 import xml.etree.ElementTree as ET
 
 import httpx
 
 STATUS = {"new": "To Do", "indeterminate": "In Progress", "done": "Done"}
+# the workflow of the Kanban project a new Jira Cloud site starts with: any status from any status
+KANBAN = [("11", "To Do", "new"), ("21", "In Progress", "indeterminate"), ("31", "In Review", "indeterminate"),
+          ("41", "Done", "done")]
+
+
+def as_cloud_stores(storage: str) -> str:
+    """What Confluence Cloud gives back for a page body: not what it was given. It keeps pages in its editor's
+    format and writes the markup afresh (as a real site did in November 2026): a paragraph inside every list
+    item and table cell, attributes on tables, lists and macros, its own spelling of empty elements."""
+    s = re.sub(r"<(li|th|td)>(?!<p>)(.*?)(?=<ul>|<ol>|</\1>)", r"<\1><p>\2</p>", storage, flags=re.S)
+    s = s.replace("<table>", '<table data-layout="default">').replace("<ol>", '<ol start="1">')
+    s = s.replace("<hr/>", "<hr />").replace("<br/>", "<br />")
+    return re.sub(r'<ac:structured-macro ac:name="([\w-]+)">', lambda m: (
+        f'<ac:structured-macro ac:name="{m.group(1)}" ac:schema-version="1" ac:macro-id="{uuid.uuid4()}">'), s)
 
 
 class FakeAtlassian:
@@ -27,11 +43,13 @@ class FakeAtlassian:
         self.workflow = {"new": [("11", "indeterminate"), ("31", "done")],
                          "indeterminate": [("21", "new"), ("31", "done")],
                          "done": [("11", "indeterminate")]}
+        self.statuses: list[tuple[str, str, str]] = []   # set to KANBAN: named statuses, each reachable from all
         self.n = self.tick = 0
         self.cid, self.pid = 100, 5000
         self.down = False                 # every request answers 503
         self.lose_next_create = False     # the issue is created, but the answer never arrives
         self.edit_before_next_put = None  # (page id, storage, who): someone saves the page just before the hub does
+        self.no_user_lookup = False       # Cloud: the account may not look up who an account id is
         self.writes: list[tuple[str, str]] = []
         self.auth_failures = 0
 
@@ -58,9 +76,12 @@ class FakeAtlassian:
         self._touch(key)
         return str(self.cid)
 
-    def human_move(self, key: str, status: str) -> None:
-        self.issues[key]["fields"]["status"] = {"name": STATUS[status], "statusCategory": {"key": status}}
+    def human_move(self, key: str, status: str, name: str | None = None) -> None:
+        self.issues[key]["fields"]["status"] = {"name": name or STATUS[status], "statusCategory": {"key": status}}
         self._touch(key)
+
+    def status(self, key: str) -> str:
+        return self.issues[key]["fields"]["status"]["name"]
 
     def human_edit(self, key: str, summary: str | None = None, description: str | None = None) -> None:
         f = self.issues[key]["fields"]
@@ -86,9 +107,9 @@ class FakeAtlassian:
 
     # ----- the HTTP side -----
     def _page_json(self, p: dict) -> dict:
-        if self.cloud:
+        if self.cloud:       # a version names its author by account id only
             return {"id": p["id"], "title": p["title"], "spaceId": self.spaces[p["space"]], "parentId": p["parent"],
-                    "version": {"number": p["version"], "message": p["message"], "authorId": "abc"},
+                    "version": {"number": p["version"], "message": p["message"], "authorId": "id-of-" + p["by"]},
                     "body": {"storage": {"value": p["storage"], "representation": "storage"}},
                     "_links": {"webui": f"/spaces/{p['space']}/pages/{p['id']}/x",
                                "base": "https://acme.atlassian.net/wiki"}}
@@ -113,6 +134,11 @@ class FakeAtlassian:
             return self._jira(m, path[len("/rest/api/2/"):], q, body)
         if self.cloud and path.startswith("/wiki/api/v2/"):
             return self._confluence_v2(m, path[len("/wiki/api/v2/"):], q, body)
+        if self.cloud and path == "/wiki/rest/api/user" and m == "GET":
+            if self.no_user_lookup:
+                return httpx.Response(403, json={"message": "The user lookup is not permitted"})
+            name = q.get("accountId", "").removeprefix("id-of-")
+            return httpx.Response(200, json={"accountId": q.get("accountId"), "displayName": name, "publicName": name})
         if not self.cloud and path.startswith("/rest/api/content"):
             return self._confluence_v1(m, path[len("/rest/api/content"):].strip("/"), q, body)
         return httpx.Response(404, json={"errorMessages": [f"fake: no route {m} {path}"]})
@@ -156,6 +182,16 @@ class FakeAtlassian:
             issue, rest = self.issues[key], "/".join(parts[2:])
             if rest == "" and m == "GET":
                 return httpx.Response(200, json=issue)
+            if rest == "transitions" and m == "GET" and self.statuses:
+                return httpx.Response(200, json={"transitions": [
+                    {"id": i, "name": name, "to": {"name": name, "statusCategory": {"key": c}}, "hasScreen": False}
+                    for i, name, c in self.statuses]})
+            if rest == "transitions" and m == "POST" and self.statuses:
+                step = next((x for x in self.statuses if x[0] == body["transition"]["id"]), None)
+                if not step:
+                    return httpx.Response(400, json={"errorMessages": ["Transition is not valid"]})
+                self.human_move(key, step[2], step[1])
+                return httpx.Response(204)
             if rest == "transitions" and m == "GET":
                 steps = self.workflow.get(self.category(key), [])
                 return httpx.Response(200, json={"transitions": [
@@ -198,6 +234,8 @@ class FakeAtlassian:
             ET.fromstring(f"<r xmlns:ac='a' xmlns:ri='r'>{storage}</r>")   # noqa: S314 (refuse malformed storage)
         except ET.ParseError as exc:
             return httpx.Response(400, json={"message": f"Error parsing xhtml: {exc}"})
+        if self.cloud:
+            storage = as_cloud_stores(storage)
         if page_id is None:
             if any(p["title"] == title and p["space"] == space for p in self.pages.values()):
                 return httpx.Response(400, json={"message": "A page with this title already exists"})

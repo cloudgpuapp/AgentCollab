@@ -1,0 +1,37 @@
+h1. Heading one
+
+h2. Heading two
+
+A paragraph with *bold text*, _italic text_, {{inline code}}, a [named link|https://github.com/mahi80/AgentCollab] and a bare link [https://example.com/path?a=1&b=2|https://example.com/path?a=1&b=2|smart-link].
+
+Specials in plain text: {braces} and [brackets] and a_snake_case_name and 2 * 3 * 4 and -dashes- and a|pipe and back\slash.
+
+Specials in code: {{__init__.py}}, {{{name}}}, {{a*b*c}}, {{arr[0]}}, {{x | y}}, {{-q-}}.
+
+* first bullet
+* second bullet with {{code}}
+** nested bullet
+*** deeper bullet
+* third bullet
+
+# first step
+# second step
+## nested step
+# third step
+
+||Call||Result||
+|{{greet("Mahi")}}|Hello, Mahi!|
+|plain cell|*bold* cell|
+
+{quote}A quoted line.
+A second quoted line.{quote}
+
+----
+
+{code:python}def greet(name):
+    return f"Hello, {name}!"  # {braces} [brackets] *stars*{code}
+
+{noformat}$ pytest -q
+1 passed{noformat}
+
+Last line.

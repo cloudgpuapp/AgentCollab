@@ -191,6 +191,7 @@ def test_the_pilot_can_mirror_its_task_into_jira(github, tmp_path, capsys, monke
     assert run("--new-repo", "p", "--coder", "demo", "--jira-project", "APP", "--dir", str(where)) == 1
     assert "set JIRA_URL, JIRA_EMAIL and JIRA_TOKEN" in capsys.readouterr().out and not where.exists()
     site = FakeAtlassian(token="jira-secret-7c1")
+    waiting = site.add_issue("Somebody's work, labelled for agents", labels=["agent-ready"])
     server, url = on_a_port(site.handler)
     for name, value in (("JIRA_URL", url), ("JIRA_EMAIL", site.email), ("JIRA_TOKEN", site.token),
                         ("CONFLUENCE_URL", url + "/wiki")):
@@ -201,10 +202,48 @@ def test_the_pilot_can_mirror_its_task_into_jira(github, tmp_path, capsys, monke
                    "--poll", "0.3") == 0
     finally:
         server.shutdown()
-    [issue] = site.issues.values()
+    assert site.comments[waiting] == [] and site.category(waiting) == "new"     # the pilot starts its own task only
+    issue = next(i for i in site.issues.values() if i["key"] != waiting)
     task = pilot.TASK.format(name="hello")
     assert issue["fields"]["summary"] == task and issue["fields"]["status"]["name"] == "Done"
     assert any("merged" in c["body"].lower() for c in site.comments[issue["key"]])        # the milestones, as comments
     report = (where / "pilot-report.md").read_text(encoding="utf-8")
     assert f"| jira | [{issue['key']}]({url}/browse/{issue['key']}) | task #1: {task} | merged |  |" in report
     assert site.token not in report
+    # …and back: the pilot wrote a comment on the issue and changed a word on the page, as a person would
+    [page] = site.pages.values()
+    assert page["title"].startswith("AgentCollab pilot 20") and page["version"] == 2
+    assert "a second item, edited in Confluence</p></li>" in page["storage"]
+    assert site.comments[issue["key"]][-1]["body"] == pilot.COMMENT
+    held = report.split("| There and back | Held | |")[1].split("\n\n")[0].splitlines()[2:]
+    assert all(" | yes | " in line for line in held) and [line.split(" | ")[0].lstrip("| ") for line in held] == [
+        "the task is an issue in Jira", "its text is in Jira's markup", "the issue is done",
+        "the document is a page in Confluence", "the page holds the text",
+        "a comment written in Jira reached the room, as Markdown", "an edit made on the page came back as a proposal",
+        "the proposal is the same document with that edit in it"]
+    assert "| NO |" not in report and "Jira and Confluence: there and back." in capsys.readouterr().out
+
+
+def test_the_pilot_says_what_did_not_come_back_from_confluence(github, tmp_path, capsys, monkeypatch):
+    site = FakeAtlassian(token="jira-secret-7c1")
+    server, url = on_a_port(site.handler)
+    for name, value in (("JIRA_URL", url), ("JIRA_EMAIL", site.email), ("JIRA_TOKEN", site.token),
+                        ("CONFLUENCE_URL", url + "/wiki")):
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(pilot, "NOTES", pilot.NOTES.replace("| publish | this page |", "| publish | that page |"))
+    monkeypatch.setattr(pilot, "EDIT", ("a second item", "a 2nd item"))
+    real = pilot.Confluence.update_page                 # the edit changes more than the pilot meant to change
+    monkeypatch.setattr(pilot.Confluence, "update_page", lambda self, i, title, body, n, why: real(
+        self, i, title, body.replace("that page", "another page"), n, why))
+    try:
+        assert run("--new-repo", "agentcollab-pilot", "--coder", "demo", "--reviewer", "demo", "--approve",
+                   "--confluence-space", "ENG", "--dir", str(tmp_path / "run"), "--timeout", "120",
+                   "--poll", "0.3") == 1
+    finally:
+        server.shutdown()
+    out = capsys.readouterr().out
+    assert "NOT PASSED: the task was merged, but with Jira and Confluence this did not hold: the proposal is the " \
+           "same document with that edit in it" in out
+    report = (tmp_path / "run" / "pilot-report.md").read_text(encoding="utf-8")
+    assert "| the proposal is the same document with that edit in it | NO |" in report
+    assert "-| publish | that page |\n+| publish | another page |" in report and not site.issues

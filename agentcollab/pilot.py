@@ -13,6 +13,7 @@ by step, is written to pilot-report.md.
 from __future__ import annotations
 
 import contextlib
+import difflib
 import getpass
 import os
 import platform
@@ -29,6 +30,7 @@ from pathlib import Path
 import httpx
 
 from . import __version__
+from .atlassian import AtlassianError, Confluence, Jira, category
 from .github import GitHub, GitHubError
 from .sdk import Client, HubError
 from .worker import PRESETS, edit_flags
@@ -38,6 +40,27 @@ RUNTIMES = {"claude": "claude-code", "codex": "codex-cli", "qwen": "qwen-code", 
 TASK = "Add {name}.py with greet(name) and a test for it"
 DETAIL = ("Create `{name}.py` with a function `greet(name: str) -> str` that returns `Hello, <name>!`, and "
           "`test_{name}.py` with one pytest test for it. Change nothing else.")
+# what the pilot publishes to Confluence: the things a page's markup is rewritten for (list, table, code)
+NOTES = """# AgentCollab pilot
+
+Published by the hub's pilot run. It has **bold** text, `code` and a [link](https://github.com/mahi80/AgentCollab).
+
+- a list
+  - with a nested item
+- a second item
+
+| Step | Result |
+| --- | --- |
+| publish | this page |
+
+```py
+def greet(name):
+    return f"Hello, {name}!"
+```
+"""
+EDIT = ("a second item", "a second item, edited in Confluence")
+COMMENT = "Written in Jira by the pilot, the way a person would: call {{greet()}} from *hello.py*."
+COMMENT_HERE = "call `greet()` from **hello.py**"
 STEPS = ("the coder takes the task", "a pull request opens", "the reviewer takes the review",
          "the review approves", "the merge waits for a person", "the pull request is merged")
 ENDED = ("merged", "failed", "blocked", "cancelled")
@@ -210,6 +233,8 @@ class Pilot:
         self.admin: Client | None = None
         self.task_id: int | None = None
         self.twin: dict | None = None              # what reached Jira and Confluence, when that was asked for
+        self.doc: int | None = None                # the document published to Confluence
+        self.checks: list[tuple[str, bool, str]] = []   # there and back: what, did it, detail
 
     # ---------- telling what happens ----------
     def clock(self) -> str:
@@ -325,13 +350,16 @@ class Pilot:
         if a.pre_push_review:
             admin.workspace_settings("pilot", pre_push_review=True)
         twin = {}
-        if a.jira_project:
-            twin["jira"] = {"project": a.jira_project}
+        if a.jira_project:     # this task only: issues waiting in the project for agents are not the pilot's to start
+            twin["jira"] = {"project": a.jira_project, "import_label": ""}
         if a.confluence_space:
             twin["confluence"] = {"space": a.confluence_space,
                                   **({"parent": a.confluence_parent} if a.confluence_parent else {})}
         if twin:
             admin.workspace_settings("pilot", twin=twin)
+        if a.confluence_space:
+            self.doc = admin.add_artifact(f"AgentCollab pilot {time.strftime('%Y-%m-%d %H.%M.%S')}", "doc", "pilot",
+                                          text=NOTES)["id"]
         for name, agent, cap in (("coder", plan["coder"], "code"), ("reviewer", plan["reviewer"], "review")):
             token = admin.register(name, RUNTIMES.get(agent, "custom"), [cap], workspaces=["pilot"])["token"]
             argv = [sys.executable, "-m", "agentcollab.cli", "worker", *worker_args(agent), "--repo", str(clone),
@@ -424,21 +452,70 @@ class Pilot:
                 with contextlib.suppress(HubError):
                     admin.sync(tid)
 
+    def check(self, what: str, ok: bool, detail: str = "") -> bool:
+        self.checks.append((what, ok, detail))
+        self.say(f"{'ok' if ok else 'NOT OK'}: {what}" + (f" ({detail.splitlines()[0][:150]})" if detail else ""))
+        return ok
+
+    def link(self, system: str, local_id: int | None) -> dict | None:
+        return next((x for x in (self.twin or {}).get("links", []) if x["system"] == system
+                     and x["local_id"] == local_id and not x["pending"]), None)
+
     def mirror(self) -> None:
-        """What reached Jira and Confluence: asked once more at the end, so that the last step is there too."""
-        if not (self.args.jira_project or self.args.confluence_space):
+        """What reached Jira and Confluence, and whether what people do there comes back. The pilot does what a
+        person would, with the account the hub uses: a comment on the issue, a changed word on the page."""
+        a, admin = self.args, self.admin
+        if not (a.jira_project or a.confluence_space):
             return
         try:
-            self.twin = self.admin.twin_sync("pilot")
-        except HubError as e:
-            self.say(f"the hub could not say what reached Jira and Confluence: {e}")
-            return
-        for x in self.twin["links"]:
+            self.twin = admin.twin_sync("pilot")
+            issue = self.link("jira", self.task_id) if a.jira_project else None
+            page = self.link("confluence", self.doc) if a.confluence_space else None
+            if a.jira_project and self.check("the task is an issue in Jira", bool(issue), (issue or {}).get("url", "")):
+                jira = Jira()
+                there = jira.get_issue(issue["remote"])["fields"]
+                if not a.task:
+                    self.check("its text is in Jira's markup", "{{" in (there.get("description") or ""),
+                               (there.get("description") or "").split("\n")[0][:150])
+                if self.outcome == "passed":
+                    status = there.get("status") or {}
+                    self.check("the issue is done", category({"fields": there}) == "done", status.get("name", ""))
+                jira.comment(issue["remote"], COMMENT)
+            if a.confluence_space and self.check("the document is a page in Confluence", bool(page),
+                                                 (page or {}).get("url", "")):
+                confluence = Confluence()
+                there = confluence.get_page(page["remote"])
+                if self.check("the page holds the text", EDIT[0] in there["body"]):
+                    confluence.update_page(there["id"], there["title"], there["body"].replace(*EDIT),
+                                           there["version"] + 1, "edited by the pilot, the way a person would")
+            said = proposed = None
+            for _ in range(6):                       # Jira's search needs a moment to see a new comment
+                time.sleep(a.poll)
+                self.twin = admin.twin_sync("pilot")
+                said = issue and any(COMMENT_HERE in m["text"] for m in admin.messages("pilot", limit=100))
+                versions = admin.artifact(self.doc)["versions"] if page else []
+                proposed = versions[-1] if versions and versions[-1]["status"] == "proposed" else None
+                if (said or not issue) and (proposed or not page):
+                    break
+            if issue:
+                self.check("a comment written in Jira reached the room, as Markdown", bool(said))
+            if page and self.check("an edit made on the page came back as a proposal", bool(proposed),
+                                   (proposed or {}).get("summary", "")):
+                text = admin.artifact_text(self.doc, version=proposed["version"])["text"]
+                diff = "\n".join(difflib.unified_diff(NOTES.replace(*EDIT).splitlines(), text.splitlines(),
+                                                       "published, with the edit", "came back", lineterm=""))
+                self.check("the proposal is the same document with that edit in it", not diff, diff[:2000])
+        except (HubError, AtlassianError, httpx.HTTPError) as e:
+            self.check("Jira and Confluence could be asked", False, str(e))
+        for x in (self.twin or {}).get("links", []):
             if x["system"] != "github":
                 self.say(f"{x['system']}: {x['remote']} for {x['local'][:60]} ({x['state']})"
                          + (f" · problem: {x['error']}" if x["error"] else ""))
-        for problem in self.twin["report"].get("errors", []):
-            self.say(f"twin problem: {problem}")
+        for problem in ((self.twin or {}).get("report") or {}).get("errors", []):
+            self.check("a pass over Jira and Confluence without a problem", False, problem)
+        failed = [what for what, ok, _ in self.checks if not ok]
+        if failed and self.outcome == "passed":
+            self.outcome = "the task was merged, but with Jira and Confluence this did not hold: " + "; ".join(failed)
 
     # ---------- what is left behind ----------
     def report(self) -> Path:
@@ -467,12 +544,16 @@ class Pilot:
                 lines += ["## The project's room", "", "```"]
                 lines += [f"{m['sender']}: {m['text'][:400]}" for m in admin.messages("pilot", limit=60)]
                 lines += ["```", ""]
-        if self.twin:
+        if self.twin or self.checks:
             lines += ["## Jira and Confluence", "", "| System | There | Here | State | Problem |",
                       "|---|---|---|---|---|"]
             lines += [f"| {x['system']} | [{x['remote']}]({x['url']}) | {x['local'][:70]} | {x['state']} | "
-                      f"{x['error']} |" for x in self.twin["links"] if x["system"] != "github"]
-            lines += ["", *[f"- problem: {e}" for e in self.twin["report"].get("errors", [])], ""]
+                      f"{x['error']} |" for x in (self.twin or {}).get("links", []) if x["system"] != "github"]
+            lines += ["", "| There and back | Held | |", "|---|---|---|"]
+            lines += [f"| {what} | {'yes' if ok else 'NO'} | {detail.splitlines()[0][:200] if detail else ''} |"
+                      for what, ok, detail in self.checks]
+            lines += ["", *[f"```diff\n{detail}\n```\n" for _, ok, detail in self.checks
+                            if not ok and "\n" in detail]]
         for name in ("coder", "reviewer", "hub"):
             text = tail(self.dir / f"{name}.log")
             if text:
@@ -519,7 +600,8 @@ class Pilot:
             if self.started:
                 self.started.stop()
         self.out("")
-        self.out("PASSED: the task went from an idea to a merged pull request." if self.outcome == "passed"
+        self.out("PASSED: the task went from an idea to a merged pull request."
+                 + (" Jira and Confluence: there and back." if self.checks else "") if self.outcome == "passed"
                  else f"NOT PASSED: {self.outcome}")
         if path:
             self.out(f"Report: {path}")

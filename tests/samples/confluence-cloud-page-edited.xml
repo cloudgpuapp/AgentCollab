@@ -1,0 +1,16 @@
+<h1>Greeting module</h1><p>A small module the pilot builds. It has <strong>three functions</strong>, lives in <code>hello.py</code> and is described at <a href="https://github.com/mahi80/AgentCollab">the AgentCollab repository</a>. This sentence has <em>italic</em>, <del>struck</del> and <u>underlined</u> words, and a status <ac:structured-macro ac:name="status" ac:schema-version="1" ac:macro-id="6f7c6e90-5629-4726-a4ef-babeb8ba7cec"><ac:parameter ac:name="title">Done</ac:parameter><ac:parameter ac:name="colour">Green</ac:parameter></ac:structured-macro> and a date <time datetime="2026-11-29" />.</p><ac:structured-macro ac:name="info" ac:schema-version="1" ac:macro-id="f1c6c8f9-e561-48e8-8675-735d4c8fd1ed"><ac:parameter ac:name="containerLevel">panel_c1</ac:parameter><ac:rich-text-body><p>Edited in Confluence: the hub should take this as a proposal.</p></ac:rich-text-body></ac:structured-macro><h2>Functions</h2><ul><li><p><code>greet(name)</code> returns a greeting</p><ul><li><p>nested: keeps the name as given</p></li><li><p>nested: adds an exclamation mark</p></li></ul></li><li><p><code>farewell(name)</code> returns a goodbye</p></li><li><p><code>shout(name)</code> returns the greeting in capitals</p></li></ul><h2>Steps</h2><ol start="1"><li><p>Write the function</p></li><li><p>Write its test</p></li></ol><ac:task-list ac:task-list-id="128bd7060df0">
+<ac:task>
+<ac:task-id>1</ac:task-id>
+<ac:task-uuid>b4e069dbbbd6</ac:task-uuid>
+<ac:task-status>complete</ac:task-status>
+<ac:task-body><span class="placeholder-inline-tasks">Reviewed by a person</span></ac:task-body>
+</ac:task>
+<ac:task>
+<ac:task-id>2</ac:task-id>
+<ac:task-uuid>d740d6abff9f</ac:task-uuid>
+<ac:task-status>incomplete</ac:task-status>
+<ac:task-body><span class="placeholder-inline-tasks">Released</span></ac:task-body>
+</ac:task>
+</ac:task-list><blockquote><p>Keep it small.</p></blockquote><h2>Acceptance</h2><table data-layout="default"><tbody><tr><th><p>Call</p></th><th><p>Result</p></th></tr><tr><td><p><code>greet(&quot;Mahi&quot;)</code></p></td><td><p>Hello, Mahi!</p><p>Second paragraph in the cell with a | pipe.</p></td></tr><tr><td><p><code>farewell(&quot;Mahi&quot;)</code></p></td><td><p>Goodbye, Mahi!</p></td></tr></tbody></table><hr /><ac:structured-macro ac:name="code" ac:schema-version="1" ac:macro-id="2258a019-ddf5-45d0-bfca-63665df32a0c"><ac:parameter ac:name="language">py</ac:parameter><ac:plain-text-body><![CDATA[def greet(name):
+    return f"Hello, {name}!"]]></ac:plain-text-body></ac:structured-macro><ac:structured-macro ac:name="code" ac:schema-version="1" ac:macro-id="63c924d2-cf95-4a74-81ec-861f35127da8"><ac:plain-text-body><![CDATA[$ pytest -q
+1 passed  # a ]]]]><![CDATA[> inside]]></ac:plain-text-body></ac:structured-macro><ac:structured-macro ac:name="expand" ac:schema-version="1" ac:macro-id="75293ff6-cd93-428c-b604-cd474601ddb4"><ac:parameter ac:name="title">More detail</ac:parameter><ac:rich-text-body><p>Hidden content of an expand.</p></ac:rich-text-body></ac:structured-macro><p>First line<br />second line of the same paragraph.</p>

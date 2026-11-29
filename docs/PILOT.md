@@ -7,6 +7,7 @@ ones, on a repository where nothing can go wrong. Expect it to find things: that
 |---|---|
 | The hub, two workers, git and GitHub (pull request, diff, review comment, merge) | Yes, with the stand-in agent, against github.com (0.8.1) |
 | An agent CLI (`claude`, `codex`, `qwen`, `gemini`) driven by a worker | Not yet. The command lines below are taken from each CLI's documentation, not from a run |
+| Jira and Confluence | Each kind of call the hub makes: yes, once by hand on a real Cloud site (0.8.2), which showed three faults that are fixed. The hub itself against a real site: not yet, see the option below |
 
 ## One command
 
@@ -34,7 +35,7 @@ the last lines of each log. It holds no token. When something did not work, it i
 | `--approve` | Approve the merge without being asked at the terminal |
 | `--checks "python -m pytest -q"` | A command the coder's worker runs before it pushes |
 | `--pre-push-review` | Have the change reviewed before anything is pushed |
-| `--jira-project KEY --confluence-space KEY` | Mirror the task into Jira and Confluence too (`JIRA_URL`, `JIRA_EMAIL`, `JIRA_TOKEN` in the environment) |
+| `--jira-project KEY --confluence-space KEY` | Jira and Confluence too, there and back (`JIRA_URL`, `JIRA_EMAIL`, `JIRA_TOKEN` in the environment, see below) |
 
 `--coder demo --reviewer demo` runs a stand-in instead of an agent: it writes the two files and approves, with no
 model. It shows that the hub, git and GitHub work together on your machine, and nothing about an agent. If the
@@ -43,6 +44,28 @@ stand-in passes and a real CLI does not, the difference is in how that CLI was s
 The hub's GitHub token is `GITHUB_TOKEN` if set, else the `gh` CLI's sign-in. A fine-grained token for the pilot's
 repository needs contents and pull requests, read and write; `--new-repo` also needs the right to create one.
 The workers push with this machine's git credentials, not with that token.
+
+## With Jira and Confluence
+
+```bash
+export JIRA_URL=https://your-site.atlassian.net JIRA_EMAIL=you@example.com
+read -rs JIRA_TOKEN && export JIRA_TOKEN       # an API token: id.atlassian.com → Security → API tokens
+agentcollab pilot --repo you/agentcollab-pilot --yes --jira-project KAN --confluence-space ACT
+```
+
+Use a test project and a test space. The token stays in that terminal: the hub the pilot starts reads it from
+there, and neither the agents nor the report get it. Issues already waiting in the project with the `agent-ready`
+label are left alone: the pilot starts its own task and no other.
+
+| The pilot | And then checks |
+|---|---|
+| Lets the hub mirror the task into the Jira project | The issue is there, its text is in Jira's markup, and it is Done once the pull request is merged |
+| Publishes a small document (a nested list, a table, a code block) to the space | The page is there and holds that text |
+| Writes a comment on the issue, as a person would, with the account the token belongs to | The comment reached the project's room, as Markdown |
+| Changes a few words on the page, the same way | The change came back as a proposed version of the document, and it is the same document with only that change in it |
+
+The report lists each check with yes or NO, and for the last one the difference, line by line. A NO there is a
+fault in the hub's reading or writing of your site's markup: send the report back.
 
 ## What each agent CLI is started with
 
@@ -104,5 +127,5 @@ ac approvals                               # when the review is in: ac approve <
    `ac sandbox pilot --init app --repo . --required on --verify on` and another task: the reviewer now runs the
    change itself.
 3. **A desktop app as a third agent:** `agentcollab connect claude-desktop` prints the setup.
-4. **Jira and Confluence:** the two `--jira-project` and `--confluence-space` options above, on a test project.
+4. **Jira and Confluence:** the section "With Jira and Confluence" above, on a test project and a test space.
 5. **Architect mode on a real requirement:** the README section "Architect mode".

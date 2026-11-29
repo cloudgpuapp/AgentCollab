@@ -4,18 +4,19 @@ import hashlib
 import hmac
 import time
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 import httpx
 import pytest
 
-from agentcollab.atlassian import Confluence, Jira, from_storage, to_storage
+from agentcollab.atlassian import Confluence, Jira, from_storage, from_wiki, to_storage, to_wiki
 from agentcollab.github import GitHub, verify_signature
 from agentcollab.hub import create_app
 from agentcollab.sdk import HubError
 from agentcollab.twin import page_id_of
 
 from .conftest import ADMIN, WEBHOOK_SECRET
-from .fakes import FakeAtlassian
+from .fakes import KANBAN, FakeAtlassian, as_cloud_stores
 
 JIRA_SECRET = "jira-whsec"
 
@@ -545,7 +546,7 @@ def test_import_an_existing_page_as_a_document(admin, agent, project, atlassian)
     assert art["name"] == "Ops - Runbook" and art["current_version"] == 1
     text = admin.artifact_text(art["id"])["text"]
     assert "# Runbook" in text and "`systemctl restart app`" in text
-    assert "curl -f localhost:8080/healthz && echo ok" in text and "bash" not in text
+    assert "```bash\ncurl -f localhost:8080/healthz && echo ok\n```" in text      # a code block stays one
     assert "[status](https://status.acme.test)" in text
     writes = len(atlassian.writes)
     clean_sync(admin)
@@ -682,11 +683,319 @@ def test_twin_on_data_center(database, tmp_path, fake_github):
     BRD, "", "plain", "a < b && c > d", "**unclosed bold and `tick", "| a | b |\n|---|---|\n| 1 | <2> |\n| only one",
     "```\n<script>alert('x')</script>\n```", "```unterminated\ncode", "1. one\n2) two\n- three\n* four\n\n---\n___",
     "# h1\n## h2\n####### seven hashes", "[x](https://e.test/?a=1&b=\"2\")", "ctrl\x00\x07\x1b chars \ud800 ￾",
-    "tab\there\r\nwindows line", "|\n|\n|", "- \n-\n1.\n", "&amp; &lt; already escaped"])
+    "tab\there\r\nwindows line", "|\n|\n|", "- \n-\n1.\n", "&amp; &lt; already escaped",
+    "```py\nx = ']]>'\n```\n````\n```\nalready fenced\n```\n````", "- a\n  - b\n    1. c\n- d\n1. e\n   - f",
+    "> quoted **text**\n> - with a list\n\nafter", "| a \\| b | c |\n|---|---|\n| 1 | 2 |",
+    "  - starts indented\n- then not"])
 def test_anything_becomes_well_formed_storage(text):
     storage = to_storage(text)
-    ET.fromstring(f"<r>{storage}</r>")                 # noqa: S314 (Confluence refuses what is not well-formed)
+    ET.fromstring(f"<r xmlns:ac='a' xmlns:ri='r'>{storage}</r>")   # noqa: S314 (Confluence refuses what is not XML)
     assert isinstance(from_storage(storage), str)
     for word in ("alert", "unclosed", "windows", "already"):
         if word in text:
             assert word in from_storage(storage)
+
+
+# ---------------------------------------------------------------- what a real Atlassian Cloud site returns
+SAMPLES = Path(__file__).parent / "samples"
+PAGE_AS_READ = '''# Greeting module
+
+A small module the pilot builds. It has **two functions**, lives in `hello.py` and is described at \
+[the AgentCollab repository](https://github.com/mahi80/AgentCollab).
+
+## Functions
+
+- `greet(name)` returns a greeting
+- `farewell(name)` returns a goodbye
+
+## Steps
+
+1. Write the function
+2. Write its test
+
+## Acceptance
+
+| Call | Result |
+| --- | --- |
+| `greet("Mahi")` | Hello, Mahi! |
+| `farewell("Mahi")` | Goodbye, Mahi! |
+
+---
+
+```py
+def greet(name):
+    return f"Hello, {name}!"
+```
+
+First line
+second line of the same paragraph.
+'''
+EDITED_PAGE_AS_READ = '''# Greeting module
+
+A small module the pilot builds. It has **three functions**, lives in `hello.py` and is described at \
+[the AgentCollab repository](https://github.com/mahi80/AgentCollab). This sentence has italic, struck and \
+underlined words, and a status Done and a date 2026-11-29.
+
+Edited in Confluence: the hub should take this as a proposal.
+
+## Functions
+
+- `greet(name)` returns a greeting
+  - nested: keeps the name as given
+  - nested: adds an exclamation mark
+- `farewell(name)` returns a goodbye
+- `shout(name)` returns the greeting in capitals
+
+## Steps
+
+1. Write the function
+2. Write its test
+
+- [x] Reviewed by a person
+- [ ] Released
+
+> Keep it small.
+
+## Acceptance
+
+| Call | Result |
+| --- | --- |
+| `greet("Mahi")` | Hello, Mahi! Second paragraph in the cell with a \\| pipe. |
+| `farewell("Mahi")` | Goodbye, Mahi! |
+
+---
+
+```py
+def greet(name):
+    return f"Hello, {name}!"
+```
+
+```
+$ pytest -q
+1 passed  # a ]]> inside
+```
+
+**More detail**
+
+Hidden content of an expand.
+
+First line
+second line of the same paragraph.
+'''
+ISSUE_AS_READ = '''# Heading one
+
+## Heading two
+
+A paragraph with **bold text**, _italic text_, `inline code`, a \
+[named link](https://github.com/mahi80/AgentCollab) and a bare link https://example.com/path?a=1&b=2.
+
+Specials in plain text: {braces} and [brackets] and a_snake_case_name and 2 * 3 * 4 and -dashes- and a|pipe \
+and back\\slash.
+
+Specials in code: `__init__.py`, `{name}`, `a*b*c`, `arr[0]`, `x | y`, `-q-`.
+
+- first bullet
+- second bullet with `code`
+  - nested bullet
+    - deeper bullet
+- third bullet
+
+1. first step
+2. second step
+   1. nested step
+3. third step
+
+| Call | Result |
+| --- | --- |
+| `greet("Mahi")` | Hello, Mahi! |
+| plain cell | **bold** cell |
+
+> A quoted line.
+> A second quoted line.
+
+---
+
+```python
+def greet(name):
+    return f"Hello, {name}!"  # {braces} [brackets] *stars*
+```
+
+```
+$ pytest -q
+1 passed
+```
+
+Last line.'''
+
+
+@pytest.mark.parametrize(("sample", "text"), [("confluence-cloud-page.xml", PAGE_AS_READ),
+                                              ("confluence-cloud-page-edited.xml", EDITED_PAGE_AS_READ)])
+def test_a_page_as_confluence_cloud_stores_it_reads_as_the_document(sample, text):
+    """Confluence does not keep the markup it is given: list items and table cells get paragraphs, code becomes a
+    macro with its text in CDATA, task lists carry ids. Read as lines of text, that gave broken lists and tables."""
+    storage = (SAMPLES / sample).read_text(encoding="utf-8")
+    assert from_storage(storage) == text
+    again = to_storage(text)                              # …and what the hub would write for that text
+    ET.fromstring(f"<r xmlns:ac='a' xmlns:ri='r'>{again}</r>")   # noqa: S314
+    assert from_storage(again) == text == from_storage(as_cloud_stores(again))   # reads the same: nothing drifts
+    assert '<ac:structured-macro ac:name="code"><ac:parameter ac:name="language">py</ac:parameter>' in again
+    assert "<![CDATA[def greet(name):\n    return f\"Hello, {name}!\"]]>" in again
+
+
+def test_code_and_lists_are_written_the_way_confluence_keeps_them():
+    storage = to_storage("```python\nif a < b and x == ']]>':\n    pass\n```\n\n```toml\n[tool]\n```\n\n"
+                         "- a\n  - b\n    1. c\n    2. d\n- e\n\n1. f\n\n> quoted `code`\n\n"
+                         "| a \\| b | c |\n|---|---|\n")
+    assert ('<ac:parameter ac:name="language">py</ac:parameter><ac:plain-text-body><![CDATA[if a < b and x == '
+            "']]]]><![CDATA[>':\n    pass]]></ac:plain-text-body>") in storage          # as the real site splits it
+    assert '<ac:structured-macro ac:name="code"><ac:plain-text-body><![CDATA[[tool]]]>' in storage   # no language
+    assert "<ul><li>a<ul><li>b<ol><li>c</li><li>d</li></ol></li></ul></li><li>e</li></ul><ol><li>f</li></ol>" in storage
+    assert "<blockquote><p>quoted <code>code</code></p></blockquote>" in storage
+    assert "<tr><th>a | b</th><th>c</th></tr>" in storage
+    assert from_storage(storage).count("```") == 4 and "  - b\n    1. c\n    2. d\n- e" in from_storage(storage)
+    fenced = "````\n```\ninner\n```\n````\n"                    # a longer fence holds a shorter one
+    assert "<![CDATA[```\ninner\n```]]>" in to_storage(fenced) and from_storage(to_storage(fenced)) == fenced
+
+
+DESIGN = '''# Greeting
+
+It has **two** functions in `hello.py`.
+
+- `greet(name)` says hello
+  - keeps the name as given
+- `farewell(name)` says goodbye
+
+| Call | Result |
+| --- | --- |
+| `greet("Mahi")` | Hello, Mahi! |
+
+> Keep it small.
+
+```py
+def greet(name):
+    return f"Hello, {name}!"
+```
+'''
+
+
+def test_a_page_edited_in_confluence_comes_back_as_the_same_document(admin, project, atlassian):
+    doc = admin.add_artifact("Design", "spec", "app", text=DESIGN)
+    assert clean_sync(admin)["created"] == 1
+    page = page_of(atlassian, "Design")
+    assert "<li><p><code>greet(name)</code> says hello</p><ul><li><p>keeps" in page["storage"]   # as Cloud rewrites it
+    assert 'ac:name="code" ac:schema-version="1" ac:macro-id="' in page["storage"]
+
+    atlassian.human_edit_page(page["id"], page["storage"].replace("Hello, Mahi!", "Hi, Mahi!"), who="Asha Rao")
+    assert clean_sync(admin)["imported"] == 1
+    proposed = admin.artifact(doc["id"])["versions"][-1]
+    assert proposed["status"] == "proposed"
+    assert proposed["summary"] == "Edited in Confluence by Asha Rao (page version 2)"   # Cloud names an account id
+    assert admin.artifact_text(doc["id"], version=2)["text"] == DESIGN.replace("Hello, Mahi!", "Hi, Mahi!")
+
+    admin.decide(admin.approvals("pending")[0]["id"], True)
+    writes = len(atlassian.writes)
+    clean_sync(admin)
+    assert len(atlassian.writes) == writes                 # the page already shows it: nothing is written over it
+
+    atlassian.no_user_lookup = True                        # an account that may not look people up
+    atlassian.human_edit_page(page["id"], page["storage"].replace("two", "2"), who="Ravi")
+    assert clean_sync(admin)["imported"] == 1
+    assert admin.artifact(doc["id"])["versions"][-1]["summary"] == "Edited in Confluence by someone (page version 3)"
+
+
+def test_issue_text_as_jira_cloud_gives_it_reads_as_markdown():
+    wiki = (SAMPLES / "jira-cloud-description.txt").read_text(encoding="utf-8")
+    assert from_wiki(wiki) == ISSUE_AS_READ
+    # written back it is what Jira wrote, but for the link Jira had made a card of
+    assert to_wiki(ISSUE_AS_READ) == wiki.replace(
+        "[https://example.com/path?a=1&b=2|https://example.com/path?a=1&b=2|smart-link]",
+        "https://example.com/path?a=1&b=2")
+    for plain in ("", "one line", "two\n\nparagraphs", "x = {\"a\": [1, 2]}  # 100% plain, a_b_c, 2 * 3 * 4",
+                  "AgentCollab task #7\nPicked up by codex (codex-cli) on branch agent/codex/APP-1-t7-x"):
+        assert to_wiki(plain) == plain == from_wiki(plain)
+    assert from_wiki("{code:title=a.py|language=python}\nx = 1\n{code}\nh3. T\nbq. said\n[~accountid:5b1]\n"
+                     "||a||b||\n|{{x | y}}|[t|https://e.test/?a=1]|\n") == (
+        "```python\nx = 1\n```\n\n### T\n> said\n[~accountid:5b1]\n| a | b |\n| --- | --- |\n"
+        "| `x \\| y` | [t](https://e.test/?a=1) |")
+    assert to_wiki("```toml\n[tool]\n```\n1. a\n   - b\n2. c") == "{noformat}[tool]{noformat}\n# a\n#* b\n# c"
+
+
+def test_task_text_goes_to_jira_in_its_markup_and_comes_back_as_markdown(admin, agent, project, atlassian):
+    author = agent("codex", "codex-cli", ["code"], workspaces=["app"])
+    detail = ("## Goal\n\nAdd `greet(name)` to **hello.py**, see [the notes](https://e.test/notes).\n\n"
+              "- one\n  - two\n\n```python\nprint('x')\n```")
+    t = admin.create_task("app", "Greeting", detail, requires=["code"])
+    clean_sync(admin)
+    sent = atlassian.issues["APP-1"]["fields"]["description"]
+    assert sent.startswith("h2. Goal\n\nAdd {{greet(name)}} to *hello.py*, see [the notes|https://e.test/notes].\n\n"
+                           "* one\n** two\n\n{code:python}print('x'){code}\n\n----\nAgentCollab task #")
+    author.claim(task_id=t["id"])
+    author.complete(t["id"], "Added `hello.py` with **one** test")
+    clean_sync(admin)
+    assert "Done: Added {{hello.py}} with *one* test" in atlassian.bodies("APP-1")[-1]
+
+    wiki = (SAMPLES / "jira-cloud-description.txt").read_text(encoding="utf-8")
+    key = atlassian.add_issue("Written in Jira", wiki, labels=["agent-ready"])
+    assert clean_sync(admin)["imported"] == 1
+    task = next(x for x in admin.tasks() if x["jira_key"] == key)
+    assert task["detail"] == f"{ISSUE_AS_READ}\n\nJira: {key} (https://acme.atlassian.net/browse/{key})"
+    atlassian.human_comment(key, "Use {{greet()}} from *hello.py*:\n{noformat}$ make test{noformat}", who="Asha")
+    clean_sync(admin)
+    assert "Asha: Use `greet()` from **hello.py**:\n\n```\n$ make test\n```" in "\n".join(messages(admin))
+
+
+def test_work_under_review_sits_in_the_review_column(hub, admin, agent, project, atlassian, fake_github):
+    """A new Jira board has four columns: To Do, In Progress, In Review, Done. The two in the middle are the same
+    kind of status to Jira, so the kind alone left work under review in In Progress."""
+    atlassian.statuses = KANBAN
+    author = agent("codex", "codex-cli", ["code"], workspaces=["app"])
+    reviewer = agent("qwen", "qwen-code", ["review"], workspaces=["app"])
+    t = admin.create_task("app", "Add CSV export", "endpoint + tests", requires=["code"])
+    clean_sync(admin)
+    assert atlassian.status("APP-1") == "To Do"
+    claimed = author.claim(task_id=t["id"])
+    clean_sync(admin)
+    assert atlassian.status("APP-1") == "In Progress"
+    author.open_pr(t["id"], body="adds /export")
+    clean_sync(admin)
+    assert atlassian.status("APP-1") == "In Review"
+
+    review = next(x for x in admin.tasks() if x["kind"] == "review")
+    reviewer.claim(task_id=review["id"])
+    reviewer.review(review["id"], "changes", "no test for empty input")
+    clean_sync(admin)
+    assert admin.task(t["id"])["status"] == "changes_requested" and atlassian.status("APP-1") == "In Progress"
+
+    fix = author.claim()
+    author.complete(fix["id"], "added the test")
+    atlassian.human_move("APP-1", "indeterminate", "In Review")     # a person drags it over before the hub does
+    writes = [w for w in atlassian.writes if w[1].endswith("/transitions")]
+    clean_sync(admin)
+    assert admin.task(t["id"])["status"] == "review" and atlassian.status("APP-1") == "In Review"
+    assert [w for w in atlassian.writes if w[1].endswith("/transitions")] == writes    # no step onto itself
+
+    review = next(x for x in admin.tasks() if x["kind"] == "review" and x["status"] == "open")
+    reviewer.claim(task_id=review["id"])
+    reviewer.review(review["id"], "approve", "LGTM")
+    fake_github.ci[claimed["branch"]] = "success"
+    clean_sync(admin)
+    assert admin.task(t["id"])["status"] == "approved" and atlassian.status("APP-1") == "In Review"
+    admin.merge(t["id"])
+    for a in admin.approvals("pending"):
+        admin.decide(a["id"], True)
+    clean_sync(admin)
+    assert atlassian.status("APP-1") == "Done"
+    before = list(atlassian.writes)
+    clean_sync(admin)
+    assert atlassian.writes == before
+
+    second = admin.create_task("app", "Add XLSX export", "", requires=["code"])
+    author.claim(task_id=second["id"])
+    author.open_pr(second["id"])                 # picked up and its pull request opened between two passes
+    clean_sync(admin)
+    assert atlassian.status("APP-2") == "In Review"
+    atlassian.statuses = [KANBAN[0], KANBAN[2], KANBAN[1], KANBAN[3]]      # a workflow that offers review first
+    third = admin.create_task("app", "Add PDF export", "", requires=["code"])
+    author.claim(task_id=third["id"])
+    clean_sync(admin)
+    assert atlassian.status("APP-3") == "In Progress"

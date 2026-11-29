@@ -284,10 +284,10 @@ agentcollab twin shop --sync            # what is mirrored where, and any proble
 
 | In the hub | In the real system | Hub → there | There → hub |
 |---|---|---|---|
-| Task (work, requirement, document task, cherry-pick) | Jira issue | Created with a link back. Status follows the task (To Do, In Progress, Done). One comment per milestone: picked up by which agent on which branch, PR opened, review verdict, CI result, merged, blocked | A comment reaches the room and the working agent. An edit updates a task that has not started, and is flagged on one that has. Closing the issue closes the task (with an open PR it asks a person) |
-| Issue with the label `agent-ready` | Hub task | | Tasks and bugs become tasks. Epics and stories become requirements: an agent drafts the plan, you approve it |
+| Task (work, requirement, document task, cherry-pick) | Jira issue | Created with a link back, its text in Jira's own markup. Status follows the task (To Do, In Progress, Done), and work under review sits in the board's review column where it has one (In Review). One comment per milestone: picked up by which agent on which branch, PR opened, review verdict, CI result, merged, blocked | A comment reaches the room and the working agent. An edit updates a task that has not started, and is flagged on one that has. Closing the issue closes the task (with an open PR it asks a person) |
+| Issue with the label `agent-ready` | Hub task | | Tasks and bugs become tasks. Epics and stories become requirements: an agent drafts the plan, you approve it. Agents get the issue's text as Markdown |
 | Branch and pull request | Jira development panel | The branch and the PR title carry the issue key (`agent/codex/APP-12-t7-…`, `APP-12 Add export`), which is how Jira's GitHub integration links them | |
-| Project document, approved version | Confluence page | Published under the parent page when a version becomes current | An edit made on the page comes back as a **proposed version** and waits for your approval, like an agent's edit |
+| Project document, approved version | Confluence page | Published under the parent page when a version becomes current | An edit made on the page comes back as a **proposed version**, as the same Markdown with that edit in it, named after who made it, and waits for your approval like an agent's edit |
 | Existing Confluence page | Project document | | `agentcollab twin shop --import-page <url>` |
 | PR, CI, deployment | GitHub | already there (sections 5 and Deploys) | webhooks |
 
@@ -301,7 +301,14 @@ Rules it follows:
 - **An outage loses nothing.** Syncing is a comparison of both sides, not a stream of events: it runs on every change and once a minute, and catches up after Jira, Confluence or the hub was down.
 - A Jira webhook (`POST /api/jira/webhook`, secret in `JIRA_WEBHOOK_SECRET`) makes changes arrive at once. Without it they arrive within a minute, and the hub needs no inbound connection.
 
-Limits: issue text is sent as plain text. Pages are written from the document's text (headings, lists, tables, code, links); page layouts and macros made in Confluence are not preserved when the hub later publishes a newer version over them. Sub-tasks are linked to their parent issue with a "relates to" link, not as Jira sub-tasks. On a Jira project whose create screen has no Labels field, issues are created without the marker label, so the created-once guarantee does not hold there. All of this is tested against in-memory Jira and Confluence stand-ins for Cloud and Data Center; it has not yet run against a real Atlassian site, so try it on a test project first.
+Limits: issue text and comments go between Markdown and Jira's markup for headings, lists, tables, code, quotes, bold, inline code and links; anything else goes over as it is. Pages are written from the document's text (the same set); a page edited in Confluence is read back as that text, where a panel or an expand keeps its words and loses its box, and layouts, colours, mentions and other macros are not kept when the hub later publishes a newer version over them. Sub-tasks are linked to their parent issue with a "relates to" link, not as Jira sub-tasks. On a Jira project whose create screen has no Labels field, issues are created without the marker label, so the created-once guarantee does not hold there.
+
+| How far it has been tried | |
+|---|---|
+| Every push | in-memory stand-ins for Cloud and Data Center, on SQLite and PostgreSQL |
+| A real Cloud site (Free plan, a new Kanban project and a new space, November 2026) | every kind of call the hub makes was made there once by hand, and what the site's API returns was read: labels at creation, search by label, the four board statuses and their steps, comments, web links, "relates to" links, how a page's markup is rewritten, account ids on page versions, issue text in Jira's markup. Three faults showed and are fixed (0.8.2); the stand-ins now answer the way that site did, and its answers are kept in `tests/samples/` |
+| The hub itself against a real site | not yet: it takes an API token. `agentcollab pilot --jira-project KEY --confluence-space KEY` is that run, both ways, with a report (docs/PILOT.md) |
+| Data Center | the stand-in only |
 
 ## Sandboxes: every change runs as a real environment first
 
@@ -505,6 +512,7 @@ cd deploy/local && AGENTCOLLAB_ADMIN_TOKEN=secret docker compose up -d    # hub 
 |---|---|
 | 0.8 | Tokens kept as hashes · limits on calls, wrong tokens and request size · `/metrics` · task lists no longer carry every task's diff · `azure-messaging` starter (Service Bus, Event Hubs) with licence acceptance left to a person · the hub, command line, SDK and MCP server run on Windows · output that is not UTF-8, a CLI that cannot be started and a prompt too long to hand over are outcomes, not crashes · MIT licence file · CI on Python 3.10 to 3.14, macOS and Windows |
 | 0.8.1 | `agentcollab pilot`: a first run in one command, with a report · each agent CLI is started so that it can edit in its task's worktree and nowhere else (plainly started, all four refuse every edit) · a headless `claude` no longer runs hooks and MCP servers found in the repository · an agent's change to any CLI's configuration or instruction files waits for a person · a review's verdict is its last verdict line · the hub's own notices are not answered with a model run · a branch GitHub would not delete is said out loud |
+| 0.8.2 | From a first look at a real Jira and Confluence Cloud site: a page edited in Confluence comes back as the same document (it came back with broken lists and tables and without its code blocks) · code blocks are written the way Confluence keeps them · the editor of a page is named on Cloud · issue text and comments go to Jira in its markup and come back as Markdown · work under review sits in the board's review column · `agentcollab pilot --jira-project … --confluence-space …` tries both, there and back, and says in its report what held |
 | 0.7.1 | Internal merge requests carry the exact change (binary files, CRLF line ends, any encoding) and are checked by the policy engine before review · Azure example: Data Factory pipeline tests and a Container App definition check in the sandbox · a sandbox run can wait until every service answers |
 | 0.7 | Sandbox starters for Azure, AWS and GCP · the reviewer runs the change in its own sandbox · the orchestrator pauses a task whose runs keep failing |
 | 0.6 | Jira and Confluence twin · per-task Docker sandboxes |
@@ -518,7 +526,7 @@ A database from an earlier version is upgraded when the hub starts: new tables a
 ## Development
 
 ```bash
-pip install -e ".[dev,postgres]" && pytest     # 179 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
+pip install -e ".[dev,postgres]" && pytest     # 192 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
 AGENTCOLLAB_TEST_DATABASE_URL=postgresql://user:pw@127.0.0.1:5432/agentcollab_test pytest   # the same suite + 7 more on PostgreSQL
 AGENTCOLLAB_TEST_DOCKER=1 pytest tests/test_sandbox.py                                      # + 12 on real Docker
 ```

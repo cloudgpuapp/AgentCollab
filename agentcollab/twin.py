@@ -25,12 +25,14 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from .atlassian import AtlassianError, Confluence, Jira, category, from_storage, to_storage
+from .atlassian import AtlassianError, Confluence, Jira, category, from_storage, from_wiki, to_storage, to_wiki
 from .store import Store, StoreError, slug
 
 TASK_KINDS = ("work", "plan", "doc", "cherry-pick")       # reviews and fixes are activity on their parent's issue
 FINAL = ("done", "merged", "failed")
 PLAN_TYPES = ("epic", "story", "feature", "initiative")   # issue types that arrive as a requirement (plan first)
+REVIEWING = ("mr_review", "review", "approved")           # work that waits for its reviewer or for the merge
+REVIEW_STATUS = re.compile(r"review", re.I)               # a workflow's status for such work: "In Review"
 PAGE_NOTE = "Published from AgentCollab"
 KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,19}$")
 LABEL_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,60}$")
@@ -86,12 +88,17 @@ def page_id_of(ref: str) -> str:
 
 
 def _text(value: Any) -> str:
-    """Issue text as plain text (API v2 gives a string; a rich-text document is flattened)."""
+    """Issue text as Jira gives it (API v2 gives a string in Jira's markup; a rich-text document is flattened)."""
     if isinstance(value, str):
         return value
     if isinstance(value, dict):
         return value.get("text") or "\n".join(filter(None, (_text(c) for c in value.get("content") or [])))
     return ""
+
+
+def _md(value: Any) -> str:
+    """Issue text for the hub and its agents: Markdown."""
+    return from_wiki(_text(value)).strip()
 
 
 def _first_line(text: str | None, limit: int = 300) -> str:
@@ -219,8 +226,8 @@ class Twin:
                 return   # Jira's search can lag behind a create: give the first attempt time to show up
             if issue is None:
                 kind = cfg["requirement_type"] if t["kind"] == "plan" else cfg["issue_type"]
-                text = (f"{t['detail']}\n\n----\nAgentCollab task #{t['id']} ({t['kind']}) in room {t['room']}, "
-                        f"created by {t['created_by']}.").strip()
+                text = (f"{to_wiki(t['detail'] or '')}\n\n----\nAgentCollab task #{t['id']} ({t['kind']}) in room "
+                        f"{t['room']}, created by {t['created_by']}.").strip()
                 title, labels = t["title"].removeprefix("Plan: "), [cfg["label"], marker]
                 for _ in range(3):
                     try:
@@ -297,10 +304,11 @@ class Twin:
             return
         key, s = link["remote_id"], dict(link["synced"])
         lines, want = self._milestones(t, s.get("facts") or {}), self._wanted(t)
+        stage = "review" if want == "indeterminate" and t["status"] in REVIEWING else "work"
         if t["kind"] == "plan" and want == "done" and s.get("desired") == "indeterminate" and not lines:
             lines.append("All the work planned for this is finished.")
         new_pr = bool(t["pr_url"]) and s.get("pr") != t["pr_url"]
-        if not lines and not new_pr and want == s.get("desired"):
+        if not lines and not new_pr and want == s.get("desired") and stage == s.get("stage", "work"):
             return
         try:
             if new_pr:
@@ -308,31 +316,55 @@ class Twin:
                 s["pr"] = t["pr_url"]
                 self.store.update_link(link["id"], synced=s)
             if lines:
-                c = await self._io(self.jira.comment, key, f"AgentCollab task #{t['id']}\n" + "\n".join(lines))
+                c = await self._io(self.jira.comment, key,
+                                   f"AgentCollab task #{t['id']}\n" + to_wiki("\n".join(lines)))
                 s["own"], s["facts"] = ((s.get("own") or []) + [str(c["id"])])[-50:], _facts(t)
                 self.store.update_link(link["id"], synced=s)
-            wrote = new_pr or bool(lines)
+            wrote, placed = new_pr or bool(lines), False
             if want != s.get("desired"):
                 s["problem"] = ""
                 if s.get("remote") != want:
-                    if await self._move(key, want):
-                        s["remote"], wrote = want, True
+                    if await self._move(key, want, stage):
+                        s["remote"], wrote, placed = want, True, True
                     else:   # not an outage, and retrying will not help: say so on the link until the status moves
                         s["problem"] = f"the Jira workflow offers no step to '{want}' from where {key} is now"
                 s["desired"] = want
+            if stage != s.get("stage", "work"):   # into review or back to work: the board's column for it
+                if want == "indeterminate" and s.get("remote") == want and not placed:
+                    wrote = await self._restage(key, stage) or wrote
+                s["stage"] = stage
             self.store.update_link(link["id"], synced=s, error="")
             r["updated"] += wrote
         except AtlassianError as exc:
             self._fail(link, r, exc)
 
-    async def _move(self, key: str, want: str) -> bool:
+    @staticmethod
+    def _for_review(step: dict) -> bool:
+        return bool(REVIEW_STATUS.search((step.get("to") or {}).get("name") or ""))
+
+    async def _restage(self, key: str, stage: str) -> bool:
+        """Within "in progress": to the workflow's status for work under review and back to the one for work,
+        where a workflow has both (a new Jira board does: In Progress, In Review). Any other workflow is left."""
+        steps = [x for x in await self._io(self.jira.transitions, key)
+                 if ((x.get("to") or {}).get("statusCategory") or {}).get("key") == "indeterminate"]
+        fits = [x for x in steps if self._for_review(x) == (stage == "review")]
+        if not fits:
+            return False
+        now = ((await self._io(self.jira.get_issue, key)).get("fields") or {}).get("status") or {}
+        if bool(REVIEW_STATUS.search(now.get("name") or "")) == (stage == "review"):
+            return False                                      # somebody put it there already
+        await self._io(self.jira.transition, key, fits[0]["id"])
+        return True
+
+    async def _move(self, key: str, want: str, stage: str = "work") -> bool:
         """Take the workflow step(s) that land in the wanted status category."""
         stepped = False
         for _ in range(2):
             steps = await self._io(self.jira.transitions, key)
 
             def into(cat: str, steps=steps) -> list[dict]:
-                return [x for x in steps if ((x.get("to") or {}).get("statusCategory") or {}).get("key") == cat]
+                found = [x for x in steps if ((x.get("to") or {}).get("statusCategory") or {}).get("key") == cat]
+                return sorted(found, key=lambda x: self._for_review(x) != (stage == "review"))   # the fitting first
             if into(want):
                 await self._io(self.jira.transition, key, into(want)[0]["id"])
                 return True
@@ -367,7 +399,7 @@ class Twin:
         f, key, url, room = issue["fields"], issue["key"], self.jira.browse_url(issue["key"]), ws["name"]
         kind = ((f.get("issuetype") or {}).get("name") or "").lower()
         plan = cfg["import_as"] == "requirement" or (cfg["import_as"] == "auto" and kind in PLAN_TYPES)
-        detail = f"{_text(f.get('description')).strip()}\n\nJira: {key} ({url})".strip()
+        detail = f"{_md(f.get('description'))}\n\nJira: {key} ({url})".strip()
         history = await self._io(self.jira.comments, key)   # earlier comments are history, not new instructions
         if plan:
             t = self.store.create_task(room, f"Plan: {f['summary']}", detail, self.human, "any", requires=["plan"],
@@ -409,7 +441,7 @@ class Twin:
             seen = int(c["id"])
             if str(c["id"]) in own:
                 continue
-            who, body = (c.get("author") or {}).get("displayName") or "someone", _text(c.get("body")).strip()
+            who, body = (c.get("author") or {}).get("displayName") or "someone", _md(c.get("body"))
             await self.say(room, f"💬 Jira {key} (task #{t['id']}) · {who}: {body[:1500]}{whom}")
             self.store.note(t["id"], f"Jira comment by {who}: {body[:500]}")
             news = True
@@ -417,7 +449,7 @@ class Twin:
         digest = _digest(f)
         news = news or (bool(s.get("text")) and digest != s["text"]) or category(issue) != s.get("remote")
         if s.get("text") and digest != s["text"]:                  # the issue itself was rewritten
-            detail = f"{_text(f.get('description')).strip()}\n\nJira: {key} ({link['url']})".strip()
+            detail = f"{_md(f.get('description'))}\n\nJira: {key} ({link['url']})".strip()
             if t["status"] == "open":
                 title = ("Plan: " if t["kind"] == "plan" else "") + (f.get("summary") or t["title"])
                 t = await self.task_changed(self.store.update_task(t["id"], title=title, detail=detail))
@@ -482,7 +514,9 @@ class Twin:
     def _page_text(storage: str) -> str:
         text = from_storage(storage)
         first, _, rest = text.partition("\n")
-        return rest.lstrip("\n") if first.startswith(PAGE_NOTE) else text
+        if not first.startswith(PAGE_NOTE):
+            return text
+        return rest.lstrip("\n").removeprefix("---").lstrip("\n")   # without the note and the rule under it
 
     async def _confluence(self, ws: dict, cfg: dict, r: dict, pull: bool) -> None:
         name = ws["name"]
