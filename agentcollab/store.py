@@ -1,14 +1,19 @@
-"""SQLite-backed state for the hub: agents, rooms, messages, workspaces, tasks, locks, approvals, memory, audit."""
+"""The hub's state: agents, rooms, messages, workspaces, tasks, locks, approvals, documents, memory, audit.
+
+Stored in PostgreSQL or SQLite (see db.py). The SQL here is the portable subset both understand:
+`?` placeholders, `on conflict` upserts, one statement per transaction.
+"""
 
 from __future__ import annotations
 
 import json
 import re
 import secrets
-import sqlite3
 import threading
 import time
 from typing import Any
+
+from .db import connect
 
 # runtime -> (vendor, surface). Desktop and terminal versions of one tool are separate agents.
 RUNTIMES: dict[str, tuple[str, str]] = {
@@ -265,7 +270,7 @@ def _now() -> float:
     return time.time()
 
 
-def _row(r: sqlite3.Row | None) -> dict[str, Any] | None:
+def _row(r: dict | None) -> dict[str, Any] | None:
     if r is None:
         return None
     d = dict(r)
@@ -302,22 +307,28 @@ class Store:
         self._cols: set[str] | None = None
         self.lease_seconds = lease_seconds
         self.max_attempts = max_attempts
-        self.path = path
+        self.path = path                      # a SQLite file path or a postgresql:// URL
         self._lock = threading.RLock()
-        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
-        self.db.row_factory = sqlite3.Row
-        if path != ":memory:":
-            self.db.execute("pragma journal_mode=wal")
-        self.db.executescript(SCHEMA)
+        self.db = connect(path)
+        self.db.init_schema(SCHEMA)
+
+    def close(self) -> None:
+        self.db.close()
 
     # ---------- helpers ----------
-    def _q(self, sql: str, args: tuple = ()) -> list[sqlite3.Row]:
+    def _q(self, sql: str, args: tuple = ()) -> list[dict]:
         with self._lock:
-            return self.db.execute(sql, args).fetchall()
+            return self.db.query(sql, args)
 
     def _x(self, sql: str, args: tuple = ()) -> int:
+        """Run a write; returns how many rows it changed."""
         with self._lock:
-            return self.db.execute(sql, args).lastrowid
+            return self.db.execute(sql, args)
+
+    def _insert(self, sql: str, args: tuple = ()) -> int:
+        """Insert into a table that has an `id` key; returns the new row's id."""
+        with self._lock:
+            return self.db.insert(sql, args)
 
     def audit(self, actor: str, action: str, target: str = "", detail: dict | None = None) -> None:
         self._x(
@@ -359,7 +370,7 @@ class Store:
                 (name, kind, runtime, vendor, surface, json.dumps(sorted(set(capabilities or []))),
                  json.dumps(sorted(set(workspaces or []))), json.dumps(sorted(set(roles or []))), token, _now()),
             )
-        except sqlite3.IntegrityError as exc:
+        except self.db.integrity_error as exc:
             raise StoreError(f"agent {name!r} already exists", 409) from exc
         return self.get_agent(name), token
 
@@ -376,8 +387,10 @@ class Store:
     # ---------- sessions (running instances) ----------
     def heartbeat_session(self, instance: str, agent: str, workspace: str | None, cwd: str = "", host: str = "",
                           client: str = "") -> None:
-        self._x("insert or replace into sessions(instance, agent, workspace, cwd, host, client, last_seen)"
-                " values(?,?,?,?,?,?,?)", (instance, agent, workspace, cwd, host, client, _now()))
+        self._x("insert into sessions(instance, agent, workspace, cwd, host, client, last_seen)"
+                " values(?,?,?,?,?,?,?) on conflict(instance) do update set agent=excluded.agent,"
+                " workspace=excluded.workspace, cwd=excluded.cwd, host=excluded.host, client=excluded.client,"
+                " last_seen=excluded.last_seen", (instance, agent, workspace, cwd, host, client, _now()))
 
     def list_sessions(self, max_age: float = 300) -> list[dict]:
         self._x("delete from sessions where last_seen < ?", (_now() - 86400,))
@@ -439,7 +452,7 @@ class Store:
                 "insert into rooms(name, topic, workspace, created_by, created_at) values(?,?,?,?,?)",
                 (name, topic, workspace, by, _now()),
             )
-        except sqlite3.IntegrityError as exc:
+        except self.db.integrity_error as exc:
             raise StoreError(f"room {name!r} already exists", 409) from exc
         self.join_room(name, by)
         return self.get_room(name)
@@ -464,7 +477,7 @@ class Store:
 
     def join_room(self, room: str, agent: str) -> None:
         self.require_room(room)
-        self._x("insert or ignore into room_members(room, agent) values(?,?)", (room, agent))
+        self._x("insert into room_members(room, agent) values(?,?) on conflict do nothing", (room, agent))
 
     def leave_room(self, room: str, agent: str) -> None:
         self._x("delete from room_members where room=? and agent=?", (room, agent))
@@ -480,7 +493,7 @@ class Store:
         if join:
             self.join_room(room, sender)
         mentions = sorted(set(MENTION_RE.findall(text)))
-        mid = self._x(
+        mid = self._insert(
             "insert into messages(room, sender, text, mentions, kind, created_at) values(?,?,?,?,?,?)",
             (room, sender, text, json.dumps(mentions), kind, _now()),
         )
@@ -496,7 +509,7 @@ class Store:
             rows = self._q("select * from messages where room=? and id>? order by id limit ?", (room, after, limit))
         else:
             rows = self._q(
-                "select * from (select * from messages where room=? order by id desc limit ?) order by id",
+                "select * from (select * from messages where room=? order by id desc limit ?) as latest order by id",
                 (room, limit),
             )
         return [_row(r) for r in rows]
@@ -555,7 +568,7 @@ class Store:
                 (name, repo, default_branch, int(ci_required), int(review_required), merge_method,
                  json.dumps(required_checks or []), rules, json.dumps(policy or {}), _now()),
             )
-        except sqlite3.IntegrityError as exc:
+        except self.db.integrity_error as exc:
             raise StoreError(f"workspace {name!r} already exists", 409) from exc
         if not self.get_room(name):
             self.create_room(name, f"Project {repo}", "agentcollab", workspace=name)
@@ -605,7 +618,7 @@ class Store:
             if not self.get_task(d):
                 raise StoreError(f"dependency task {d} does not exist")
         t = _now()
-        tid = self._x(
+        tid = self._insert(
             "insert into tasks(room, title, detail, kind, parent_id, assignee, requires, exclude_agent, created_by,"
             " depends_on, workspace, branch, base, paths, stage, deliverable, created_at, updated_at)"
             " values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -631,7 +644,8 @@ class Store:
 
     def _task_columns(self) -> set[str]:
         if self._cols is None:
-            self._cols = {r["name"] for r in self._q("pragma table_info(tasks)")}
+            with self._lock:
+                self._cols = self.db.columns("tasks")
         return self._cols
 
     def require_task(self, tid: int) -> dict:
@@ -763,9 +777,12 @@ class Store:
                     if t["workspace"] and not t["branch"] and t["kind"] in ("work", "fix", "cherry-pick"):
                         fields["branch"] = f"agent/{agent_name}/t{t['id']}-{slug(t['title'])}"
                     cols = ", ".join(f"{k}=?" for k in fields)  # fixed internal column names
-                    self._x(f"update tasks set {cols}, updated_at=? where id=? and status='open'",  # noqa: S608 # nosec B608
-                            (*fields.values(), _now(), t["id"]))
-                    return self.get_task(t["id"])
+                    won = self._x(f"update tasks set {cols}, updated_at=? where id=? and status='open'",  # noqa: S608 # nosec B608
+                                  (*fields.values(), _now(), t["id"]))
+                    if won:  # the database decides: only one claimer's update still finds the task open
+                        return self.get_task(t["id"])
+            if task_id is not None:
+                raise StoreError(f"task {task_id} was just claimed by someone else", 409)
             return None
 
     def complete_task(self, tid: int, agent: str, result: str, status: str = "done", is_human: bool = False) -> dict:
@@ -840,7 +857,7 @@ class Store:
                                 claimed_instance=None, lease_expires=None)
 
     def add_decision(self, workspace: str | None, text: str, author: str) -> dict:
-        did = self._x("insert into decisions(workspace, text, author, created_at) values(?,?,?,?)",
+        did = self._insert("insert into decisions(workspace, text, author, created_at) values(?,?,?,?)",
                       (workspace, text.strip(), author, _now()))
         return dict(self._q("select * from decisions where id=?", (did,))[0])
 
@@ -951,7 +968,7 @@ class Store:
 
     def add_deployment(self, workspace: str, environment: str, mode: str, by: str) -> dict:
         t = _now()
-        did = self._x("insert into deployments(workspace, environment, mode, requested_by, created_at, updated_at)"
+        did = self._insert("insert into deployments(workspace, environment, mode, requested_by, created_at, updated_at)"
                       " values(?,?,?,?,?,?)", (workspace, environment, mode, by, t, t))
         return self.get_deployment(did)
 
@@ -983,8 +1000,10 @@ class Store:
         return self.require_workspace(workspace)
 
     def artifact_by_name(self, workspace: str | None, name: str) -> dict | None:
-        r = self._q("select id from artifacts where name=? and (workspace=? or (workspace is null and ? is null))",
-                    (name, workspace, workspace))
+        if workspace is None:
+            r = self._q("select id from artifacts where name=? and workspace is null order by id", (name,))
+        else:
+            r = self._q("select id from artifacts where name=? and workspace=? order by id", (name, workspace))
         return self.get_artifact(r[0]["id"]) if r else None
 
     def validate_plan(self, tasks: list[dict]) -> list[dict]:
@@ -1030,9 +1049,9 @@ class Store:
         if kind not in self.ARTIFACT_KINDS:
             raise StoreError(f"kind must be one of {', '.join(self.ARTIFACT_KINDS)}")
         try:
-            aid = self._x("insert into artifacts(workspace, name, kind, created_by, created_at) values(?,?,?,?,?)",
+            aid = self._insert("insert into artifacts(workspace, name, kind, created_by, created_at) values(?,?,?,?,?)",
                           (workspace, name, kind, by, _now()))
-        except sqlite3.IntegrityError as exc:
+        except self.db.integrity_error as exc:
             raise StoreError(f"artifact {name!r} already exists in this project; add a version instead", 409) from exc
         return self.get_artifact(aid)
 
@@ -1113,7 +1132,7 @@ class Store:
 
     def add_artifact_note(self, aid: int, author: str, text: str, version: int | None = None) -> dict:
         self.require_artifact(aid)
-        nid = self._x("insert into artifact_notes(artifact_id, version, author, text, created_at)"
+        nid = self._insert("insert into artifact_notes(artifact_id, version, author, text, created_at)"
                       " values(?,?,?,?,?)", (aid, version, author, text, _now()))
         return dict(self._q("select * from artifact_notes where id=?", (nid,))[0])
 
@@ -1142,7 +1161,8 @@ class Store:
             if r and r[0]["holder"] != holder:
                 raise StoreError(f"{resource!r} is locked by {r[0]['holder']}", 409)
             self._x(
-                "insert or replace into locks(resource, holder, expires_at) values(?,?,?)",
+                "insert into locks(resource, holder, expires_at) values(?,?,?)"
+                " on conflict(resource) do update set holder=excluded.holder, expires_at=excluded.expires_at",
                 (resource, holder, now + ttl),
             )
             return {"resource": resource, "holder": holder, "expires_at": now + ttl}
@@ -1164,7 +1184,7 @@ class Store:
     def request_approval(self, room: str, requester: str, action: str, detail: str = "", kind: str = "generic",
                          task_id: int | None = None, ref: str | None = None) -> dict:
         self.require_room(room)
-        aid = self._x(
+        aid = self._insert(
             "insert into approvals(room, requester, action, detail, kind, task_id, ref, created_at)"
             " values(?,?,?,?,?,?,?,?)",
             (room, requester, action, detail, kind, task_id, ref, _now()),
@@ -1201,7 +1221,9 @@ class Store:
     # ---------- memory ----------
     def remember(self, agent: str, key: str, value: str) -> None:
         self._x(
-            "insert or replace into memory(agent, key, value, updated_at) values(?,?,?,?)", (agent, key, value, _now())
+            "insert into memory(agent, key, value, updated_at) values(?,?,?,?)"
+            " on conflict(agent, key) do update set value=excluded.value, updated_at=excluded.updated_at",
+            (agent, key, value, _now()),
         )
 
     def recall(self, agent: str, key: str | None = None) -> list[dict]:

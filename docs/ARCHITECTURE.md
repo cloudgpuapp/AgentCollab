@@ -24,7 +24,7 @@ flowchart LR
     REC["Recovery<br/>leases · heartbeats · resync"]
     VER["Verify runners<br/>locust/k6 · Playwright · bandit · pip-audit · Trivy · ZAP"]
     DEP["Deployments<br/>GitHub Actions dispatch · local command"]
-    DB[("SQLite (WAL)<br/>+ document files")]
+    DB[("PostgreSQL<br/>(or a SQLite file)<br/>+ document files on disk")]
   end
 
   GH["GitHub<br/>repos · PRs · Actions · webhooks"]
@@ -48,7 +48,7 @@ flowchart LR
 
 | Choice | Why |
 |---|---|
-| One process + SQLite (WAL) | Zero-ops self-hosting; coordination load is tiny (messages, tasks); WAL gives concurrent readers. Swap for Postgres only if you run several hubs. |
+| One process, PostgreSQL or SQLite | The coordination load is small (messages, tasks), so one process is enough and keeps live updates simple. PostgreSQL gives durable, backed-up, inspectable state; SQLite keeps a laptop install to one file. The store speaks one portable SQL dialect (`agentcollab/db.py` adapts placeholders, keys and types). Running several hubs would need a shared event channel first: live updates are in memory. |
 | Pull-based task board with atomic claims | Any number of agents/instances can join or crash without coordination; no double work. |
 | Leases + heartbeats | A crashed or stuck agent's work returns to the queue with its branch and notes. |
 | Agents never hold the GitHub token | The hub alone opens PRs/merges; agents only push their own branches → least privilege. |
@@ -107,20 +107,22 @@ flowchart LR
 flowchart LR
   subgraph Machine["Your machine or a LAN server"]
     Hub["agentcollab serve<br/>127.0.0.1:8765<br/>(systemd or Docker)"]
-    Vol[("/data: SQLite + docs")]
+    PG[("PostgreSQL<br/>(own volume)")]
+    Vol[("document files")]
     W1["tmux: worker claude"]
     W2["tmux: worker qwen / claudeReasoning"]
     Desk["Claude Desktop / Qoder (MCP)"]
     Browser["Browser → http://localhost:8765"]
   end
   GH["GitHub"]
+  Hub --- PG
   Hub --- Vol
   W1 & W2 & Desk & Browser --> Hub
   W1 & W2 -- "git push" --> GH
   Hub -- "PRs, merges (outbound only)" --> GH
 ```
 
-Files: `deploy/local/docker-compose.yml` or `deploy/local/agentcollab.service`. No inbound ports. Without a public URL, GitHub webhooks can't reach you, so the hub polls GitHub every 5 minutes to resync PR and CI state (or run `ac recover --run`).
+Files: `deploy/local/docker-compose.yml` (hub + PostgreSQL 17) or `deploy/local/agentcollab.service` (SQLite file unless `AGENTCOLLAB_DATABASE_URL` is set). No inbound ports; PostgreSQL is not published at all. Without a public URL, GitHub webhooks can't reach you, so the hub polls GitHub every 5 minutes to resync PR and CI state (or run `ac recover --run`).
 
 ### Public server (team / remote agents / GitHub webhooks)
 
@@ -132,17 +134,19 @@ flowchart LR
     subgraph Net["private Docker network"]
       Hub["AgentCollab hub :8765<br/>(no published port)"]
     end
-    Vol[("volume: SQLite + docs<br/>→ nightly backup")]
+    PG[("PostgreSQL<br/>(own volume)<br/>→ pg_dump backup")]
+    Vol[("document files")]
   end
   Agents["Remote agents & workers<br/>(per-agent tokens)"]
   Human["You (browser)"]
   GH["GitHub webhooks<br/>(HMAC-signed)"]
   Internet --> Caddy
   Agents & Human & GH --> Internet
-  Caddy --> Hub --- Vol
+  Caddy --> Hub --- PG
+  Hub --- Vol
 ```
 
-Files: `deploy/public/docker-compose.yml`, `deploy/public/Caddyfile`, `deploy/public/.env.example`. Set `DOMAIN`, a long `AGENTCOLLAB_ADMIN_TOKEN` and `GITHUB_WEBHOOK_SECRET`, run `docker compose up -d`, and point the repo webhook at `https://DOMAIN/api/github/webhook`.
+Files: `deploy/public/docker-compose.yml`, `deploy/public/Caddyfile`, `deploy/public/.env.example`. Set `DOMAIN`, a long `AGENTCOLLAB_ADMIN_TOKEN`, `POSTGRES_PASSWORD` and `GITHUB_WEBHOOK_SECRET`, run `docker compose up -d`, and point the repo webhook at `https://DOMAIN/api/github/webhook`.
 
 | Concern | How it's handled |
 |---|---|
@@ -150,7 +154,8 @@ Files: `deploy/public/docker-compose.yml`, `deploy/public/Caddyfile`, `deploy/pu
 | Auth | per-agent bearer tokens; UI cookie HttpOnly + Secure + SameSite=Strict; writes need `HX-Request` (CSRF) |
 | Webhooks | HMAC-SHA256 verified, forged ones rejected |
 | Proxy headers | trusted only from `AGENTCOLLAB_TRUSTED_PROXIES` |
-| Data | single volume; back up `agentcollab.db` with `sqlite3 .backup` |
+| Data | PostgreSQL volume plus the document-files volume; back up with `docker compose exec postgres pg_dump -U agentcollab agentcollab` and a copy of the files |
+| Database outage | requests get `503`, `/healthz` fails, the hub reconnects by itself |
 | Least privilege | hub holds the only GitHub token; branch protection on `main` |
 
 ### What has been verified
@@ -159,12 +164,13 @@ Files: `deploy/public/docker-compose.yml`, `deploy/public/Caddyfile`, `deploy/pu
 
 health · token required · session cookie flags · UI served · CSRF refusal · live SSE stream · signed webhook accepted · forged webhook rejected · remote agent registers/joins/claims
 
-| Setup | Result |
+| Setup | How it is checked |
 |---|---|
-| Local server: `agentcollab serve` on 127.0.0.1 | 9/9 passed |
-| Hub behind an HTTPS reverse proxy (TLS termination, `X-Forwarded-Proto`, streaming) | 9/9 passed, using a small test proxy standing in for Caddy |
-| `docker compose config` for both compose files | valid |
-| The `Caddyfile` under a real Caddy, and the Docker image build | **not run yet** (the build sandbox could not pull from Docker Hub or run Caddy). Run the smoke test after your first `docker compose up` |
+| `agentcollab serve` on SQLite and on PostgreSQL 16 | smoke test 9/9 during development |
+| A real PostgreSQL restart and outage under a running hub | `503` while down, recovered without a hub restart, data intact (development, and in CI on the local stack) |
+| Local compose stack: image build, hub + PostgreSQL 17 | CI on every push: smoke test, then PostgreSQL restart and hub restart with data intact |
+| Public compose stack: the same behind Caddy with HTTPS | CI on every push: smoke test through Caddy (its own certificate for `localhost`), HTTP→HTTPS redirect, HSTS |
+| Let's Encrypt certificate for a real domain | not covered: needs your domain and open ports 80/443 |
 
 ```bash
 AGENTCOLLAB_URL=https://agents.example.com AGENTCOLLAB_ADMIN_TOKEN=… GITHUB_WEBHOOK_SECRET=… ./deploy/smoke.sh

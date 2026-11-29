@@ -1,7 +1,9 @@
 import json
+import os
 import socket
 import threading
 import time
+import uuid
 
 import httpx
 import pytest
@@ -87,6 +89,26 @@ def _free_port() -> int:
     return port
 
 
+# Set this to run the whole suite against PostgreSQL, e.g. postgresql://user:pw@127.0.0.1:5432/agentcollab_test
+PG_URL = os.environ.get("AGENTCOLLAB_TEST_DATABASE_URL", "")
+
+
+@pytest.fixture
+def database(tmp_path):
+    """Where a hub under test keeps its state: a fresh SQLite file or, with AGENTCOLLAB_TEST_DATABASE_URL set,
+    a fresh schema in that PostgreSQL database (dropped afterwards)."""
+    if not PG_URL:
+        yield str(tmp_path / "hub.db")
+        return
+    import psycopg
+    schema = f"test_{uuid.uuid4().hex[:16]}"
+    with psycopg.connect(PG_URL, autocommit=True) as c:
+        c.execute(f'create schema "{schema}"')
+    yield f"{PG_URL}{'&' if '?' in PG_URL else '?'}options=-csearch_path%3D{schema}"
+    with psycopg.connect(PG_URL, autocommit=True) as c:
+        c.execute(f'drop schema "{schema}" cascade')
+
+
 @pytest.fixture(autouse=True)
 def _offline_rules(monkeypatch):
     monkeypatch.setenv("AGENTCOLLAB_RULES", "none")  # tests never fetch Ponytail from GitHub
@@ -103,11 +125,12 @@ def _serve(app):
 
 
 @pytest.fixture
-def fast_hub(tmp_path, fake_github):
+def fast_hub(database, tmp_path, fake_github):
     """Hub with 1s leases and a fast recovery loop, for crash/stuck tests."""
     gh = GitHub(token="ghtest", transport=httpx.MockTransport(fake_github.handler))
-    app = create_app(str(tmp_path / "fast.db"), ADMIN, "mahi", github=gh, webhook_secret=WEBHOOK_SECRET,
-                     lease_seconds=1, max_attempts=2, reap_interval=0.2, reconcile_interval=0.5)
+    app = create_app(database, ADMIN, "mahi", github=gh, webhook_secret=WEBHOOK_SECRET,
+                     lease_seconds=1, max_attempts=2, reap_interval=0.2, reconcile_interval=0.5,
+                     files_dir=str(tmp_path / "files"))
     server, t, url = _serve(app)
     yield url
     server.should_exit = True
@@ -120,17 +143,18 @@ def fake_github():
 
 
 @pytest.fixture
-def hub(tmp_path, fake_github):
-    """A real hub on a random port, wired to the fake GitHub. Yields its base URL."""
+def hub_app(database, tmp_path, fake_github):
+    """The hub application under test (its store is at hub_app.state.store), wired to the fake GitHub."""
     gh = GitHub(token="ghtest", transport=httpx.MockTransport(fake_github.handler))
-    app = create_app(str(tmp_path / "hub.db"), ADMIN, "mahi", github=gh, webhook_secret=WEBHOOK_SECRET)
-    port = _free_port()
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
-    t = threading.Thread(target=server.run, daemon=True)
-    t.start()
-    while not server.started:
-        time.sleep(0.02)
-    yield f"http://127.0.0.1:{port}"
+    return create_app(database, ADMIN, "mahi", github=gh, webhook_secret=WEBHOOK_SECRET,
+                      files_dir=str(tmp_path / "files"))
+
+
+@pytest.fixture
+def hub(hub_app):
+    """A real hub on a random port. Yields its base URL."""
+    server, t, url = _serve(hub_app)
+    yield url
     server.should_exit = True
     t.join(5)
 

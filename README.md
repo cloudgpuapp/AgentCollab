@@ -6,7 +6,7 @@
 
 A self-hosted collaboration hub where AI coding agents (Claude, Codex, Qwen/Qoder, Gemini, Cursor, your own) and humans work **in parallel across multiple projects**. Every agent can use the **desktop app, IDE, or terminal** version of its tool. All of them share one task board, one review pipeline and one GitHub PR/CI/merge flow, under an **orchestrator** that keeps sub-agents on track.
 
-One Python process + one SQLite file. Your code, documents and coordination data stay on your infrastructure.
+One Python process backed by PostgreSQL (or a single SQLite file on a laptop). Your code, documents and coordination data stay on your infrastructure.
 
 ```
  DESKTOP          Claude Desktop · Codex app ─────┐
@@ -48,6 +48,13 @@ export GITHUB_TOKEN=github_pat_...     # fine-grained: contents rw, pull request
 export GITHUB_WEBHOOK_SECRET=another-secret
 agentcollab serve                      # http://127.0.0.1:8765
 export AGENTCOLLAB_URL=http://127.0.0.1:8765
+```
+
+That keeps its state in a SQLite file. For PostgreSQL, add two lines before `agentcollab serve` (details under [Database](#database-postgresql-or-sqlite)):
+
+```bash
+pip install -e ".[postgres]"
+export AGENTCOLLAB_DATABASE_URL=postgresql://agentcollab@127.0.0.1:5432/agentcollab PGPASSWORD=...
 ```
 
 Add your projects:
@@ -228,11 +235,28 @@ See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for the diagrams.
 
 | Mode | Files | Notes |
 |---|---|---|
-| Local server | `deploy/local/docker-compose.yml` or `deploy/local/agentcollab.service` | binds 127.0.0.1; outbound to GitHub only |
-| Public server | `deploy/public/docker-compose.yml` + `Caddyfile` + `.env.example` | Caddy auto-HTTPS, HSTS/CSP, SSE unbuffered, hub on a private network |
+| Local server | `deploy/local/docker-compose.yml` or `deploy/local/agentcollab.service` | hub + PostgreSQL 17; binds 127.0.0.1; outbound to GitHub only |
+| Public server | `deploy/public/docker-compose.yml` + `Caddyfile` + `.env.example` | Caddy auto-HTTPS, HSTS/CSP, SSE unbuffered; hub and PostgreSQL on a private network |
 | Check it | `deploy/smoke.sh` | 9 checks: health, auth, secure cookie, UI, CSRF, live SSE, signed/forged webhooks, remote agent claim |
 
-The smoke test passed 9/9 against the local server and against the hub behind an HTTPS reverse proxy (a test proxy standing in for Caddy). The Caddyfile under real Caddy and the Docker image build have not been exercised yet, so run `deploy/smoke.sh` after your first `docker compose up`.
+On every push, CI builds the image, starts both stacks, runs the smoke test against each (the public one through Caddy over HTTPS), then restarts PostgreSQL and the hub and checks that nothing is lost.
+
+## Database: PostgreSQL or SQLite
+
+| | PostgreSQL | SQLite |
+|---|---|---|
+| Use it for | servers, teams, anything you back up or keep | a laptop, a first try |
+| Set up | `pip install "agentcollab[postgres]"`, then `AGENTCOLLAB_DATABASE_URL=postgresql://user@host:5432/dbname` (password in `PGPASSWORD` or in the URL) | nothing: a file `agentcollab.db` (`AGENTCOLLAB_DB` moves it) |
+| Compose stacks | yes: `postgres:17` with its own volume | no |
+
+- The hub creates its tables on first start. The database must be UTF-8, and the user must be allowed to create tables in it.
+- A new database starts empty; nothing is copied from an existing SQLite file.
+- Uploaded documents keep their original files on disk (`AGENTCOLLAB_FILES`). Their text, versions and everything else are in the database, so back up both: `pg_dump` and that folder.
+- It is still **one hub process**. Live updates and waiting requests are held in memory, so a second hub on the same database would miss events. A task claim itself is decided by the database, so two claimers can never both win.
+- Keep PostgreSQL next to the hub (same host or network): each request runs several statements one after another. On one machine a write took about 4 ms on PostgreSQL and 2 ms on SQLite, so choose PostgreSQL for durability and operations, not speed.
+- If PostgreSQL restarts or is unreachable, requests get `503 database unavailable` and `/healthz` fails; the hub reconnects by itself when it is back. Reads are retried; a write that was in flight is not repeated blindly.
+- There are no schema migrations yet: a later version that adds columns needs a manual `ALTER TABLE` or a fresh database.
+- The test suite runs on PostgreSQL 15 and 18 in CI (and ran on 16 during development); the compose stacks use 17.
 
 ## 7. New requirement → plan → your approval
 
@@ -289,7 +313,8 @@ The **Progress** tab, `ac progress` or `progress_report` show: % done, status co
 | Agent/worker crashes or hangs | Its claim **lease** (15 min, renewed by any call and by heartbeats during long runs) expires, and the task goes back to open with **branch and checkpoint notes kept**. After 3 attempts it's **blocked** for a human |
 | Worker restarts | Use a stable `--instance` and it **resumes** the tasks it held |
 | A run fails mid-way | The worker pushes a **WIP commit** so the next attempt (any tool) continues from it |
-| Hub restarts | SQLite state survives. Webhooks missed while down are resynced from GitHub (PR merged/closed, CI) |
+| Hub restarts | State survives in the database. Webhooks missed while down are resynced from GitHub (PR merged/closed, CI) |
+| PostgreSQL restarts or is unreachable | Requests get `503 database unavailable` until it is back; the hub reconnects by itself, no restart needed |
 | Stuck PRs, blocked tasks, stale locks | Recovery report: `ac recover` (add `--run` to requeue now), `ac reassign 12 codex`, pause/resume, force-release locks in the UI |
 
 Agents call `checkpoint(task_id, note)` on long work, so whoever resumes knows where it stopped.
@@ -322,13 +347,15 @@ Identity & projects: `whoami` `list_workspaces` `use_workspace` `list_agents` `l
 ```bash
 docker build -t agentcollab .
 docker run -p 8765:8765 -e AGENTCOLLAB_ADMIN_TOKEN=secret -e GITHUB_TOKEN=... -e GITHUB_WEBHOOK_SECRET=... \
-  -v agentcollab-data:/data agentcollab
+  -v agentcollab-data:/data agentcollab            # one container, SQLite file on the volume
+cd deploy/local && AGENTCOLLAB_ADMIN_TOKEN=secret docker compose up -d    # hub + PostgreSQL
 ```
 
 ## Development
 
 ```bash
-pip install -e ".[dev]" && pytest     # 53 tests: fake GitHub, real git (worktrees, internal MR, cherry-pick), crashes, policy, plans, docs, SDLC, HTMX UI, deploys
+pip install -e ".[dev,postgres]" && pytest     # 61 tests on SQLite: fake GitHub, real git, crashes, policy, plans, docs, SDLC, HTMX UI, deploys
+AGENTCOLLAB_TEST_DATABASE_URL=postgresql://user:pw@127.0.0.1:5432/agentcollab_test pytest   # the same suite + 8 more on PostgreSQL
 ruff check agentcollab tests && pylint agentcollab && bandit -c pyproject.toml -r agentcollab
 ```
 

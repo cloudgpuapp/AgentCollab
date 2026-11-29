@@ -1,4 +1,6 @@
-# Local server without Docker: systemd unit. Install with
+# Local server without Docker: systemd unit. /etc/agentcollab.env holds AGENTCOLLAB_ADMIN_TOKEN and, for PostgreSQL,
+# AGENTCOLLAB_DATABASE_URL=postgresql://agentcollab@127.0.0.1:5432/agentcollab plus PGPASSWORD (without them the hub
+# keeps a SQLite file in its working directory). Install with
 #   sudo useradd -r -m -d /var/lib/agentcollab agentcollab && sudo -u agentcollab pip install --user /path/to/AgentCollab
 #   sudo cp agentcollab.service /etc/systemd/system/ && sudo systemctl enable --now agentcollab
 [Unit]

@@ -1,25 +1,54 @@
-# Public server: Caddy terminates HTTPS (automatic Let's Encrypt) and proxies to the hub on a private network.
-#   cp .env.example .env  # fill in DOMAIN, tokens
+# Public server: Caddy terminates HTTPS (automatic Let's Encrypt) and proxies to the hub; the hub and its
+# PostgreSQL sit on a private network with no published ports.
+#   cp .env.example .env  # fill in DOMAIN, tokens, POSTGRES_PASSWORD
 #   docker compose up -d
 services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: agentcollab
+      POSTGRES_DB: agentcollab
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_INITDB_ARGS: --encoding=UTF8
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks: [internal]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U agentcollab -d agentcollab"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
   hub:
     build: ../..
     image: agentcollab:latest
     restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
     environment:
       AGENTCOLLAB_ADMIN_TOKEN: ${AGENTCOLLAB_ADMIN_TOKEN:?set AGENTCOLLAB_ADMIN_TOKEN}
       AGENTCOLLAB_HUMAN: ${AGENTCOLLAB_HUMAN:-human}
       AGENTCOLLAB_TRUSTED_PROXIES: "*"   # only Caddy can reach the hub (no published ports)
+      AGENTCOLLAB_DATABASE_URL: postgresql://agentcollab@postgres:5432/agentcollab
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}   # kept out of the URL, so it never needs URL-encoding
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
       GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:?set GITHUB_WEBHOOK_SECRET}
     volumes:
-      - agentcollab-data:/data
+      - agentcollab-files:/data          # original files of uploaded documents
     networks: [internal]
     expose: ["8765"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8765/healthz')"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
   caddy:
     image: caddy:2
     restart: unless-stopped
-    depends_on: [hub]
+    depends_on:
+      hub:
+        condition: service_healthy
     environment:
       DOMAIN: ${DOMAIN:?set DOMAIN, e.g. agents.example.com}
     ports:
@@ -32,5 +61,6 @@ services:
 networks:
   internal: {}
 volumes:
-  agentcollab-data:
+  postgres-data:
+  agentcollab-files:
   caddy-data:

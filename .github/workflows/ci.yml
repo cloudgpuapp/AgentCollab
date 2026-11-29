@@ -1,11 +1,15 @@
 name: ci
 on:
   push:
-    branches: [main]
+    branches: [main, "wip/**"]
   pull_request:
 
 permissions:
   contents: read
+
+defaults:
+  run:
+    shell: bash   # -eo pipefail: a failing command in a pipe fails the step
 
 jobs:
   quality:
@@ -22,7 +26,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: pip install -e ".[dev]" ruff pylint bandit pip-audit pytest-cov
+      - run: pip install -e ".[dev,postgres]" ruff pylint bandit pip-audit pytest-cov
       - name: lint (ruff)
         run: ruff check agentcollab tests
       - name: pylint
@@ -31,10 +35,113 @@ jobs:
         run: bandit -c pyproject.toml -r agentcollab -ll
       - name: pip-audit (declared dependencies only)
         run: pip-audit .
-      - name: tests + coverage
+      - name: tests + coverage (SQLite)
         run: pytest -q --cov=agentcollab --cov-report=xml --cov-fail-under=75
       - name: SonarQube scan
         if: matrix.python == '3.13' && env.SONAR_TOKEN != ''
         uses: SonarSource/sonarqube-scan-action@v5
         env:
           SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+
+  postgres:
+    name: tests on PostgreSQL ${{ matrix.postgres }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["15", "18"]
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      AGENTCOLLAB_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -e ".[dev,postgres]"
+      - name: the whole suite against PostgreSQL (no test may be skipped)
+        run: |
+          pytest -q -rs | tee pytest.log
+          if grep -Eq "[0-9]+ skipped" pytest.log; then echo "a test was skipped"; exit 1; fi
+
+  deploy:
+    name: compose stacks (image build, PostgreSQL, Caddy, smoke test)
+    runs-on: ubuntu-latest
+    env:
+      AGENTCOLLAB_ADMIN_TOKEN: ci-admin-token-0123456789abcdef
+      GITHUB_WEBHOOK_SECRET: ci-webhook-secret
+      POSTGRES_PASSWORD: ci-postgres-password
+      GITHUB_TOKEN: ""          # the hub under test must not talk to GitHub
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5   # the smoke test parses JSON with python
+        with:
+          python-version: "3.13"
+
+      - name: "local stack: build the image, start hub + PostgreSQL, smoke test"
+        working-directory: deploy/local
+        run: |
+          docker compose up -d --build --wait
+          curl -fsS http://127.0.0.1:8765/healthz | tee /dev/stderr | grep -q '"database":"postgresql"'
+          AGENTCOLLAB_URL=http://127.0.0.1:8765 ../smoke.sh
+
+      - name: "local stack: the state is in PostgreSQL"
+        working-directory: deploy/local
+        run: |
+          rows=$(docker compose exec -T postgres psql -U agentcollab -d agentcollab -Atc "select count(*) from tasks where title like 'smoke task%'")
+          echo "smoke tasks stored in PostgreSQL: $rows"; test "$rows" = 1
+          docker compose exec -T postgres psql -U agentcollab -d agentcollab -Atc "show server_version"
+
+      - name: "local stack: PostgreSQL restarts under the running hub, the hub recovers by itself"
+        working-directory: deploy/local
+        run: |
+          healthy() { curl -fsS http://127.0.0.1:8765/healthz 2>/dev/null | grep -q '"ok":true'; }
+          tasks() { curl -fsS -H "X-Agent-Token: $AGENTCOLLAB_ADMIN_TOKEN" http://127.0.0.1:8765/api/tasks; }
+          started=$(docker inspect -f '{{.State.StartedAt}}' "$(docker compose ps -q hub)")
+          docker compose stop postgres
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8765/healthz); echo "while PostgreSQL is down: HTTP $code"; test "$code" = 503
+          docker compose start postgres
+          for i in $(seq 1 40); do healthy && break; sleep 2; done; healthy
+          test "$started" = "$(docker inspect -f '{{.State.StartedAt}}' "$(docker compose ps -q hub)")"   # the hub was not restarted
+          tasks | grep -q "smoke task"
+          docker compose restart hub
+          for i in $(seq 1 40); do healthy && break; sleep 2; done; healthy
+          tasks | grep -q "smoke task"
+
+      - name: "local stack: logs, then remove it"
+        if: always()
+        working-directory: deploy/local
+        run: |
+          docker compose logs --no-color --tail 80 || true
+          docker compose down -v
+
+      - name: "public stack: hub + PostgreSQL behind Caddy with HTTPS, smoke test through the proxy"
+        working-directory: deploy/public
+        env:
+          DOMAIN: localhost      # Caddy issues a certificate from its own CA for localhost
+        run: |
+          docker compose up -d --build --wait
+          healthy() { curl -ksf https://localhost/healthz 2>/dev/null | grep -q '"database":"postgresql"'; }
+          for i in $(seq 1 40); do healthy && break; sleep 2; done; healthy
+          AGENTCOLLAB_URL=https://localhost INSECURE=1 ../smoke.sh
+          redirect=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' http://localhost/healthz); echo "plain HTTP: $redirect"
+          test "$redirect" = "308 https://localhost/healthz"
+          curl -ksI https://localhost/healthz | grep -i "strict-transport-security"
+          if curl -s --max-time 3 http://127.0.0.1:8765/healthz; then echo "the hub must not be published"; exit 1; fi
+          if (exec 3<>/dev/tcp/127.0.0.1/5432) 2>/dev/null; then echo "PostgreSQL must not be published"; exit 1; fi
+
+      - name: "public stack: logs, then remove it"
+        if: always()
+        working-directory: deploy/public
+        env:
+          DOMAIN: localhost
+        run: |
+          docker compose logs --no-color --tail 80 || true
+          docker compose down -v

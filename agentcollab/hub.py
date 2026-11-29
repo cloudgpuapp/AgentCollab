@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 import secrets
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from . import __version__
+from .db import DatabaseUnavailable, is_postgres
 from .github import GitHub, GitHubError, verify_signature
 from .store import Store, StoreError
 
@@ -267,7 +269,9 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                lease_seconds: float | None = None, max_attempts: int | None = None,
                reap_interval: float = 30, reconcile_interval: float = 300,
                files_dir: str | None = None) -> FastAPI:
-    db_path = db_path or os.environ.get("AGENTCOLLAB_DB", "agentcollab.db")
+    # a postgresql:// URL, or a SQLite file path (the zero-setup default)
+    db_path = (db_path or os.environ.get("AGENTCOLLAB_DATABASE_URL")
+               or os.environ.get("AGENTCOLLAB_DB", "agentcollab.db"))
     admin_token = admin_token or os.environ.get("AGENTCOLLAB_ADMIN_TOKEN")
     human_name = human_name or os.environ.get("AGENTCOLLAB_HUMAN", "human")
     webhook_secret = webhook_secret if webhook_secret is not None else os.environ.get("GITHUB_WEBHOOK_SECRET", "")
@@ -279,13 +283,25 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
 
     from .store import LEASE_SECONDS, MAX_ATTEMPTS
 
-    files_root = Path(files_dir or os.environ.get("AGENTCOLLAB_FILES")
-                      or Path(db_path).resolve().parent / "agentcollab-files")
+    # uploaded documents keep their original files on disk (the database holds their text and history)
+    if files_dir or os.environ.get("AGENTCOLLAB_FILES"):
+        files_root = Path(files_dir or os.environ["AGENTCOLLAB_FILES"])
+    elif is_postgres(db_path):
+        files_root = Path("agentcollab-files").resolve()
+    else:
+        files_root = Path(db_path).resolve().parent / "agentcollab-files"
     store = Store(db_path,
                   lease_seconds or float(os.environ.get("AGENTCOLLAB_LEASE_SECONDS", LEASE_SECONDS)),
                   max_attempts or int(os.environ.get("AGENTCOLLAB_MAX_ATTEMPTS", MAX_ATTEMPTS)))
     events = Events()
 
+    # The admin token identifies one operator. A database that already ties it to another name (the operator
+    # was renamed in the environment) is refused with the way out, not "fixed" by guessing who is who.
+    holder = store.agent_by_token(admin_token)
+    if holder and holder["name"] != human_name:
+        store.close()
+        raise RuntimeError(f"the admin token already belongs to {holder['name']!r} in this database: start with "
+                           f"AGENTCOLLAB_HUMAN={holder['name']}, or use a different AGENTCOLLAB_ADMIN_TOKEN")
     if store.get_agent(human_name) is None:
         store.register_agent(human_name, runtime="web", kind="human", token=admin_token)
     else:
@@ -364,11 +380,14 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
     async def lifespan(_app: FastAPI):
         if generated:
             print(f"\n  AgentCollab admin token (log in to the UI as '{human_name}'):\n  {admin_token}\n", flush=True)
+        version = f" (PostgreSQL {store.db.version})" if store.db.name == "postgresql" else ""
+        print(f"  Database: {store.db.where}{version}", flush=True)
         if not gh.enabled:
             print("  GitHub not configured (set GITHUB_TOKEN to enable PRs, CI gating and merges)", flush=True)
         task = asyncio.create_task(reaper())
         yield
         task.cancel()
+        store.close()
 
     app = FastAPI(title="AgentCollab", version=__version__, lifespan=lifespan)
     app.state.store = store
@@ -382,6 +401,13 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
     @app.exception_handler(GitHubError)
     async def gh_error(_: Request, exc: GitHubError):
         return JSONResponse({"detail": str(exc)}, status_code=502)
+
+    @app.exception_handler(DatabaseUnavailable)
+    async def database_down(_: Request, exc: DatabaseUnavailable):
+        # the reason (host, error) goes to the hub's log; callers only learn that they should retry
+        print(f"  database unavailable: {exc}", file=sys.stderr, flush=True)
+        return JSONResponse({"ok": False, "detail": "database unavailable, try again shortly"}, status_code=503,
+                            headers={"Retry-After": "5"})
 
     # ---------- auth ----------
     def principal(
@@ -656,7 +682,8 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
 
     @app.get("/healthz")
     async def health():
-        return {"ok": True, "github": gh.enabled, "webhook": bool(webhook_secret)}
+        store.db.ping()  # an unreachable database answers 503 through the handler above
+        return {"ok": True, "database": store.db.name, "github": gh.enabled, "webhook": bool(webhook_secret)}
 
     # ---------- agents ----------
     @app.get("/api/me")

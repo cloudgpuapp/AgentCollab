@@ -23,7 +23,10 @@ def cmd_serve(args) -> None:
 
     from .hub import create_app
 
-    app = create_app(args.db, args.admin_token, args.human)
+    try:
+        app = create_app(args.db, args.admin_token, args.human)
+    except RuntimeError as e:  # database unreachable, wrong encoding, PostgreSQL driver not installed
+        sys.exit(f"error: {e}")
     # behind Caddy/nginx: trust X-Forwarded-* only from the proxy (default: localhost)
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning", proxy_headers=True,
                 forwarded_allow_ips=os.environ.get("AGENTCOLLAB_TRUSTED_PROXIES", "127.0.0.1"))
@@ -489,7 +492,8 @@ def main(argv: list[str] | None = None) -> None:
     s = sub.add_parser("serve", help="run the hub + web UI")
     s.add_argument("--host", default=os.environ.get("AGENTCOLLAB_HOST", "127.0.0.1"))
     s.add_argument("--port", type=int, default=int(os.environ.get("AGENTCOLLAB_PORT", "8765")))
-    s.add_argument("--db", default=None, help="SQLite path (env AGENTCOLLAB_DB)")
+    s.add_argument("--db", default=None, help="postgresql://user@host:5432/dbname (env AGENTCOLLAB_DATABASE_URL), "
+                                              "or a SQLite file path (env AGENTCOLLAB_DB, the default)")
     s.add_argument("--admin-token", default=None, help="env AGENTCOLLAB_ADMIN_TOKEN; generated if unset")
     s.add_argument("--human", default=None, help="operator name (env AGENTCOLLAB_HUMAN, default 'human')")
     s.set_defaults(fn=cmd_serve)
