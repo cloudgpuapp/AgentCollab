@@ -630,12 +630,15 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
             raise StoreError("branch was behind its base and has been updated; merge again after CI", 409)
         res = gh.merge(ws["repo"], t["pr_number"], t["merge_method"] or ws["merge_method"],
                        f"{t['title']} (#{t['pr_number']})")
-        gh.delete_branch(ws["repo"], t["branch"])
+        kept = gh.delete_branch(ws["repo"], t["branch"])
         t = store.update_task(t["id"], status="merged", merge_sha=res.get("sha"))
         await task_changed(t)
-        await log(by, "pr.merged", f"task:{t['id']}", {"pr": t["pr_number"]})
+        await log(by, "pr.merged", f"task:{t['id']}", {"pr": t["pr_number"], "branch_kept": kept or ""})
         await say(t["room"], f"🎉 PR #{t['pr_number']} merged into {t['base']} — task #{t['id']} {t['title']}"
                              f" @{t['claimed_by']}")
+        if kept:    # merged all the same; somebody removes the branch by hand, or gives the token that right
+            await say(t["room"], f"⚠️ Branch `{t['branch']}` of the merged PR #{t['pr_number']} is still on "
+                                 f"GitHub: {kept[:300]}")
         await subtask_finished(t)
         return t
 

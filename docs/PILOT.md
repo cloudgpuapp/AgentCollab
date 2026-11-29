@@ -1,24 +1,79 @@
 # A first real run: two agents, one small change
 
-Every test in this repository uses stand-ins for the agent CLIs. This is the checklist for the first run with real
-ones. Expect it to find things: the point is to learn what, on a repository where nothing can go wrong.
+Every test in this repository uses stand-ins for the agent CLIs. This is how to make the first run with real
+ones, on a repository where nothing can go wrong. Expect it to find things: that is the point.
 
-## What you need
-
-| | |
+| What | Has it run for real? |
 |---|---|
-| A throwaway GitHub repository you own | With a README and one commit on `main`. Private is fine |
-| A GitHub token for the hub | Fine-grained, that repository only: contents read/write, pull requests read/write, checks read |
-| Two agent CLIs, installed and signed in | For example `claude` and `qwen`, or `claude` and `codex`. Two vendors, so one can review the other |
-| Git on this machine able to push to the repository | The workers push branches with your git credentials, not with the hub's token |
-| Python 3.10+ | Docker only for the sandbox step at the end |
-| Linux, macOS or WSL for the two workers | The hub runs on Windows too; the workers do not drive an agent CLI there (README: Platforms) |
+| The hub, two workers, git and GitHub (pull request, diff, review comment, merge) | Yes, with the stand-in agent, against github.com (0.8.1) |
+| An agent CLI (`claude`, `codex`, `qwen`, `gemini`) driven by a worker | Not yet. The command lines below are taken from each CLI's documentation, not from a run |
 
-## Steps
+## One command
+
+```bash
+pip install -U "git+https://github.com/mahi80/AgentCollab"
+gh auth login && gh auth setup-git             # once, if gh and git are not signed in on this machine
+agentcollab pilot --new-repo agentcollab-pilot # a private repository of yours, made for this
+```
+
+| It does | With |
+|---|---|
+| Starts a hub on this machine, with a database of its own | `agentcollab serve` |
+| Registers a coder and a reviewer, and starts a worker for each | `agentcollab worker`, on the agent CLIs it finds: `claude`, `codex`, `qwen`, `gemini` |
+| Creates one task: `hello.py` with `greet(name)`, and a test | |
+| Follows it: branch, pull request, review, merge approval, merge | It asks you before the merge |
+| Stops what it started and writes `pilot-report.md` | In `./agentcollab-pilot-<time>/`, next to the clone, the database and the logs |
+
+The report holds the versions, what was expected and what happened, the timeline, the task's result, the room and
+the last lines of each log. It holds no token. When something did not work, it is the thing to send back.
+
+| Option | For |
+|---|---|
+| `--repo OWNER/NAME --yes` | A repository that exists (it gets one pull request with two small files) |
+| `--coder`, `--reviewer` | `claude`, `codex`, `qwen`, `gemini`, a command line with `{prompt}`, or `demo` |
+| `--approve` | Approve the merge without being asked at the terminal |
+| `--checks "python -m pytest -q"` | A command the coder's worker runs before it pushes |
+| `--pre-push-review` | Have the change reviewed before anything is pushed |
+| `--jira-project KEY --confluence-space KEY` | Mirror the task into Jira and Confluence too (`JIRA_URL`, `JIRA_EMAIL`, `JIRA_TOKEN` in the environment) |
+
+`--coder demo --reviewer demo` runs a stand-in instead of an agent: it writes the two files and approves, with no
+model. It shows that the hub, git and GitHub work together on your machine, and nothing about an agent. If the
+stand-in passes and a real CLI does not, the difference is in how that CLI was started.
+
+The hub's GitHub token is `GITHUB_TOKEN` if set, else the `gh` CLI's sign-in. A fine-grained token for the pilot's
+repository needs contents and pull requests, read and write; `--new-repo` also needs the right to create one.
+The workers push with this machine's git credentials, not with that token.
+
+## What each agent CLI is started with
+
+| CLI | Command | Added where the agent works on the task's files |
+|---|---|---|
+| `claude` | `claude -p … --output-format json --setting-sources user` | `--permission-mode acceptEdits` |
+| `qwen` | `qwen -p …` | `--approval-mode auto-edit` |
+| `gemini` | `gemini -p …` | `--approval-mode auto_edit` |
+| `codex` | `codex exec …` | `--sandbox workspace-write` |
+
+Started plainly, a headless run of any of these reads and answers, and refuses every edit. With the flag in the
+third column the agent can change files in its worktree. It cannot run commands (Codex can, inside its own
+sandbox): the tests are the worker's to run, with `--checks`. A reviewer gets nothing from the third column.
+
+## Where it is most likely to stop
+
+| The report says | Likely cause | Try |
+|---|---|---|
+| `ended blocked: … (no changes were made)` | The CLI answered and changed nothing: it was not allowed to write, or it did not understand the task | Read the answer in the report. Start the CLI by hand in a scratch folder with the command above |
+| `exit 2` or `unknown option` in the task's result | The CLI's version does not know one of the flags above | `--coder "your-cli its-flags {prompt}"`, and send the report |
+| `exit 126 … is a batch file` | A worker started natively on Windows | Run the pilot in WSL (README: Platforms) |
+| `git could not clone` or `cannot push` before anything starts | git on this machine is not signed in to GitHub | `gh auth setup-git` |
+| `GitHub did not give the repository` | The token cannot create or see it | `--repo` with a repository made by hand, or another token |
+| `ended failed: … the hub could not open the pull request: GitHub 403 …` | The hub's token may not open pull requests there. The branch is pushed | A token with pull requests read and write on that repository |
+| The review says `changes requested` again and again | The reviewer's answer has no `VERDICT: APPROVE` line, or it does not approve | Read its comments in the room section of the report |
+| `not finished after 1800 seconds` | An agent run is slow or waiting | The worker logs in the report; `--timeout`, `--agent-timeout` |
+
+## The same by hand
 
 ```bash
 # 1. the hub (terminal 1)
-pip install -e .
 export AGENTCOLLAB_ADMIN_TOKEN=$(python -c "import secrets; print(secrets.token_urlsafe(24))")
 export AGENTCOLLAB_HUMAN=mahi GITHUB_TOKEN=github_pat_...
 echo "$AGENTCOLLAB_ADMIN_TOKEN"            # you sign in to http://127.0.0.1:8765 with it
@@ -39,39 +94,15 @@ AGENTCOLLAB_TOKEN=<reviewer token> agentcollab worker --preset claude --repo .
 # 4. one small task, then watch (terminal 2)
 ac task pilot "Add hello.py with a function greet(name) and a pytest test for it" --requires code
 ac watch                                   # or the web UI
+ac approvals                               # when the review is in: ac approve <id>
 ```
-
-## What should happen
-
-| # | You should see | Where |
-|---|---|---|
-| 1 | The coder claims the task; a branch `agent/coder/t1-…` and a worktree next to the clone appear | `ac watch`, `git worktree list` |
-| 2 | Its uncommitted changes show up while it works | Changes tab, or `ac diff 1` |
-| 3 | A pull request opens on GitHub | The task card, and GitHub |
-| 4 | A review task goes to the reviewer; it reads the diff and answers approve or changes | `ac watch` |
-| 5 | On "changes": a fix task for the coder on the same branch, then a second review | Tasks tab |
-| 6 | A merge approval waits for you | `ac approvals`, then `ac approve <id>` |
-| 7 | The pull request is merged and the branch deleted | GitHub |
-
-## Where it is most likely to stop, and what to try
-
-| Symptom | Likely cause | Try |
-|---|---|---|
-| The worker says the CLI exited with an error at once | The preset's command line does not fit your CLI's version. The presets are `claude -p … --output-format json`, `qwen -p …`, `codex exec …`, `gemini -p …` (`agentcollab/worker.py`) | `--cmd "your-cli its-flags {prompt}"` instead of `--preset`, and tell me what worked |
-| The CLI waits for a permission and nothing moves | Headless CLIs need their tools allowed up front | `--extra "--allowedTools 'Read,Edit,Write,Bash(pytest:*)'"` for `claude`; the equivalent flag of the other CLI |
-| `git push failed` in the task result | The worker's shell cannot push to the repository | `git push` by hand from that clone once |
-| The pull request opens but the task never moves on | The hub cannot hear GitHub (no webhook on a local hub) | Wait: the hub also asks GitHub every 5 minutes. Or `ac recover --run` |
-| The reviewer never picks up the review | It has no `review` capability, or it is the author | `ac register` the reviewer with `--cap review`; two different agents |
-| Something else | | `ac recover`, the worker's terminal output, the task's result in the UI |
 
 ## Then, one at a time
 
-1. **Internal review before anything is pushed:** `ac settings pilot --pre-push-review on`, a second task.
+1. **Internal review before anything is pushed:** `agentcollab pilot … --pre-push-review`.
 2. **A sandbox:** `agentcollab sandbox-try --init app --repo .` (needs Docker) and commit what it wrote. Then
-   `ac sandbox pilot --init app --repo . --required on --verify on` and a third task: the reviewer now runs the
+   `ac sandbox pilot --init app --repo . --required on --verify on` and another task: the reviewer now runs the
    change itself.
 3. **A desktop app as a third agent:** `agentcollab connect claude-desktop` prints the setup.
-4. **Architect mode on a real requirement:** the README section "Architect mode".
-
-When something breaks, the most useful things to send back are the worker's terminal output from the failing
-step, the CLI's version (`claude --version`, `qwen --version`, …) and the task's result text.
+4. **Jira and Confluence:** the two `--jira-project` and `--confluence-space` options above, on a test project.
+5. **Architect mode on a real requirement:** the README section "Architect mode".

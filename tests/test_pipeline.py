@@ -147,6 +147,29 @@ def test_full_pr_pipeline(hub, admin, agent, fake_github):
     assert same_vendor.claim()["id"] == nxt["id"]   # dependency unblocked by the merge
 
 
+def test_a_branch_github_would_not_delete_is_said_out_loud(admin, agent, fake_github):
+    """The merge is done either way. A token without the right to delete a branch used to leave it there
+    without a word."""
+    admin.create_workspace("app", "mahi80/app", ci_required=False, review_required=False)
+    author = agent("claude-code", "claude-code", ["code"], workspaces=["app"])
+    t = admin.create_task("app", "Add CSV export", requires=["code"])
+    branch = author.claim(task_id=t["id"])["branch"]
+    author.open_pr(t["id"])
+    fake_github.keeps_branches = "Resource not accessible by personal access token"
+    admin.decide(admin.approvals("pending")[0]["id"], True)
+    assert admin.task(t["id"])["status"] == "merged" and fake_github.merged == [1] and fake_github.deleted == []
+    said = [m["text"] for m in admin.messages("app")]
+    assert said[-1] == (f"⚠️ Branch `{branch}` of the merged PR #1 is still on GitHub: GitHub 403: Resource not "
+                        "accessible by personal access token")
+    # a repository that deletes merged branches by itself was faster: nothing to say
+    second = admin.create_task("app", "Add JSON export", requires=["code"])
+    author.claim(task_id=second["id"])
+    author.open_pr(second["id"])
+    fake_github.keeps_branches = "Reference does not exist"
+    admin.decide(admin.approvals("pending")[0]["id"], True)
+    assert admin.task(second["id"])["status"] == "merged" and "🎉 PR #2 merged" in admin.messages("app")[-1]["text"]
+
+
 def test_webhook_security_and_github_side_events(hub, admin, agent, fake_github):
     assert hook(hub, "ping", {}, secret="wrong").status_code == 401
     admin.create_workspace("app", "mahi80/app", ci_required=False, review_required=False)

@@ -13,6 +13,11 @@ DEFAULT_POLICY: dict = {
                         "infra/prod/**"],
     "dependency_files": ["requirements*.txt", "pyproject.toml", "package.json", "package-lock.json",
                          "poetry.lock", "go.mod", "Cargo.toml", "pom.xml", "build.gradle*"],
+    # What an agent CLI takes from the repository and acts on without asking: hooks, MCP servers, permissions
+    # and standing instructions. An agent that changes these changes what the next agent does.
+    "agent_config": [".claude/*", "*/.claude/*", ".codex/*", "*/.codex/*", ".gemini/*", "*/.gemini/*",
+                     ".qwen/*", "*/.qwen/*", ".cursor/*", "*/.cursor/*", ".mcp.json", ".cursorrules",
+                     "CLAUDE.md", "AGENTS.md", "GEMINI.md", "QWEN.md"],
     "max_tokens_per_task": 400_000,   # all runs of a task, incl. retries and fixes
     "enforce_task_paths": True,       # when a task lists paths, changes elsewhere are drift
     "max_sandbox_failures": 3,        # sandbox runs in a row that may fail before the task is paused (0 = never)
@@ -44,7 +49,11 @@ def merged_policy(overrides: dict | None) -> dict:
 
 
 def _match(path: str, patterns: list[str]) -> bool:
-    return any(fnmatch.fnmatch(path, pat) or fnmatch.fnmatch(path.rsplit("/", 1)[-1], pat) for pat in patterns)
+    """Does the path, or its file name, fit one of the patterns? Letter case does not count: macOS and Windows
+    open `claude.md` when a program asks for `CLAUDE.md`, and the hub answers the same on every system."""
+    path = path.lower()
+    name = path.rsplit("/", 1)[-1]
+    return any(fnmatch.fnmatchcase(path, pat.lower()) or fnmatch.fnmatchcase(name, pat.lower()) for pat in patterns)
 
 
 def parse_diff(diff: str) -> dict:
@@ -79,6 +88,10 @@ def check_diff(diff: str, policy: dict, task_paths: list[str] | None = None) -> 
     for path, f in files.items():
         if _match(path, policy["protected_paths"]):
             out.append({"rule": "protected_path", "severity": "block", "detail": f"{path} is protected"})
+        if _match(path, policy["agent_config"]):
+            out.append({"rule": "agent_config", "severity": "block",
+                        "detail": f"{path} configures or instructs agent CLIs (hooks, MCP servers, permissions, "
+                                  "standing instructions): a change to it is a person's decision"})
         if _match(path, policy["dependency_files"]):
             out.append({"rule": "dependency_change", "severity": "warn",
                         "detail": f"{path} changed: new dependencies need a reason (Ponytail: reuse first)"})

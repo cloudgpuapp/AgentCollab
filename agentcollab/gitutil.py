@@ -101,8 +101,8 @@ def apply_diff(wt: str, diff: str) -> None:
     """Apply a diff that only exists as text (an older worker, or a model pasted it). Text is lossy: binary files,
     CRLF line ends and other encodings do not survive it, which is why merge requests carry a patch as well."""
     # as bytes: a text pipe would turn every line end into CR LF on Windows, and then nothing applies
-    p = subprocess.run(["git", "apply", "--whitespace=nowarn", "-"], cwd=wt, input=(diff + "\n").encode(),  # noqa: S603, S607 # nosec B603 B607
-                       capture_output=True, check=False)
+    p = subprocess.run(["git", "apply", "--whitespace=nowarn", "-"], cwd=wt,  # noqa: S603, S607 # nosec B603 B607
+                       input=(diff + "\n").encode(), capture_output=True, check=False)
     if p.returncode != 0:
         why = (p.stderr or p.stdout).decode("utf-8", "replace").strip()[:400]
         raise RuntimeError(f"the diff does not apply: {why}")

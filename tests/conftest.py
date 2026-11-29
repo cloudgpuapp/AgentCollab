@@ -50,6 +50,8 @@ class FakeGitHub:
         self.n = 0
         self.compare_text = ""  # what /compare/ returns (branch diff before a PR)
         self.merge_methods, self.updated, self.dispatches = [], [], []
+        self.keeps_branches = ""    # set to a reason: GitHub then refuses to delete a branch
+        self.refuses_prs = ""       # set to a reason: GitHub then refuses to open a pull request
 
     def handler(self, req: httpx.Request) -> httpx.Response:
         path, m = req.url.path, req.method
@@ -57,6 +59,8 @@ class FakeGitHub:
         if m == "GET" and "/compare/" in path:
             return httpx.Response(200, text=self.compare_text)
         if m == "POST" and path.endswith("/pulls"):
+            if self.refuses_prs:
+                return httpx.Response(403, json={"message": self.refuses_prs})
             body = json.loads(req.content)
             for pr in self.prs.values():
                 if pr["head"] == body["head"] and pr["state"] == "open":
@@ -100,6 +104,8 @@ class FakeGitHub:
             self.dispatches.append((parts[-2], json.loads(req.content)))
             return httpx.Response(204)
         if m == "DELETE" and "/git/refs/heads/" in path:
+            if self.keeps_branches:
+                return httpx.Response(403, json={"message": self.keeps_branches})
             self.deleted.append(path.split("/git/refs/heads/")[1])
             return httpx.Response(204)
         return httpx.Response(404, json={"message": f"fake: {m} {path}"})

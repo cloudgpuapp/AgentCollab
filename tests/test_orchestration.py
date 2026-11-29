@@ -273,6 +273,22 @@ def test_ponytail_rules_default_and_fallback(monkeypatch, tmp_path):
     assert rules.get_rules("none")["text"] == ""
 
 
+def test_an_agent_cannot_rewrite_what_instructs_the_next_agent():
+    """`claude -p` runs the hooks in a repository's .claude/settings.json and connects the servers in its
+    .mcp.json without asking, and every CLI reads its instruction file. A change to any of them is a person's."""
+    def rules(path: str) -> list[tuple[str, str]]:
+        diff = f"diff --git a/{path} b/{path}\n+x\n"
+        return [(v["rule"], v["severity"]) for v in check_diff(diff, DEFAULT_POLICY)]
+    for path in (".claude/settings.json", ".claude/hooks/after.sh", "services/api/.claude/settings.local.json",
+                 ".mcp.json", "CLAUDE.md", "docs/CLAUDE.md", "AGENTS.md", ".codex/config.toml",
+                 ".gemini/settings.json", "GEMINI.md", ".qwen/settings.json", "QWEN.md", ".cursor/rules/style.mdc",
+                 ".cursorrules", "Claude.md", ".Claude/settings.json", "docs/agents.md"):   # case: as macOS reads it
+        assert rules(path) == [("agent_config", "block")], path
+    for path in ("README.md", "src/claude.py", "claude/notes.txt", "mcp.json.example", "docs/agents-guide.md"):
+        assert rules(path) == [], path
+    assert rules(".ENV.production") == [("protected_path", "block")]        # the same holds for every path rule
+
+
 def test_an_agent_cannot_accept_a_licence_for_you():
     """Emulator images ask for ACCEPT_EULA=Y. Written into the repository by an agent, that is the agent agreeing
     to licence terms in a person's name: a blocking finding, like a secret."""

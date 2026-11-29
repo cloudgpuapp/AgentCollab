@@ -58,6 +58,22 @@ class GitHub:
             raise GitHubError(f"GitHub {r.status_code}: {msg}")
         return r
 
+    def repo(self, repo: str) -> dict:
+        return self._req("GET", f"/repos/{repo}").json()
+
+    def create_repo(self, name: str, private: bool = True, description: str = "") -> dict:
+        """A new repository of the token's own account, with a first commit (a README). One of that name that is
+        already there is returned as it is; `created_now` tells the two apart."""
+        try:
+            made = self._req("POST", "/user/repos", json={"name": name, "private": private, "auto_init": True,
+                                                         "description": description}).json()
+            return {**made, "created_now": True}
+        except GitHubError as e:
+            if "already exists" not in str(e):
+                raise
+        owner = self._req("GET", "/user").json()["login"]
+        return {**self.repo(f"{owner}/{name}"), "created_now": False}
+
     def create_pr(self, repo: str, head: str, base: str, title: str, body: str, draft: bool = False) -> dict:
         try:
             return self._req("POST", f"/repos/{repo}/pulls",
@@ -131,8 +147,11 @@ class GitHub:
         """Start a workflow_dispatch run (e.g. deploy.yml with environment=staging)."""
         self._req("POST", f"/repos/{repo}/actions/workflows/{workflow}/dispatches", json={"ref": ref, "inputs": inputs})
 
-    def delete_branch(self, repo: str, branch: str) -> None:
+    def delete_branch(self, repo: str, branch: str) -> str | None:
+        """Delete a branch. Returns why GitHub did not, or None when it is gone (also when the repository
+        deletes merged branches by itself and was faster)."""
         try:
             self._req("DELETE", f"/repos/{repo}/git/refs/heads/{branch}")
-        except GitHubError:
-            pass
+        except GitHubError as e:
+            return None if "Reference does not exist" in str(e) else str(e)
+        return None

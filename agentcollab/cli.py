@@ -148,12 +148,18 @@ def cmd_worker(args) -> None:
         client=client, command=command, rooms=args.room or [], cwd=args.cwd or args.repo, timeout=args.timeout,
         require_approval=args.require_approval, max_agent_hops=args.max_hops, mcp=args.mcp,
         repo=args.repo, workspace=args.workspace, parallel=args.parallel, checks=args.checks,
-        supervisor=args.command == "orchestrate", adapter=adapter,
+        supervisor=args.command == "orchestrate", adapter=adapter, poll_wait=args.poll,
     )
     if args.once:
         w.step(wait=0)
     else:
         w.run_forever()
+
+
+def cmd_pilot(args) -> None:
+    from .pilot import Pilot
+
+    sys.exit(Pilot(args).run())
 
 
 def cmd_say(args) -> None:
@@ -575,7 +581,8 @@ def cmd_decide(args, approve: bool) -> None:
 
 
 def _worker_args(s) -> None:
-    s.add_argument("--preset", choices=["claude", "qwen", "codex", "gemini", "opencode", "claudereasoning", "echo"])
+    s.add_argument("--preset", choices=["claude", "qwen", "codex", "gemini", "opencode", "claudereasoning", "echo",
+                                        "demo"])
     s.add_argument("--cr-home", help="claudereasoning: your claudeReasoning checkout (env CLAUDE_REASONING_HOME)")
     s.add_argument("--cr-config", help="claudereasoning: checks config (env AGENT_DELIVERY_CONFIG)")
     s.add_argument("--cr-effort", default="high", help="claudereasoning: effort level")
@@ -590,6 +597,8 @@ def _worker_args(s) -> None:
                                     "\"ruff check . && pylint src --fail-under=9 && bandit -q -r src && pytest -q\"")
     s.add_argument("--instance", help="stable instance id so a restarted worker resumes its tasks")
     s.add_argument("--timeout", type=float, default=1800)
+    s.add_argument("--poll", type=float, default=20, help="seconds to wait for a mention before looking for a "
+                                                          "task again (default 20)")
     s.add_argument("--mcp", action="store_true", help="give the CLI the agentcollab MCP tools (claude preset)")
     s.add_argument("--require-approval", action="store_true", help="ask a human before running each task")
     s.add_argument("--max-hops", type=int, default=6, help="stop agent-to-agent ping-pong after N messages")
@@ -665,6 +674,31 @@ def main(argv: list[str] | None = None) -> None:
                                ("orchestrate", "run the supervisor: watches all live diffs, corrects or pauses")):
         s = sub.add_parser(cmd_name, help=cmd_help)
         _worker_args(s)
+
+    s = sub.add_parser("pilot", help="a first run in one command: a hub, a coder, a reviewer and one small task "
+                                     "on a throwaway repository (see docs/PILOT.md)")
+    s.add_argument("--new-repo", metavar="NAME", help="create a private repository of yours for the pilot "
+                                                      "(an existing one of that name is used as it is)")
+    s.add_argument("--repo", metavar="OWNER/NAME", help="use this repository: it gets one pull request with two "
+                                                        "small files, merged into its default branch")
+    s.add_argument("--coder", help="claude, codex, qwen, gemini, demo, or a command line with {prompt} "
+                                   "(default: the first agent CLI found on this machine)")
+    s.add_argument("--reviewer", help="as --coder (default: a second CLI if there is one, else the same)")
+    s.add_argument("--task", help="the task's title, instead of the hello.py one")
+    s.add_argument("--checks", help="a command the coder's worker runs before pushing, e.g. \"python -m pytest -q\"")
+    s.add_argument("--pre-push-review", action="store_true", help="have the change reviewed before it is pushed")
+    s.add_argument("--approve", action="store_true", help="approve the merge without asking at the terminal")
+    s.add_argument("--yes", action="store_true", help="do not ask before using an existing repository")
+    s.add_argument("--jira-project", help="also mirror the task into this Jira project (the hub needs JIRA_URL, "
+                                          "JIRA_EMAIL and JIRA_TOKEN in the environment)")
+    s.add_argument("--confluence-space", help="also publish documents to this Confluence space")
+    s.add_argument("--confluence-parent", help="the page under which they go")
+    s.add_argument("--dir", help="where the pilot keeps its clone, database, logs and report "
+                                 "(default: ./agentcollab-pilot-<time>)")
+    s.add_argument("--timeout", type=float, default=1800, help="seconds for the whole run (default 1800)")
+    s.add_argument("--agent-timeout", type=float, default=900, help="seconds for one run of an agent CLI")
+    s.add_argument("--poll", type=float, default=2, help=argparse.SUPPRESS)
+    s.set_defaults(fn=cmd_pilot)
 
     s = sub.add_parser("say", help="post a message")
     s.add_argument("room")

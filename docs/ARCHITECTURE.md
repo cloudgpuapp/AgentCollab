@@ -270,6 +270,8 @@ health · token required · session cookie flags · UI served · CSRF refusal ·
 | Limits, token hashing, metrics, lean task rows | CI on every push (SQLite, PostgreSQL 15 and 18); a 0.7.1 database upgraded by hand on both |
 | Python 3.10 to 3.14 on Linux; macOS and Windows on 3.13 | CI on every push: the whole suite with stand-ins for docker and the agent CLIs. No file or child process is read in the machine's own text encoding (a test checks the source for it) |
 | Agent CLIs started natively on Windows; sandboxes on macOS and Windows | not covered: on Windows workers and sandboxes belong in WSL (README: Platforms) |
+| The whole path on github.com: clone, push, pull request, diff, review comment, merge | run once by hand with `agentcollab pilot` and the stand-in agent (0.8.1), in a private throwaway repository. CI runs the same command against a stand-in GitHub on every push |
+| A real agent CLI (`claude`, `codex`, `qwen`, `gemini`) driven by a worker | not run yet. The flags each is started with come from its documentation (docs/PILOT.md) |
 | A pipeline run in a real Data Factory (linked services, integration runtime, connectors), a real deployment (quota, permissions, network), identity rules | not covered by any sandbox here |
 | Jira and Confluence (Cloud and Data Center) | in-memory stand-ins on SQLite and PostgreSQL; not yet a real Atlassian site |
 

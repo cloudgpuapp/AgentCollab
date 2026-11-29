@@ -26,13 +26,43 @@ from . import sandbox as sandboxes
 from .sdk import Client, HubError
 
 PRESETS: dict[str, list[str]] = {
-    "claude": ["claude", "-p", "{prompt}", "--output-format", "json"],  # JSON = exact token usage + cost
+    # JSON = exact token usage and cost. `--setting-sources user`: a headless claude otherwise runs the hooks in
+    # the repository's .claude/settings.json and starts the servers in its .mcp.json without asking, and in a
+    # worktree those files are whatever the last agent left there.
+    "claude": ["claude", "-p", "{prompt}", "--output-format", "json", "--setting-sources", "user"],
     "qwen": ["qwen", "-p", "{prompt}"],
     "codex": ["codex", "exec", "{prompt}"],
     "gemini": ["gemini", "-p", "{prompt}"],
     "opencode": ["opencode", "run", "{prompt}"],
     "echo": [sys.executable, "-c", "import sys; print('echo: ' + sys.argv[1][-200:])", "{prompt}"],  # for testing
+    # no model: writes the pilot's two files for a code task and approves a review (see pilot.stand_in)
+    "demo": [sys.executable, "-m", "agentcollab.pilot", "{prompt}"],
 }
+
+# What lets each CLI change files with nobody at the keyboard. Started without it, a headless run of any of them
+# reads and answers, and every edit is refused. The worker adds it when the agent works where a task's files are
+# (the task's own worktree), and never for a review, a plan or a reply in a room.
+# program: (what is added, the flags by which an operator's own command already says how far the CLI may go)
+EDIT_FLAGS: dict[str, tuple[list[str], tuple[str, ...]]] = {
+    "claude": (["--permission-mode", "acceptEdits"], ("--permission-mode", "--dangerously-skip-permissions")),
+    "qwen": (["--approval-mode", "auto-edit"], ("--approval-mode", "--yolo", "-y")),
+    "gemini": (["--approval-mode", "auto_edit"], ("--approval-mode", "--yolo", "-y")),
+    "codex": (["--sandbox", "workspace-write"], ("--sandbox", "-s", "--full-auto", "--approve-for-me",
+                                                 "--dangerously-bypass-approvals-and-sandbox")),
+}
+
+
+def edit_flags(command: list[str]) -> list[str]:
+    """The flags that let this command's CLI edit files unattended. None for a program the worker does not know,
+    and none when the command already says how far the CLI may go."""
+    if not command:
+        return []
+    name = Path(command[0]).name.lower()
+    add, chosen = EDIT_FLAGS.get(name[:-4] if name.endswith((".exe", ".cmd")) else name, ([], ()))
+    if any(arg == flag or arg.startswith(flag + "=") for arg in command[1:] for flag in chosen):
+        return []
+    return list(add)
+
 
 CURSOR_KEY = "worker.inbox_cursor"
 LOG = logging.getLogger(__name__)
@@ -58,6 +88,21 @@ REVIEW_CHECKLIST = """Review checklist (block on any MUST):
 - SHOULD maintainability: complexity, duplication, naming, dead code, docs.
 - SHOULD performance and dependency hygiene (no unpinned or vulnerable deps).
 """
+
+
+VERDICT = re.compile(r"^[ \t>*_`#-]*VERDICT:[ \t*_`]*(APPROVED?|CHANGES?)\b.*$", re.I | re.M)
+
+
+def verdict_of(out: str) -> tuple[str, str]:
+    """A reviewer's verdict and its comments. The verdict is the last line that states one: a review that
+    weighs `VERDICT: APPROVE` on its way to `VERDICT: CHANGES` asks for changes. One that states none has not
+    approved."""
+    found = list(VERDICT.finditer(out))
+    if not found:
+        return "changes", out.strip()
+    last = found[-1]
+    return ("approve" if last.group(1).upper().startswith("APPROVE") else "changes",
+            (out[:last.start()] + out[last.end():]).strip())
 
 
 def result_text(raw: str) -> str:
@@ -197,9 +242,11 @@ class Worker:
 
     # ---------- running the CLI ----------
     def run_cli(self, prompt: str, cwd: str | None = None, task_id: int | None = None,
-                purpose: str = "work") -> tuple[int, str]:
+                purpose: str = "work", edits: bool | None = None) -> tuple[int, str]:
         """Run the CLI with the project's coding rules prepended; heartbeat the task while it runs (so the hub
-        knows we're alive) and record the run's token usage (to spot waste)."""
+        knows we're alive) and record the run's token usage (to spot waste). `edits`: may the CLI change files
+        here? By default only in a directory of its own (`cwd`: a task's worktree)."""
+        edits = cwd is not None if edits is None else edits
         if self.rules:
             prompt = f"{self.rules}\n\n---\n\n{prompt}"
         size = len(prompt.encode("utf-8", "replace"))
@@ -224,7 +271,7 @@ class Worker:
                 code, raw, usage = self.adapter.run(prompt, cwd or self.cwd, self._env(cwd), self.timeout,
                                                     run_id=f"ac-t{task_id}-{int(time.time())}" if task_id else "")
             else:
-                code, raw = self._run_cli(prompt, cwd)
+                code, raw = self._run_cli(prompt, cwd, edits)
             out = result_text(raw)
             return code, out
         finally:
@@ -243,11 +290,13 @@ class Worker:
                 "AGENTCOLLAB_TOKEN": self.client.token, "AGENTCOLLAB_AGENT": self.name,
                 **self._task_env.get(cwd or "", {})}
 
-    def _run_cli(self, prompt: str, cwd: str | None = None) -> tuple[int, str]:
+    def _run_cli(self, prompt: str, cwd: str | None = None, edits: bool = False) -> tuple[int, str]:
         if any("{prompt}" in a for a in self.command):
             argv = [a.replace("{prompt}", prompt) for a in self.command]
         else:
             argv = self.command + [prompt]
+        if edits:
+            argv += edit_flags(self.command)
         env = self._env(cwd)
         why = batch_file(argv[0])
         if why:
@@ -346,7 +395,7 @@ class Worker:
         prompt = (self.preamble(t["room"], t) + f"\nYou claimed task #{t['id']}: {t['title']}\n\n{t['detail']}\n"
                   + self.history(t) +
                   "\nDo the task in the current working directory, then summarise what you did and any follow-ups.")
-        code, out = self.run_cli(prompt, task_id=t["id"], purpose=t["kind"])
+        code, out = self.run_cli(prompt, task_id=t["id"], purpose=t["kind"], edits=True)
         if code == 0:
             self.client.complete(t["id"], out[:20000], "done")
         else:  # hand it back for a retry (hub blocks it after max attempts)
@@ -404,7 +453,11 @@ class Worker:
             self.client.complete(t["id"], f"{out[:15000]}\n\n(no changes were made)", "blocked")
             return
         if t["kind"] == "work" and not t.get("pr_number"):
-            self.client.open_pr(t["id"], t["title"], out[:8000])
+            try:
+                self.client.open_pr(t["id"], t["title"], out[:8000])
+            except HubError as e:   # most often the hub's GitHub token: missing, or without the right to open one
+                self.client.complete(t["id"], f"{out[:15000]}\n\nThe branch `{t['branch']}` is pushed, but the hub "
+                                     f"could not open the pull request: {e}", "failed")
         else:
             self.client.complete(t["id"], out[:20000], "done")
 
@@ -677,8 +730,7 @@ class Worker:
         if code != 0:
             self.client.complete(t["id"], f"review run failed: {out[:5000]}", "open")  # hand it back
             return
-        verdict = "approve" if re.search(r"VERDICT:\s*APPROVE", out, re.I) else "changes"
-        comments = re.sub(r"\n?VERDICT:.*$", "", out, flags=re.I | re.S).strip()
+        verdict, comments = verdict_of(out)
         if own and own["status"] != "passed":   # what ran decides, not what the model concluded from reading
             verdict = "changes"
             comments = (f"The change did not pass in the reviewer's own sandbox run ({own['status']}):\n"
@@ -744,6 +796,10 @@ class Worker:
         for m in self.client.inbox(self.cursor, self.poll_wait if wait is None else wait):
             self.cursor = max(self.cursor, m["id"])
             self.client.remember(self.cursor_key, str(self.cursor))
+            if m["kind"] == "system":
+                # The hub's own notices (review asked for, approved, merged, a Jira comment passed on) tell; they
+                # do not ask. What they call for arrives as a task. An answer would be a model run for nothing.
+                continue
             self.handle_mention(m)
             did = True
         self._running = {f for f in self._running if not f.done()}
@@ -776,7 +832,8 @@ class Worker:
             t = self.client.claim(resume=True)
             if not t:
                 return
-            self.log(f"[{self.name}] resuming task #{t['id']} after restart")
+            if (t.get("progress") or "").rstrip().endswith("resumed after restart"):
+                self.log(f"[{self.name}] resuming task #{t['id']} after restart")
             self.handle_task(t)
 
     def drain(self) -> None:

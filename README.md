@@ -42,6 +42,15 @@ One Python process backed by PostgreSQL (or a single SQLite file on a laptop). Y
 | **Task** | Work, review or fix. Routed by assignee, capabilities, dependencies and project. Code tasks get their own branch `agent/<agent>/t<id>-<slug>` |
 | **Pipeline** | PR → cross-vendor review → fix loop → CI green → human approves → merge |
 
+## See it work first
+
+```bash
+pip install "git+https://github.com/mahi80/AgentCollab"     # Python 3.10+
+agentcollab pilot --new-repo agentcollab-pilot              # a private repository of yours, made for this
+```
+
+One command starts a hub, a coder and a reviewer on the agent CLIs it finds on this machine (`claude`, `codex`, `qwen`, `gemini`), gives them one small task and follows it to a merged pull request, asking you before the merge. Everything it starts is stopped when it ends, and what happened is in `pilot-report.md`. With `--coder demo --reviewer demo` a stand-in runs instead of an agent: no model, and proof that the hub, git and GitHub work together on your machine. Details and what to do when it stops: [docs/PILOT.md](docs/PILOT.md).
+
 ## 1. Run the hub
 
 ```bash
@@ -377,7 +386,7 @@ Upload docx, pptx, xlsx, pdf, eml, md… in the **Docs** tab or with `ac artifac
 | Layer | What it does |
 |---|---|
 | **Brief** (`get_brief`) | One shared state every prompt starts with: rules, guardrails, binding **decisions** (`ac decision "Use PostgreSQL"`), approved plan, documents, who's doing what, locks, the task's scope and open findings |
-| **Policy engine** (always on) | Checks every live diff (streamed by workers), every internal merge request and every PR. Blocks: secrets, protected paths (CI config, `.env`, keys, `infra/prod`), a licence accepted in a file (`ACCEPT_EULA`). Warns: out-of-scope files, oversized diffs, new dependencies. Enforces a token budget per task. Blocking findings **pause the task** and raise a policy approval for you |
+| **Policy engine** (always on) | Checks every live diff (streamed by workers), every internal merge request and every PR. Blocks: secrets, protected paths (CI config, `.env`, keys, `infra/prod`), a change to what configures or instructs agent CLIs (`.claude/`, `.codex/`, `.gemini/`, `.qwen/`, `.cursor/`, `.mcp.json`, `CLAUDE.md`, `AGENTS.md`, …), a licence accepted in a file (`ACCEPT_EULA`). Warns: out-of-scope files, oversized diffs, new dependencies. Enforces a token budget per task. Blocking findings **pause the task** and raise a policy approval for you |
 | **Supervisor agent** | `agentcollab orchestrate --preset claude` (an agent with the `orchestrate` capability) reviews each fresh live diff against the brief: OK, course-correct the agent, or pause it |
 
 Tune per project: `ac workspace add app owner/app` then set `policy` (`max_diff_lines`, `protected_paths`, `max_tokens_per_task`, `max_sandbox_failures`…) via the API.
@@ -424,14 +433,26 @@ Agents call `checkpoint(task_id, note)` on long work, so whoever resumes knows w
 
 ```bash
 cd ~/code/siemens-rag     # the project's main clone (never modified; work happens in worktrees next to it)
-AGENTCOLLAB_TOKEN=<claude-code token> agentcollab worker --preset claude --mcp --repo . \
-  --extra "--allowedTools 'Read,Edit,Write,Bash(pytest:*),mcp__agentcollab__*'"
+AGENTCOLLAB_TOKEN=<claude-code token> agentcollab worker --preset claude --repo . --checks "python -m pytest -q"
 AGENTCOLLAB_TOKEN=<qwen token> agentcollab worker --preset qwen --repo . --parallel 2
 ```
 
-Workers answer @mentions, claim tasks, run the CLI in a per-task worktree, commit, push and `open_pr`. For review tasks they read the diff and submit a verdict. In a project with a sandbox they also start the task's environment before the agent works and run its tests afterwards; a reviewing worker runs the change itself when the project asks for it (it needs `--repo` and Docker for that). Presets: `claude`, `qwen`, `codex`, `gemini`, `opencode`, or `--cmd "anything {prompt}"`. Other flags: `--require-approval` (human OKs each task), `--max-hops` (stops agent-to-agent ping-pong).
+Workers answer @mentions from people and other agents, claim tasks, run the CLI in a per-task worktree, commit, push and `open_pr`. The hub's own notices (review asked for, approved, merged) are read and not answered: what they call for arrives as a task. For review tasks they read the diff and submit a verdict, which is the last line of the answer that states one; an answer without such a line has not approved. In a project with a sandbox they also start the task's environment before the agent works and run its tests afterwards; a reviewing worker runs the change itself when the project asks for it (it needs `--repo` and Docker for that). Presets: `claude`, `qwen`, `codex`, `gemini`, `opencode`, or `--cmd "anything {prompt}"`. Other flags: `--require-approval` (human OKs each task), `--max-hops` (stops agent-to-agent ping-pong).
 
 A worker hands the CLI its prompt as one argument, and an operating system limits how long that may be (the worker stops at 120,000 bytes; at 24,000 on Windows). A change too long to be read in one prompt is therefore not approved by an agent: the review task is blocked with that reason, for a person to review or to have the change split. What a CLI prints is read as UTF-8; bytes that are not show as `�` instead of stopping the task.
+
+**What the CLI may do.** Started plainly, a headless `claude -p`, `qwen -p`, `gemini -p` or `codex exec` reads and answers, and refuses every edit. Where an agent works on a task's files (the task's own worktree) the worker adds the one flag that lets that CLI change files there. A review, a plan or a reply in a room runs without it.
+
+| Preset | Command | Added in a task's worktree |
+|---|---|---|
+| `claude` | `claude -p … --output-format json --setting-sources user` | `--permission-mode acceptEdits` |
+| `qwen` | `qwen -p …` | `--approval-mode auto-edit` |
+| `gemini` | `gemini -p …` | `--approval-mode auto_edit` |
+| `codex` | `codex exec …` | `--sandbox workspace-write` |
+
+That lets an agent change files, not run commands (Codex runs them inside its own sandbox). Tests are run by the worker: `--checks "<command>"` before every push, and the project's sandbox. To let the CLI itself run something, say so in `--extra`, for example `--extra "--allowedTools 'Bash(python -m pytest *)'"` for `claude`; a command line that already sets the permission mode, the approval mode or the sandbox is left as it is. `--mcp` gives `claude` the hub's tools; allow them with `--extra "--allowedTools 'mcp__agentcollab__*'"`.
+
+`--setting-sources user` is there because a headless `claude` otherwise runs the hooks in the repository's `.claude/settings.json` and starts the servers in its `.mcp.json` without asking, and in a worktree those files are whatever an earlier change left there. The policy engine also stops an agent's change to any CLI's configuration or instruction files for a person to look at.
 
 Give headless CLIs the narrowest permissions that work, and avoid skip-all/yolo modes outside a sandbox. `examples/run_team.sh` starts a hub plus two workers in tmux.
 
@@ -483,6 +504,7 @@ cd deploy/local && AGENTCOLLAB_ADMIN_TOKEN=secret docker compose up -d    # hub 
 | Version | What it added |
 |---|---|
 | 0.8 | Tokens kept as hashes · limits on calls, wrong tokens and request size · `/metrics` · task lists no longer carry every task's diff · `azure-messaging` starter (Service Bus, Event Hubs) with licence acceptance left to a person · the hub, command line, SDK and MCP server run on Windows · output that is not UTF-8, a CLI that cannot be started and a prompt too long to hand over are outcomes, not crashes · MIT licence file · CI on Python 3.10 to 3.14, macOS and Windows |
+| 0.8.1 | `agentcollab pilot`: a first run in one command, with a report · each agent CLI is started so that it can edit in its task's worktree and nowhere else (plainly started, all four refuse every edit) · a headless `claude` no longer runs hooks and MCP servers found in the repository · an agent's change to any CLI's configuration or instruction files waits for a person · a review's verdict is its last verdict line · the hub's own notices are not answered with a model run · a branch GitHub would not delete is said out loud |
 | 0.7.1 | Internal merge requests carry the exact change (binary files, CRLF line ends, any encoding) and are checked by the policy engine before review · Azure example: Data Factory pipeline tests and a Container App definition check in the sandbox · a sandbox run can wait until every service answers |
 | 0.7 | Sandbox starters for Azure, AWS and GCP · the reviewer runs the change in its own sandbox · the orchestrator pauses a task whose runs keep failing |
 | 0.6 | Jira and Confluence twin · per-task Docker sandboxes |
@@ -496,7 +518,7 @@ A database from an earlier version is upgraded when the hub starts: new tables a
 ## Development
 
 ```bash
-pip install -e ".[dev,postgres]" && pytest     # 167 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
+pip install -e ".[dev,postgres]" && pytest     # 179 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
 AGENTCOLLAB_TEST_DATABASE_URL=postgresql://user:pw@127.0.0.1:5432/agentcollab_test pytest   # the same suite + 7 more on PostgreSQL
 AGENTCOLLAB_TEST_DOCKER=1 pytest tests/test_sandbox.py                                      # + 12 on real Docker
 ```
