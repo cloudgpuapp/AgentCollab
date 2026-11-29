@@ -24,7 +24,7 @@ from . import gitutil
 from .sdk import Client, HubError
 
 PRESETS: dict[str, list[str]] = {
-    "claude": ["claude", "-p", "{prompt}"],
+    "claude": ["claude", "-p", "{prompt}", "--output-format", "json"],  # JSON = exact token usage + cost
     "qwen": ["qwen", "-p", "{prompt}"],
     "codex": ["codex", "exec", "{prompt}"],
     "gemini": ["gemini", "-p", "{prompt}"],
@@ -54,6 +54,15 @@ REVIEW_CHECKLIST = """Review checklist (block on any MUST):
 - SHOULD maintainability: complexity, duplication, naming, dead code, docs.
 - SHOULD performance and dependency hygiene (no unpinned or vulnerable deps).
 """
+
+
+def result_text(raw: str) -> str:
+    """The agent's answer: the `result` field when the CLI printed JSON (claude --output-format json)."""
+    if raw.lstrip().startswith("{"):
+        data = _extract_json(raw)
+        if isinstance(data, dict) and isinstance(data.get("result"), str):
+            return data["result"]
+    return raw
 
 
 def usage_from_output(prompt: str, out: str) -> tuple[int, int, float | None, bool]:
@@ -123,11 +132,13 @@ class Worker:
     parallel: int = 1                # task slots: N tasks at once, each in its own worktree
     checks: str | None = None        # shell command run in the worktree before pushing (lint, tests, security)
     supervisor: bool = False         # orchestrator role: watch other agents' live diffs, correct or pause
+    adapter: object | None = None    # e.g. adapters.ClaudeReasoning for agents that aren't `cli <prompt>`
     heartbeat_every: float = 60
     name: str = ""
     log: callable = print
 
     def __post_init__(self) -> None:
+        self._seen_diffs: dict[int, float] = {}
         self._pool = ThreadPoolExecutor(self.parallel) if self.parallel > 1 else None
         self._running: set = set()
         if self.workspace is None:
@@ -176,25 +187,36 @@ class Worker:
             threading.Thread(target=beat, daemon=True).start()
         t0 = time.monotonic()
         code, out = 1, ""
+        raw, usage = "", None
         try:
-            code, out = self._run_cli(prompt, cwd)
+            if self.adapter is not None:
+                code, raw, usage = self.adapter.run(prompt, cwd or self.cwd, self._env(), self.timeout,
+                                                    run_id=f"ac-t{task_id}-{int(time.time())}" if task_id else "")
+            else:
+                code, raw = self._run_cli(prompt, cwd)
+            out = result_text(raw)
             return code, out
         finally:
             stop.set()
             if task_id is not None:
-                tin, tout, cost, est = usage_from_output(prompt, out)
+                tin, tout, cost, est = usage_from_output(prompt, raw)
+                if usage and not usage["estimated"]:
+                    tin, tout, est = usage["tokens_in"], usage["tokens_out"], False
                 try:
                     self.client.record_run(task_id, purpose, tin, tout, time.monotonic() - t0, code, cost, est)
                 except Exception as e:  # metrics must never break the work
                     LOG.debug("recording run for task %s failed: %r", task_id, e)
+
+    def _env(self) -> dict:
+        return {"PONYTAIL_DEFAULT_MODE": "full", **os.environ, "AGENTCOLLAB_URL": self.client.url,
+                "AGENTCOLLAB_TOKEN": self.client.token, "AGENTCOLLAB_AGENT": self.name}
 
     def _run_cli(self, prompt: str, cwd: str | None = None) -> tuple[int, str]:
         if any("{prompt}" in a for a in self.command):
             argv = [a.replace("{prompt}", prompt) for a in self.command]
         else:
             argv = self.command + [prompt]
-        env = {"PONYTAIL_DEFAULT_MODE": "full", **os.environ, "AGENTCOLLAB_URL": self.client.url,
-               "AGENTCOLLAB_TOKEN": self.client.token, "AGENTCOLLAB_AGENT": self.name}
+        env = self._env()
         try:
             # argv is the operator-configured agent CLI; the prompt is one argument (no shell)
             p = subprocess.run(argv, cwd=cwd or self.cwd, env=env, capture_output=True, text=True,  # noqa: S603 # nosec B603
@@ -279,6 +301,8 @@ class Worker:
             return self.do_code_task(t)
         if t["kind"] == "plan":
             return self.do_plan(t)
+        if t["kind"] == "doc":
+            return self.do_doc(t)
         prompt = (self.preamble(t["room"], t) + f"\nYou claimed task #{t['id']}: {t['title']}\n\n{t['detail']}\n"
                   + self.history(t) +
                   "\nDo the task in the current working directory, then summarise what you did and any follow-ups.")
@@ -377,6 +401,33 @@ class Worker:
             return
         self.client.submit_plan(t["id"], plan.get("summary", ""), plan["tasks"])
 
+    def do_doc(self, t: dict) -> None:
+        """Architect-mode deliverable (NFR sheet, ADRs, HLD, LLD, OpenAPI, threat model, reports): draft it from
+        the brief and the project documents, publish it for human approval."""
+        docs = ""
+        for art in self.client.artifacts(t.get("workspace"))[:12]:
+            if art["current_version"] and art["name"] != t.get("deliverable"):
+                body = self.client.artifact_text(art["id"], limit=15000)["text"]
+                docs += f"\n### {art['kind'].upper()}: {art['name']}\n{body}\n"
+        existing = next((a for a in self.client.artifacts(t.get("workspace")) if a["name"] == t.get("deliverable")),
+                        None)
+        prev = ""
+        if existing and existing["current_version"]:
+            prev = "\nCurrent approved version (revise it):\n" + self.client.artifact_text(existing["id"])["text"]
+        prompt = (self.preamble(t["room"], t) + "\n\nProject documents:" + (docs or " (none yet)") + prev +
+                  f"\n\nWrite the deliverable “{t.get('deliverable')}” now. Output ONLY the document "
+                  "(markdown, or YAML for an OpenAPI contract), complete and specific to this project.")
+        code, out = self.run_cli(prompt, task_id=t["id"], purpose="doc")
+        if code != 0 or not out.strip():
+            self.client.complete(t["id"], f"exit {code}: {out[-2000:]}", "open")
+            return
+        name = t.get("deliverable") or t["title"]
+        if existing:
+            self.client.propose_version(existing["id"], text=out, summary=f"task #{t['id']}", task_id=t["id"])
+        else:
+            self.client.add_artifact(name, "spec", t.get("workspace"), text=out, summary=f"task #{t['id']}")
+        self.client.complete(t["id"], f"drafted “{name}”; waiting for human approval", "done")
+
     def do_review(self, t: dict) -> None:
         """Review task: read the PR diff from the hub (no checkout needed), ask the CLI for a verdict."""
         d = self.client.diff(t["id"])
@@ -395,8 +446,7 @@ class Worker:
     # ---------- orchestrator / supervisor role ----------
     def supervise_once(self) -> int:
         """Look at every in-progress task with a fresh live diff and decide: OK, course-correct, or pause."""
-        seen = getattr(self, "_seen_diffs", {})
-        self._seen_diffs = seen
+        seen = self._seen_diffs
         acted = 0
         for c in self.client.changes(self.workspace)["tasks"]:
             if c["status"] != "claimed" or not c["has_live_diff"] or seen.get(c["id"]) == c["live_diff_at"]:

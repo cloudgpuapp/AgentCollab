@@ -1,4 +1,4 @@
-"""Command line: agentcollab serve | register | mcp | mcp-config | worker | say | task | approvals | approve | reject"""
+"""AgentCollab command line: hub, agents, workers, architect mode and the terminal cockpit."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import os
 import shlex
 import socket
 import sys
+from pathlib import Path
 
 from .sdk import Client, HubError
 
@@ -60,6 +61,18 @@ def connect_instructions(runtime: str, url: str, token: str, workspace: str | No
         "qoder-cli": f"Add the MCP server to Qoder CLI's MCP config:\n{js}",
         "gemini-cli": f"Add to ~/.gemini/settings.json:\n{js}",
         "cursor": f"Add to ~/.cursor/mcp.json (or <repo>/.cursor/mcp.json):\n{js}",
+        "claude-reasoning": "Your self-hosted claudeReasoning harness (open models on vLLM/Runpod):\n"
+                            "  export CLAUDE_REASONING_HOME=~/code/claudeReasoning\n"
+                            "  export AGENT_DELIVERY_CONFIG=/etc/agent/checks.json\n"
+                            "  export LLM_BASE_URL=… LLM_MODEL=…   # your running model pod\n"
+                            f"  AGENTCOLLAB_URL={url} AGENTCOLLAB_TOKEN={token} agentcollab worker --preset "
+                            "claudereasoning --repo .\nIt gets AgentCollab tools through its own MCP bridge "
+                            "(AGENT_MCP_CONFIG, written per run). For its chat UI, point AGENT_MCP_CONFIG at:\n"
+                            + json.dumps({"servers": {"agentcollab": {
+                                          "command": py, "args": ["-m", "agentcollab.mcp_server"],
+                                          "env": ["AGENTCOLLAB_URL", "AGENTCOLLAB_TOKEN"],
+                                          "tools": ["get_brief", "check_inbox", "send_message", "start_task",
+                                                    "complete_task", "read_artifact", "checkpoint"]}}}, indent=2),
         "chatgpt-desktop": "ChatGPT only connects to remote (HTTPS) MCP servers, which this version doesn't serve. "
                            "Use the Codex app/CLI as the OpenAI agent; ChatGPT can still follow along in the web UI.",
     }
@@ -68,7 +81,7 @@ def connect_instructions(runtime: str, url: str, token: str, workspace: str | No
 
 def cmd_register(args) -> None:
     c = _client(args)
-    res = c.register(args.name, args.runtime, args.cap or [], args.kind, args.workspace or [])
+    res = c.register(args.name, args.runtime, args.cap or [], args.kind, args.workspace or [], args.role or [])
     token = res["token"]
     print(f"Registered {args.name!r}. Token (keep it secret):\n  {token}\n")
     print(f"Terminal:\n  export AGENTCOLLAB_URL={c.url}\n  export AGENTCOLLAB_TOKEN={token}\n")
@@ -76,9 +89,9 @@ def cmd_register(args) -> None:
 
 
 def cmd_mcp(_args) -> None:
-    from .mcp_server import main
+    from .mcp_server import main as mcp_main
 
-    main()
+    mcp_main()
 
 
 def cmd_connect(args) -> None:
@@ -106,7 +119,15 @@ def cmd_sessions(args) -> None:
 def cmd_worker(args) -> None:
     from .worker import PRESETS, Worker
 
-    if args.cmd:
+    adapter = None
+    if args.preset == "claudereasoning":
+        from .adapters import ClaudeReasoning
+        try:
+            adapter = ClaudeReasoning(args.cr_home, args.cr_config, args.cr_effort)
+        except ValueError as e:
+            sys.exit(f"claudereasoning: {e}")
+        command = ["claudereasoning"]
+    elif args.cmd:
         command = shlex.split(args.cmd)
     elif args.preset:
         command = list(PRESETS[args.preset])
@@ -122,7 +143,7 @@ def cmd_worker(args) -> None:
         client=client, command=command, rooms=args.room or [], cwd=args.cwd or args.repo, timeout=args.timeout,
         require_approval=args.require_approval, max_agent_hops=args.max_hops, mcp=args.mcp,
         repo=args.repo, workspace=args.workspace, parallel=args.parallel, checks=args.checks,
-        supervisor=args.command == "orchestrate",
+        supervisor=args.command == "orchestrate", adapter=adapter,
     )
     if args.once:
         w.step(wait=0)
@@ -197,7 +218,7 @@ def cmd_decision(args) -> None:
     print(f"D{d['id']} recorded")
 
 
-def cmd_ponytail(args) -> None:
+def cmd_ponytail(_args) -> None:
     from .rules import INSTALL, get_rules
     r = get_rules("ponytail")
     print(f"Ponytail rules are on by default for every agent prompt (source: {r['source']}).")
@@ -210,7 +231,154 @@ def cmd_ponytail(args) -> None:
 
 def cmd_approvals(args) -> None:
     for a in _client(args).approvals("pending"):
-        print(f"#{a['id']} [{a['requester']}] {a['action']}\n    {a['detail']}")
+        print(f"{BOLD}#{a['id']}{RESET} [{a['kind']}] {a['action']}  {DIM}by {a['requester']}{RESET}")
+        for line in (a["detail"] or "").splitlines()[:12]:
+            print(f"    {line}")
+        hint = {"plan": f"agentcollab plan-edit {a['id']}", "merge": f"agentcollab diff {a['task_id']}",
+                "policy": f"agentcollab diff {a['task_id']}", "artifact": "agentcollab docs"}.get(a["kind"])
+        print(f"    {DIM}approve {a['id']} | reject {a['id']} --reason …" + (f" | {hint}" if hint else "") + RESET)
+
+
+# ---------- terminal cockpit ----------
+BOLD, DIM, RESET = "\033[1m", "\033[2m", "\033[0m"
+GREEN, RED, CYAN, YELLOW = "\033[32m", "\033[31m", "\033[36m", "\033[33m"
+
+
+def color_diff(text: str) -> str:
+    out = []
+    for line in text.splitlines():
+        if line.startswith("diff --git"):
+            out.append(f"\n{BOLD}{line}{RESET}")
+        elif line.startswith(("+++", "---")):
+            out.append(f"{BOLD}{line}{RESET}")
+        elif line.startswith("@@"):
+            out.append(f"{CYAN}{line}{RESET}")
+        elif line.startswith("+"):
+            out.append(f"{GREEN}{line}{RESET}")
+        elif line.startswith("-"):
+            out.append(f"{RED}{line}{RESET}")
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
+def cmd_diff(args) -> None:
+    c = _client(args)
+    d = c.diff(args.task, args.source)
+    print(f"{DIM}source: {d['source']} · branch {d.get('branch') or '-'} → {d.get('base') or '-'}"
+          + (f" · {d['url']}" if d.get("url") else "") + RESET)
+    text = d["diff"] or d.get("note", "(no changes)")
+    print(color_diff(text) if sys.stdout.isatty() or args.color else text)
+
+
+def cmd_watch(args) -> None:
+    """Live feed of a room (or every room you're in) in the terminal; Ctrl-C to stop."""
+    import time
+    c = _client(args)
+    rooms = [args.room] if args.room else [r["name"] for r in c.rooms()]
+    last = {r: (c.messages(r, limit=args.last) or [{"id": 0}]) for r in rooms}
+    for msgs in last.values():
+        for m in msgs:
+            if m.get("text"):
+                _print_msg(m)
+    cursor = {r: max((m["id"] for m in msgs), default=0) for r, msgs in last.items()}
+    shown_approvals: set[int] = set()
+    try:
+        while True:
+            for r in rooms:
+                for m in c.messages(r, after=cursor[r]):
+                    cursor[r] = m["id"]
+                    _print_msg(m)
+            for a in c.approvals("pending"):
+                if a["id"] not in shown_approvals:
+                    shown_approvals.add(a["id"])
+                    print(f"{YELLOW}{BOLD}⏳ approval #{a['id']} [{a['kind']}] {a['action']}{RESET}  "
+                          f"{DIM}agentcollab approvals{RESET}")
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        return
+
+
+def _print_msg(m: dict) -> None:
+    ts = __import__("time").strftime("%H:%M", __import__("time").localtime(m["created_at"]))
+    who = f"{CYAN}{m['sender']}{RESET}" if m["kind"] == "chat" else f"{DIM}{m['sender']}{RESET}"
+    print(f"{DIM}{ts} #{m['room']}{RESET} {who}: {m['text']}")
+
+
+def cmd_plan_edit(args) -> None:
+    """Open a pending plan in $EDITOR, then approve it with your edits."""
+    import subprocess  # nosec B404
+    import tempfile
+    c = _client(args)
+    a = next((x for x in c.approvals("pending") if x["id"] == args.approval), None)
+    if not a or a["kind"] != "plan":
+        sys.exit(f"no pending plan approval #{args.approval}")
+    plan = c.task(a["task_id"])["plan"]
+    with tempfile.NamedTemporaryFile("w+", suffix=".json", delete=False) as f:
+        json.dump(plan["tasks"], f, indent=2)
+        path = f.name
+    editor = os.environ.get("EDITOR", "vi")
+    subprocess.run([*shlex.split(editor), path], check=False)  # noqa: S603 # nosec B603
+    with open(path, encoding="utf-8") as f:
+        edited = json.load(f)
+    os.unlink(path)
+    if input(f"Approve plan with {len(edited)} tasks? [y/N] ").strip().lower() == "y":
+        c.decide(a["id"], True, "approved with edits", plan=edited)
+        print("approved")
+
+
+def cmd_roles(args) -> None:
+    for name, r in _client(args).roles().items():
+        print(f"{BOLD}{name:10}{RESET} {r['title']:28} tier={r['tier']:8} caps={','.join(r['capabilities'])}")
+
+
+def cmd_start(args) -> None:
+    text = Path(args.file).read_text(encoding="utf-8") if args.file else args.requirement
+    if not text:
+        sys.exit("give --requirement TEXT or --file PATH")
+    st = _client(args).start_project(args.workspace, text, args.artifact or [])
+    _print_stage(st)
+
+
+def _print_stage(st: dict) -> None:
+    if not st.get("stage"):
+        print("architect mode not started: agentcollab start <workspace> --file requirement.md")
+        return
+    print(f"{BOLD}{st['workspace']}: {st['title']}{RESET}  (next: {st['next'] or '-'})")
+    for name, state in st["deliverables"].items():
+        col = GREEN if state == "approved" else YELLOW
+        print(f"  📄 {name:28} {col}{state}{RESET}")
+    for t in st["tasks"]:
+        col = GREEN if t["status"] in ("done", "merged") else YELLOW
+        print(f"  #{t['id']:<4} {t['title'][:40]:40} {col}{t['status']}{RESET} {t['claimed_by'] or ''}")
+    if st["blockers"]:
+        print(f"{RED}gate closed:{RESET} " + "; ".join(st["blockers"][:6]))
+    else:
+        print(f"{GREEN}gate ready:{RESET} agentcollab advance {st['workspace']}")
+
+
+def cmd_stage(args) -> None:
+    _print_stage(_client(args).stage(args.workspace))
+
+
+def cmd_advance(args) -> None:
+    a = _client(args).advance(args.workspace)
+    print(f"approval #{a['id']} requested: {a['action']} → agentcollab approve {a['id']}")
+
+
+def cmd_trace(args) -> None:
+    tr = _client(args).trace(args.workspace)
+    for r in tr["requirements"]:
+        built = f"{GREEN}built{RESET}" if r["built"] else f"{YELLOW}not built{RESET}"
+        tested = f"{GREEN}tested{RESET}" if r["tested"] else f"{RED}untested{RESET}"
+        print(f"{r['id']:8} tasks {r['tasks'] or '-'}  {built}  {tested}")
+    if tr["gaps"]:
+        print(f"{RED}gaps:{RESET} {', '.join(tr['gaps'])}")
+
+
+def cmd_read(args) -> None:
+    r = _client(args).artifact_text(args.artifact, args.version)
+    print(f"{BOLD}{r['filename']} v{r['version']} ({r['status']}){RESET}\n{r['text']}")
 
 
 def cmd_decide(args, approve: bool) -> None:
@@ -219,7 +387,10 @@ def cmd_decide(args, approve: bool) -> None:
 
 
 def _worker_args(s) -> None:
-    s.add_argument("--preset", choices=["claude", "qwen", "codex", "gemini", "opencode", "echo"])
+    s.add_argument("--preset", choices=["claude", "qwen", "codex", "gemini", "opencode", "claudereasoning", "echo"])
+    s.add_argument("--cr-home", help="claudereasoning: your claudeReasoning checkout (env CLAUDE_REASONING_HOME)")
+    s.add_argument("--cr-config", help="claudereasoning: checks config (env AGENT_DELIVERY_CONFIG)")
+    s.add_argument("--cr-effort", default="high", help="claudereasoning: effort level")
     s.add_argument("--cmd", help="custom command; '{prompt}' is replaced, else the prompt is appended")
     s.add_argument("--extra", help="extra CLI args, e.g. \"--allowedTools 'Read,Edit'\"")
     s.add_argument("--room", action="append", help="room to join, repeatable")
@@ -258,6 +429,8 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--cap", action="append", help="capability tag, repeatable (e.g. --cap code --cap review)")
     s.add_argument("--kind", default="agent", choices=["agent", "human"])
     s.add_argument("--workspace", action="append", help="restrict to these projects (repeatable); default any")
+    s.add_argument("--role", action="append", help="architect, backend, frontend, mobile, devops, secops, cloud, "
+                                                   "network, iam, dba, qa, perf, writer (repeatable)")
     s.set_defaults(fn=cmd_register)
 
     s = sub.add_parser("mcp", help="run the MCP bridge on stdio (for MCP clients)")
@@ -353,6 +526,49 @@ def main(argv: list[str] | None = None) -> None:
 
     s = sub.add_parser("ponytail", help="Ponytail status and plugin install steps")
     s.set_defaults(fn=cmd_ponytail)
+
+    s = sub.add_parser("diff", help="colored diff of a task's changes (live, branch or PR)")
+    s.add_argument("task", type=int)
+    s.add_argument("--source", default="auto", choices=["auto", "live", "branch", "pr"])
+    s.add_argument("--color", action="store_true")
+    s.set_defaults(fn=cmd_diff)
+
+    s = sub.add_parser("watch", help="live feed of rooms and approvals in the terminal")
+    s.add_argument("room", nargs="?")
+    s.add_argument("--last", type=int, default=15)
+    s.add_argument("--interval", type=float, default=2)
+    s.set_defaults(fn=cmd_watch)
+
+    s = sub.add_parser("plan-edit", help="edit a pending plan in $EDITOR and approve it")
+    s.add_argument("approval", type=int)
+    s.set_defaults(fn=cmd_plan_edit)
+
+    s = sub.add_parser("roles", help="the architect's team: roles, tiers, capabilities")
+    s.set_defaults(fn=cmd_roles)
+
+    s = sub.add_parser("start", help="architect mode: start a project from a requirement")
+    s.add_argument("workspace")
+    s.add_argument("--requirement", default="")
+    s.add_argument("--file")
+    s.add_argument("--artifact", type=int, action="append", help="BRD/notes/email artifact ids to read")
+    s.set_defaults(fn=cmd_start)
+
+    s = sub.add_parser("stage", help="current SDLC stage, deliverables and gate status")
+    s.add_argument("workspace")
+    s.set_defaults(fn=cmd_stage)
+
+    s = sub.add_parser("advance", help="request the next stage gate (you approve it)")
+    s.add_argument("workspace")
+    s.set_defaults(fn=cmd_advance)
+
+    s = sub.add_parser("trace", help="requirement → tasks → tests traceability")
+    s.add_argument("workspace")
+    s.set_defaults(fn=cmd_trace)
+
+    s = sub.add_parser("read", help="print a project document")
+    s.add_argument("artifact", type=int)
+    s.add_argument("--version", type=int)
+    s.set_defaults(fn=cmd_read)
 
     s = sub.add_parser("approvals", help="list pending approvals")
     s.set_defaults(fn=cmd_approvals)

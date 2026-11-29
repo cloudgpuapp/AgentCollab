@@ -27,6 +27,7 @@ class AgentIn(BaseModel):
     runtime: str = "custom"
     capabilities: list[str] = Field(default_factory=list)
     workspaces: list[str] = Field(default_factory=list)
+    roles: list[str] = Field(default_factory=list)
     kind: str = "agent"
 
 
@@ -144,6 +145,11 @@ class RequirementIn(BaseModel):
 class PlanIn(BaseModel):
     summary: str = ""
     tasks: list[dict]
+
+
+class StartIn(BaseModel):
+    requirement: str
+    artifacts: list[int] = Field(default_factory=list)
 
 
 class HeartbeatIn(BaseModel):
@@ -535,7 +541,14 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         locks = store.list_locks()
         if locks:
             parts.append("## Locked\n" + "\n".join(f"- {lk['resource']} by {lk['holder']}" for lk in locks))
+        if ws and ws.get("stage"):
+            from .sdlc import stage as _stage
+            parts.append(f"## Delivery stage: {_stage(ws['stage'])['title']} — work only on this stage's tasks")
         if task:
+            from .roles import ROLES, role_of_task
+            r = role_of_task(task)
+            if r in ROLES:
+                parts.append(f"## Your role: {ROLES[r]['title']}\n{ROLES[r]['prompt']}\nDone means: {ROLES[r]['done']}")
             parts.append(f"## Your task #{task['id']} ({task['kind']}): {task['title']}\n{task['detail']}\n"
                          + (f"Scope — only change: {', '.join(task['paths'])}\n" if task["paths"] else "")
                          + (f"Branch: {task['branch']} (base {task['base']})\n" if task["branch"] else "")
@@ -606,7 +619,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
     @app.post("/api/agents")
     async def register(body: AgentIn, me: dict = Depends(human)):
         agent, token = store.register_agent(body.name, body.runtime, body.capabilities, body.kind,
-                                            workspaces=body.workspaces)
+                                            workspaces=body.workspaces, roles=body.roles)
         for w in body.workspaces:  # join each allowed project's room
             if store.get_room(w):
                 store.join_room(w, body.name)
@@ -1066,9 +1079,11 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         ids: dict[str, int] = {}
         created = []
         for x in tasks:
+            ws_ = store.get_workspace(t["workspace"]) if t["workspace"] else None
             k = store.create_task(t["room"], x["title"], x["detail"], by, x["assignee"],
                                   [ids[d] for d in x["depends_on"]], x["requires"], t["workspace"],
-                                  parent_id=t["id"], paths=x.get("paths"))
+                                  parent_id=t["id"], paths=x.get("paths"),
+                                  stage=(ws_ or {}).get("stage") or None)
             ids[x["key"]] = k["id"]
             created.append(await task_changed(k))
         store.update_task(t["id"], status="done", result=f"plan approved: tasks {sorted(ids.values())}",
@@ -1077,6 +1092,131 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         await say(t["room"], "✅ Plan approved → " + ", ".join(f"#{k['id']} {k['title']}" for k in created)
                   + " @here", sender=by)
         return created
+
+    # ---------- architect mode: roles + SDLC stage gates ----------
+    @app.get("/api/roles")
+    async def roles_(_: dict = Depends(principal)):
+        from .roles import ROLES, TIER_HINT
+        return {k: {**v, "tier_hint": TIER_HINT[v["tier"]]} for k, v in ROLES.items()}
+
+    async def open_stage(ws_name: str, key: str, by: str) -> list[dict]:
+        from .sdlc import stage as _stage
+        from .sdlc import task_detail
+        st = _stage(key)
+        made = []
+        for role_name, title, deliverable, template, extra in st["tasks"]:
+            t = store.create_task(ws_name, title, task_detail(title, deliverable, template, extra), by,
+                                  requires=[f"role:{role_name}"], workspace=ws_name,
+                                  kind="doc" if deliverable else "work", stage=key, deliverable=deliverable)
+            made.append(await task_changed(t))
+        if st.get("plan"):
+            t = store.create_task(
+                ws_name, "Plan the build", "Break the approved LLD and API contract into small tasks per role "
+                "(set requires to ['role:backend'], ['role:frontend'], ['role:mobile'], ['role:devops'], "
+                "['role:qa']…), with paths (scope), dependencies and 'Covers: R1, NFR-2' in each detail. "
+                "Contract first: API stubs and generated clients before features.", by,
+                requires=["plan", "role:architect"], workspace=ws_name, kind="plan", stage=key)
+            made.append(await task_changed(t))
+        await say(ws_name, f"🏗️ Stage **{st['title']}** started: " + (", ".join(
+            f"#{t['id']} {t['title']}" for t in made) or "no tasks") + " @here")
+        return made
+
+    def stage_status(ws_name: str) -> dict:
+        from .sdlc import deliverables, next_stage
+        from .sdlc import stage as _stage
+        ws = store.require_workspace(ws_name)
+        if not ws["stage"]:
+            return {"workspace": ws_name, "stage": None, "blockers": ["architect mode not started"]}
+        key = ws["stage"]
+        docs = {}
+        blockers = []
+        for name in deliverables(key):
+            art = store.artifact_by_name(ws_name, name)
+            ok = bool(art and art["current_version"])
+            docs[name] = "approved" if ok else ("proposed" if art else "missing")
+            if not ok:
+                blockers.append(f"deliverable “{name}” is {docs[name]}")
+        tasks = [t for t in store.list_tasks() if t["workspace"] == ws_name and t["stage"] == key
+                 and t["kind"] in ("work", "doc", "plan")]
+        for t in tasks:
+            if t["status"] not in ("done", "merged"):
+                blockers.append(f"task #{t['id']} {t['title']} is {t['status']}")
+        if _stage(key).get("plan") and not any(t["kind"] == "work" for t in tasks):
+            blockers.append("build plan not approved yet")
+        return {"workspace": ws_name, "stage": key, "title": _stage(key)["title"], "next": next_stage(key),
+                "deliverables": docs, "tasks": [{k: t[k] for k in ("id", "title", "kind", "status", "claimed_by")}
+                                                for t in tasks], "blockers": blockers}
+
+    @app.post("/api/workspaces/{name}/start")
+    async def start_architect(name: str, body: StartIn, me: dict = Depends(human)):
+        """Architect mode: requirement in, then discovery → … → operate with you approving each gate."""
+        ws = store.require_workspace(name)
+        if ws["stage"]:
+            raise StoreError(f"{name} is already in stage {ws['stage']}", 409)
+        if not store.artifact_by_name(name, "Requirement"):
+            art = store.create_artifact(name, "Requirement", "brd", me["name"])
+            fname, data = _payload(None, None, body.requirement, "Requirement")
+            await save_version(art, fname, data, "initial requirement", me, None)
+        refs = [store.require_artifact(a) for a in body.artifacts]
+        store.set_stage(name, "discovery")
+        await log(me["name"], "sdlc.start", name, {"artifacts": body.artifacts})
+        made = await open_stage(name, "discovery", me["name"])
+        if refs:
+            for t in made:
+                store.update_task(t["id"], detail=t["detail"] + "\n\nAlso read: " + ", ".join(
+                    f"artifact {a['id']} {a['name']}" for a in refs))
+        return stage_status(name)
+
+    @app.get("/api/workspaces/{name}/stage")
+    async def get_stage(name: str, _: dict = Depends(principal)):
+        return stage_status(name)
+
+    @app.post("/api/workspaces/{name}/advance")
+    async def advance(name: str, me: dict = Depends(principal)):
+        """Ask to move to the next stage. Needs every deliverable approved and every stage task finished,
+        then the human approves the gate."""
+        st = stage_status(name)
+        if st["blockers"]:
+            raise StoreError("stage gate closed: " + "; ".join(st["blockers"]), 409)
+        if not st["next"]:
+            raise StoreError("already in the last stage", 409)
+        pending = [a for a in store.list_approvals("pending") if a["kind"] == "stage" and a["ref"] == name]
+        if pending:
+            return pending[0]
+        go_live = st["next"] == "operate"
+        a = store.request_approval(name, me["name"], ("🚀 Production go-live" if go_live else "Stage gate")
+                                   + f": {st['title']} → {st['next']}",
+                                   "Deliverables: " + ", ".join(f"{k} ({v})" for k, v in st["deliverables"].items()),
+                                   kind="stage", ref=name)
+        await events.emit("approval", a)
+        await say(name, f"🚦 Approval #{a['id']}: gate {st['stage']} → {st['next']} is ready for review @here")
+        return a
+
+    @app.get("/api/workspaces/{name}/trace")
+    async def trace(name: str, _: dict = Depends(principal)):
+        """Requirement → tasks → PRs → test evidence, from the ids (R1, NFR-2) in the approved documents."""
+        from .sdlc import requirement_ids
+        req_text = ""
+        for doc in ("Requirement", "Requirements & NFRs"):
+            art = store.artifact_by_name(name, doc)
+            if art and art["current_version"]:
+                req_text += store.get_version(art["id"])["text"] + "\n"
+        evidence = ""
+        for doc in ("Test plan", "Test report", "Performance report", "Security report"):
+            art = store.artifact_by_name(name, doc)
+            if art and art["current_version"]:
+                evidence += store.get_version(art["id"])["text"] + "\n"
+        tasks = [t for t in store.list_tasks() if t["workspace"] == name]
+        rows = []
+        for rid in requirement_ids(req_text):
+            pat = __import__("re").compile(rf"\b{rid}\b")
+            covering = [t for t in tasks if pat.search(t["title"] + " " + t["detail"])]
+            rows.append({"id": rid, "tasks": [t["id"] for t in covering],
+                         "prs": [t["pr_url"] for t in covering if t["pr_url"]],
+                         "built": bool(covering) and all(t["status"] in ("done", "merged") for t in covering),
+                         "tested": bool(pat.search(evidence))})
+        return {"workspace": name, "requirements": rows,
+                "gaps": [r["id"] for r in rows if not r["tasks"] or not r["tested"]]}
 
     @app.post("/api/tasks/{tid}/heartbeat")
     async def heartbeat(tid: int, body: HeartbeatIn, me: dict = Depends(principal)):
@@ -1360,6 +1500,13 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                              + (f": {body.reason}" if body.reason else ""), sender=me["name"])
         if a["kind"] == "merge" and body.approve:
             await do_merge(store.require_task(a["task_id"]), me["name"])
+        if a["kind"] == "stage" and body.approve and a["ref"]:
+            st = stage_status(a["ref"])
+            if st["next"] and not st["blockers"]:
+                store.set_stage(a["ref"], st["next"])
+                await log(me["name"], "sdlc.advance", a["ref"], {"to": st["next"]})
+                await open_stage(a["ref"], st["next"], me["name"])
+                await events.emit("workspace", store.get_workspace(a["ref"]))
         if a["kind"] == "policy":
             pt = store.require_task(a["task_id"])
             if body.approve:  # human accepts the findings: continue, and don't block this task again

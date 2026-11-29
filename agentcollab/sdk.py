@@ -65,10 +65,10 @@ class Client:
         return self._call("GET", "/api/agents")
 
     def register(self, name: str, runtime: str = "custom", capabilities: list[str] | None = None,
-                 kind: str = "agent", workspaces: list[str] | None = None) -> dict:
+                 kind: str = "agent", workspaces: list[str] | None = None, roles: list[str] | None = None) -> dict:
         return self._call("POST", "/api/agents", json={"name": name, "runtime": runtime, "kind": kind,
                                                        "capabilities": capabilities or [],
-                                                       "workspaces": workspaces or []})
+                                                       "workspaces": workspaces or [], "roles": roles or []})
 
     def set_status(self, status: str) -> dict:
         return self._call("POST", "/api/agents/status", json={"status": status})
@@ -232,6 +232,23 @@ class Client:
 
     def resume_task(self, task_id: int, reason: str) -> dict:
         return self._call("POST", f"/api/tasks/{task_id}/resume", json={"reason": reason})
+
+    # architect mode
+    def roles(self) -> dict:
+        return self._call("GET", "/api/roles")
+
+    def start_project(self, workspace: str, requirement: str, artifacts: list[int] | None = None) -> dict:
+        return self._call("POST", f"/api/workspaces/{workspace}/start",
+                          json={"requirement": requirement, "artifacts": artifacts or []})
+
+    def stage(self, workspace: str) -> dict:
+        return self._call("GET", f"/api/workspaces/{workspace}/stage")
+
+    def advance(self, workspace: str) -> dict:
+        return self._call("POST", f"/api/workspaces/{workspace}/advance")
+
+    def trace(self, workspace: str) -> dict:
+        return self._call("GET", f"/api/workspaces/{workspace}/trace")
 
     def rules(self, workspace: str | None = None) -> dict:
         return self._call("GET", "/api/rules", params={"workspace": workspace} if workspace else {})

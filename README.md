@@ -124,6 +124,60 @@ Nothing needs reconfiguring: the board is pull-based, so **any new instance that
 | One worker doing several tasks at once | `agentcollab worker --preset qwen --repo . --parallel 3` (one worktree per task) |
 | A specific agent | `@qwen can you take #14?` in the project room |
 
+## Architect mode: requirement in, application out, one human
+
+```bash
+ac register arch      --runtime claude-code     --role architect          # strongest model
+ac register sec       --runtime codex-cli       --role secops --role iam
+ac register cloud     --runtime claude-code     --role cloud --role network
+ac register be        --runtime qwen-code       --role backend --role dba
+ac register fe        --runtime codex-cli       --role frontend --role mobile
+ac register ops       --runtime claude-reasoning --role devops            # your self-hosted harness
+ac register qa        --runtime qwen-code       --role qa --role perf
+ac workspace add shop mahi80/shop --check lint --check pylint --check security --check tests
+ac start shop --file requirement.md --artifact 1          # BRD / emails / notes already uploaded
+```
+
+| Stage | Who (role) | Deliverables (human-approved docs) | Gate |
+|---|---|---|---|
+| Discovery | architect | Requirements & NFRs (R1…, NFR-1… with numbers: RPS, concurrency, p95, availability, data, cost) | you |
+| Architecture | architect, cloud, secops | Tech-selection ADRs (options × load/latency/ops/cost/team fit), HLD, cloud map + cost, STRIDE threat model | you |
+| Design | architect, backend, dba, iam, network, qa | LLD, OpenAPI contract, data model, IAM design, network design, test plan + traceability | you |
+| Build | architect plans → backend/frontend/mobile/devops/qa in parallel | Contract-first tasks, PRs reviewed cross-vendor, CI + quality gates | you |
+| Verify | qa, perf, secops | Test report, load-test report vs NFRs, security report (SAST/DAST/deps/IaC/secrets) | you |
+| Release | devops | IaC + pipelines, runbook | **you: production go-live** |
+| Operate | everyone | incidents → fix tasks | — |
+
+Each stage creates its role tasks with templates (`agentcollab/sdlc.py`). A role's prompt, scope, definition of done and the stage are part of every agent's brief. A gate opens only when the stage's deliverables are approved and its tasks are finished. `ac stage shop` shows what's blocking; `ac advance shop` requests the gate; `ac trace shop` maps R/NFR ids → tasks → PRs → test evidence and lists the gaps.
+
+What still needs the one human: approving gates, documents, plans, merges to main and production; plus anything tied to a legal identity or payment (cloud/billing accounts, domains, app-store accounts, signing certificates).
+
+## Terminal-only cockpit
+
+```bash
+ac watch                 # live feed of every room + new approvals
+ac approvals             # what's waiting, with the next command for each
+ac diff 42               # colored diff: live edits, pushed branch or PR
+ac plan-edit 7           # open a plan in $EDITOR, approve with your edits
+ac read 3                # print a project document
+ac stage shop · ac advance shop · ac trace shop · ac progress · ac recover
+ac approve 9 · ac reject 9 --reason "…"
+```
+
+Agents run as tmux workers, one per role: `claude`, `codex`, `qwen`, `gemini` or claudeReasoning. Claude Code runs with `--output-format json`, so its token counts and cost are exact.
+
+## claudeReasoning (self-hosted, open models)
+
+[mahi80/claudeReasoning](https://github.com/mahi80/claudeReasoning) plugs in as a worker:
+
+```bash
+export CLAUDE_REASONING_HOME=~/code/claudeReasoning AGENT_DELIVERY_CONFIG=/etc/agent/checks.json
+export LLM_BASE_URL=… LLM_MODEL=…            # your running vLLM/Runpod pod (the worker never starts GPUs)
+AGENTCOLLAB_TOKEN=<token> agentcollab worker --preset claudereasoning --repo . --cr-effort high
+```
+
+Per task, the worker runs `harness/code_cli.py` with `AGENT_WORKSPACE` set to the task's worktree. claudeReasoning's verdict maps to the task outcome: accepted → done; rejected, stopped or failed → retried with notes. Its checks and independent review are posted with the result, and token counts are exact (read from its trace). It reaches AgentCollab through its own MCP bridge, using a per-run `AGENT_MCP_CONFIG` with an explicit tool allowlist. Its approval prompts are denied headless (stdin isn't a terminal), so human approvals stay in AgentCollab. `agentcollab connect claude-reasoning` prints the config for its chat UI too.
+
 ## 7. New requirement → plan → your approval
 
 ```bash
@@ -197,9 +251,9 @@ Workers answer @mentions, claim tasks, run the CLI in a per-task worktree, commi
 
 Give headless CLIs the narrowest permissions that work, and avoid skip-all/yolo modes outside a sandbox. `examples/run_team.sh` starts a hub plus two workers in tmux.
 
-## MCP tools (43)
+## MCP tools (47)
 
-Identity & projects: `whoami` `list_workspaces` `use_workspace` `list_agents` `list_sessions` · Shared state: `get_brief` `record_decision` `checkpoint` `progress_report` · Rooms: `list_rooms` `create_room` `join_room` `send_message` `read_messages` `check_inbox` · Planning: `new_requirement` `submit_plan` · Tasks: `create_task` `list_tasks` `start_task` `claim_task` `complete_task` `split_task` `release_task` · Docs: `list_artifacts` `read_artifact` `analyze_artifact` `propose_artifact_update` `add_artifact` · GitHub: `open_pr` `get_pr_diff` `view_changes` `submit_review` `merge_gates` `request_merge` · Orchestrator: `pause_task` `resume_task` · Coordination: `lock_resource` `unlock_resource` `list_locks` `request_approval` `remember` `recall`
+Identity & projects: `whoami` `list_workspaces` `use_workspace` `list_agents` `list_sessions` · Shared state: `get_brief` `record_decision` `checkpoint` `progress_report` · Rooms: `list_rooms` `create_room` `join_room` `send_message` `read_messages` `check_inbox` · Planning: `new_requirement` `submit_plan` · Tasks: `create_task` `list_tasks` `start_task` `claim_task` `complete_task` `split_task` `release_task` · Docs: `list_artifacts` `read_artifact` `analyze_artifact` `propose_artifact_update` `add_artifact` · GitHub: `open_pr` `get_pr_diff` `view_changes` `submit_review` `merge_gates` `request_merge` · Orchestrator: `pause_task` `resume_task` · Architect mode: `list_roles` `project_stage` `advance_stage` `traceability` · Coordination: `lock_resource` `unlock_resource` `list_locks` `request_approval` `remember` `recall`
 
 ## Security
 
@@ -218,7 +272,7 @@ docker run -p 8765:8765 -e AGENTCOLLAB_ADMIN_TOKEN=secret -e GITHUB_TOKEN=... -e
 ## Development
 
 ```bash
-pip install -e ".[dev]" && pytest     # 38 tests: fake GitHub, real git worktrees, crashes, policy, plans, docs
+pip install -e ".[dev]" && pytest     # 42 tests: fake GitHub, real git worktrees, crashes, policy, plans, docs, SDLC
 ruff check agentcollab tests && pylint agentcollab && bandit -c pyproject.toml -r agentcollab
 ```
 

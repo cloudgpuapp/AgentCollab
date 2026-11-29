@@ -25,6 +25,7 @@ RUNTIMES: dict[str, tuple[str, str]] = {
     "gemini-cli": ("google", "terminal"),
     "cursor": ("cursor", "ide"),
     "opencode": ("opencode", "terminal"),
+    "claude-reasoning": ("self-hosted", "terminal"),   # github.com/mahi80/claudeReasoning on open models
     "web": ("human", "web"),
     "custom": ("custom", "terminal"),
 }
@@ -46,6 +47,7 @@ create table if not exists agents(
     surface text not null default 'terminal',    -- desktop | ide | terminal | web
     capabilities text not null default '[]',
     workspaces text not null default '[]',        -- allow-list; empty = may work in any workspace
+    roles text not null default '[]',             -- architect, backend, frontend, devops, secops, qa…
     token text unique not null,
     status text not null default 'offline',
     last_seen real,
@@ -85,6 +87,7 @@ create table if not exists workspaces(
     required_checks text not null default '[]',   -- CI check names that must pass (e.g. pylint, bandit, sonarqube)
     rules text not null default 'ponytail',       -- coding rules injected into agent prompts: ponytail | none
     policy text not null default '{}',            -- orchestrator guardrail overrides (see policy.DEFAULT_POLICY)
+    stage text not null default '',               -- architect mode: discovery … operate ('' = not used)
     created_at real not null
 );
 create table if not exists tasks(
@@ -92,7 +95,9 @@ create table if not exists tasks(
     room text not null,
     title text not null,
     detail text not null default '',
-    kind text not null default 'work',            -- work | review | fix
+    kind text not null default 'work',            -- work | review | fix | plan | doc
+    stage text,                                   -- SDLC stage that created it
+    deliverable text,                             -- doc tasks: project document name it must produce
     parent_id integer,
     assignee text not null default 'any',
     requires text not null default '[]',          -- capabilities the claimer must have
@@ -145,7 +150,8 @@ create table if not exists approvals(
     requester text not null,
     action text not null,
     detail text not null default '',
-    kind text not null default 'generic',         -- generic | merge
+    kind text not null default 'generic',         -- generic | merge | plan | artifact | policy | stage
+    ref text,                                     -- e.g. the workspace a stage approval is for
     task_id integer,
     status text not null default 'pending',
     decided_by text,
@@ -245,7 +251,7 @@ def _row(r: sqlite3.Row | None) -> dict[str, Any] | None:
         return None
     d = dict(r)
     for k in ("capabilities", "mentions", "depends_on", "requires", "workspaces", "required_checks", "paths",
-              "violations"):
+              "violations", "roles"):
         if k in d and isinstance(d[k], str):
             d[k] = json.loads(d[k])
     if d.get("plan"):
@@ -310,7 +316,7 @@ class Store:
     # ---------- agents ----------
     def register_agent(
         self, name: str, runtime: str = "custom", capabilities: list[str] | None = None, kind: str = "agent",
-        token: str | None = None, workspaces: list[str] | None = None,
+        token: str | None = None, workspaces: list[str] | None = None, roles: list[str] | None = None,
     ) -> tuple[dict, str]:
         check_name(name, "agent name")
         if kind not in ("agent", "human"):
@@ -319,12 +325,18 @@ class Store:
         token = token or "ac_" + secrets.token_urlsafe(24)
         for w in workspaces or []:
             self.require_workspace(w)
+        if roles:
+            from .roles import ROLES, role_capabilities
+            bad = [r for r in roles if r not in ROLES]
+            if bad:
+                raise StoreError(f"unknown roles {bad}; known: {', '.join(ROLES)}")
+            capabilities = sorted(set(capabilities or []) | set(role_capabilities(roles)))
         try:
             self._x(
-                "insert into agents(name, kind, runtime, vendor, surface, capabilities, workspaces, token, created_at)"
-                " values(?,?,?,?,?,?,?,?,?)",
+                "insert into agents(name, kind, runtime, vendor, surface, capabilities, workspaces, roles, token,"
+                " created_at) values(?,?,?,?,?,?,?,?,?,?)",
                 (name, kind, runtime, vendor, surface, json.dumps(sorted(set(capabilities or []))),
-                 json.dumps(sorted(set(workspaces or []))), token, _now()),
+                 json.dumps(sorted(set(workspaces or []))), json.dumps(sorted(set(roles or []))), token, _now()),
             )
         except sqlite3.IntegrityError as exc:
             raise StoreError(f"agent {name!r} already exists", 409) from exc
@@ -551,13 +563,14 @@ class Store:
         self, room: str, title: str, detail: str, by: str, assignee: str = "any", depends_on: list[int] | None = None,
         requires: list[str] | None = None, workspace: str | None = None, kind: str = "work",
         parent_id: int | None = None, exclude_agent: str | None = None, branch: str | None = None,
-        base: str | None = None, paths: list[str] | None = None,
+        base: str | None = None, paths: list[str] | None = None, stage: str | None = None,
+        deliverable: str | None = None,
     ) -> dict:
         self.require_room(room)
         if not title.strip():
             raise StoreError("task title required")
-        if kind not in ("work", "review", "fix", "plan"):
-            raise StoreError("kind must be work, review, fix or plan")
+        if kind not in ("work", "review", "fix", "plan", "doc"):
+            raise StoreError("kind must be work, review, fix, plan or doc")
         room_ws = self.require_room(room)["workspace"]
         workspace = workspace or room_ws  # tasks in a project room belong to that project
         if assignee not in ("any", "") and not self.get_agent(assignee):
@@ -573,10 +586,11 @@ class Store:
         t = _now()
         tid = self._x(
             "insert into tasks(room, title, detail, kind, parent_id, assignee, requires, exclude_agent, created_by,"
-            " depends_on, workspace, branch, base, paths, created_at, updated_at)"
-            " values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " depends_on, workspace, branch, base, paths, stage, deliverable, created_at, updated_at)"
+            " values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (room, title, detail, kind, parent_id, assignee or "any", json.dumps(sorted(set(requires or []))),
-             exclude_agent, by, json.dumps(deps), workspace, branch, base, json.dumps(paths or []), t, t),
+             exclude_agent, by, json.dumps(deps), workspace, branch, base, json.dumps(paths or []), stage,
+             deliverable, t, t),
         )
         return self.get_task(tid)
 
@@ -725,7 +739,7 @@ class Store:
                     fields: dict[str, Any] = {"status": "claimed", "claimed_by": agent_name,
                                               "claimed_instance": instance, "attempts": t["attempts"] + 1,
                                               "lease_expires": _now() + self.lease_seconds}
-                    if t["workspace"] and not t["branch"]:
+                    if t["workspace"] and not t["branch"] and t["kind"] in ("work", "fix"):
                         fields["branch"] = f"agent/{agent_name}/t{t['id']}-{slug(t['title'])}"
                     cols = ", ".join(f"{k}=?" for k in fields)  # fixed internal column names
                     self._x(f"update tasks set {cols}, updated_at=? where id=? and status='open'",  # noqa: S608 # nosec B608
@@ -899,6 +913,16 @@ class Store:
             "tokens": self.token_report(workspace),
         }
 
+    def set_stage(self, workspace: str, stage: str) -> dict:
+        self.require_workspace(workspace)
+        self._x("update workspaces set stage=? where name=?", (stage, workspace))
+        return self.require_workspace(workspace)
+
+    def artifact_by_name(self, workspace: str | None, name: str) -> dict | None:
+        r = self._q("select id from artifacts where name=? and (workspace=? or (workspace is null and ? is null))",
+                    (name, workspace, workspace))
+        return self.get_artifact(r[0]["id"]) if r else None
+
     def validate_plan(self, tasks: list[dict]) -> list[dict]:
         """Check a proposed breakdown: titles, known assignees, depends_on only on earlier keys (no cycles)."""
         if not tasks:
@@ -922,8 +946,11 @@ class Store:
             if bad:
                 raise StoreError(f"plan task {key}: depends_on {bad} must refer to earlier tasks")
             seen.add(key)
+            requires = [str(r) for r in t.get("requires") or []]
+            if t.get("role") and f"role:{t['role']}" not in requires:
+                requires.append(f"role:{t['role']}")
             out.append({"key": key, "title": title, "detail": str(t.get("detail") or ""), "assignee": assignee,
-                        "requires": [str(r) for r in t.get("requires") or []], "depends_on": deps,
+                        "requires": requires, "depends_on": deps,
                         "paths": [str(x) for x in t.get("paths") or []]})
         return out
 
@@ -1071,11 +1098,12 @@ class Store:
 
     # ---------- approvals ----------
     def request_approval(self, room: str, requester: str, action: str, detail: str = "", kind: str = "generic",
-                         task_id: int | None = None) -> dict:
+                         task_id: int | None = None, ref: str | None = None) -> dict:
         self.require_room(room)
         aid = self._x(
-            "insert into approvals(room, requester, action, detail, kind, task_id, created_at) values(?,?,?,?,?,?,?)",
-            (room, requester, action, detail, kind, task_id, _now()),
+            "insert into approvals(room, requester, action, detail, kind, task_id, ref, created_at)"
+            " values(?,?,?,?,?,?,?,?)",
+            (room, requester, action, detail, kind, task_id, ref, _now()),
         )
         return self.get_approval(aid)
 

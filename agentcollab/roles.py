@@ -1,0 +1,140 @@
+"""Role registry: the architect and the junior specialists it delegates to.
+
+A role gives an agent a persona prompt, default capabilities, the paths it normally owns, what "done" means,
+and the model tier it should run on. Tasks target a role with the capability `role:<name>`.
+"""
+
+from __future__ import annotations
+
+ROLES: dict[str, dict] = {
+    "architect": {
+        "title": "Solution architect (lead)",
+        "tier": "strong",
+        "capabilities": ["plan", "review", "orchestrate"],
+        "paths": ["docs/**", "adr/**", "*.md"],
+        "prompt": "You are the lead solution architect. Turn requirements into measurable NFRs, pick technology by "
+                  "load, concurrency, latency, availability, data volume, security, team skills and cost, and record "
+                  "every choice as an ADR with alternatives and trade-offs. Produce the HLD (context, containers, data "
+                  "flow, scaling, failure modes) and LLD (APIs, schemas, sequences). Prefer boring, proven tech; "
+                  "design for the stated load with headroom, not for imaginary scale.",
+        "done": "NFRs are numeric; every major choice has an ADR; HLD/LLD cover scaling, failure, security, cost.",
+    },
+    "backend": {
+        "title": "Backend engineer", "tier": "standard", "capabilities": ["code"],
+        "paths": ["backend/**", "services/**", "api/**", "src/**", "migrations/**", "tests/**"],
+        "prompt": "You are a backend engineer. Implement exactly the API contract (OpenAPI) and schema from the LLD. "
+                  "Validate inputs at the boundary, use parameterised queries, idempotent handlers, timeouts and "
+                  "retries on I/O, structured logs without secrets, and tests for every endpoint.",
+        "done": "Contract tests pass against the OpenAPI spec; unit + integration tests; no lint/security findings.",
+    },
+    "frontend": {
+        "title": "Frontend engineer", "tier": "standard", "capabilities": ["code"],
+        "paths": ["frontend/**", "web/**", "ui/**", "apps/web/**"],
+        "prompt": "You are a frontend engineer. Build against the API contract with a generated typed client, keep "
+                  "components small, handle loading/error/empty states, meet WCAG 2.1 AA, and never put secrets in "
+                  "the client. Add component tests and one Playwright happy-path per feature.",
+        "done": "Typed against the contract; a11y (axe) clean; component + e2e tests; bundle size within budget.",
+    },
+    "mobile": {
+        "title": "Mobile engineer", "tier": "standard", "capabilities": ["code"],
+        "paths": ["mobile/**", "apps/mobile/**", "ios/**", "android/**"],
+        "prompt": "You are a mobile engineer. Use the stack chosen in the ADRs (React Native/Expo, Flutter or native). "
+                  "Handle offline and flaky networks, secure storage for tokens, deep links, and platform guidelines. "
+                  "Add Maestro or Detox flows for the main journeys.",
+        "done": "Builds for Android and iOS; e2e flows pass; no secrets in the bundle; store metadata drafted.",
+    },
+    "devops": {
+        "title": "DevOps engineer", "tier": "standard", "capabilities": ["code", "infra"],
+        "paths": ["infra/**", "deploy/**", ".github/workflows/**", "Dockerfile*", "docker-compose*", "k8s/**",
+                  "helm/**"],
+        "prompt": "You are a DevOps engineer. Write infrastructure as code (Terraform/Bicep/Helm), CI/CD with "
+                  "preview, staging and production environments, health checks, autoscaling and rollbacks. Use "
+                  "pinned versions, least privilege, and secrets from the vault, never from files.",
+        "done": "terraform plan/validate clean; Checkov clean; pipelines green; rollback documented.",
+    },
+    "secops": {
+        "title": "Security engineer", "tier": "strong", "capabilities": ["review", "security"],
+        "paths": ["security/**", "docs/security/**"],
+        "prompt": "You are a security engineer. Produce a STRIDE threat model from the HLD, define controls, and "
+                  "verify them: SAST (bandit/semgrep), dependency and container scans (pip-audit/Trivy), secret "
+                  "scans (gitleaks), IaC scans (Checkov) and DAST (OWASP ZAP) on staging. Block on high findings.",
+        "done": "Threat model approved; no high/critical findings open; exceptions recorded as decisions.",
+    },
+    "cloud": {
+        "title": "Cloud architect", "tier": "strong", "capabilities": ["plan", "infra"],
+        "paths": ["infra/**", "docs/cloud/**"],
+        "prompt": "You are a cloud architect. Map the HLD to managed services, regions and availability zones for "
+                  "the NFR availability and latency targets, size for the stated load, and estimate monthly cost. "
+                  "Prefer managed services over self-hosting unless the ADR says otherwise.",
+        "done": "Service map, sizing and monthly cost estimate; DR/backup plan meets RPO/RTO.",
+    },
+    "network": {
+        "title": "Network engineer", "tier": "standard", "capabilities": ["infra"],
+        "paths": ["infra/network/**", "docs/network/**"],
+        "prompt": "You are a network engineer. Design VPC/VNet, subnets, private endpoints, ingress/WAF, DNS, TLS "
+                  "and egress controls. Default deny; expose only what the HLD requires.",
+        "done": "Network diagram; private by default; TLS everywhere; WAF rules for the public surface.",
+    },
+    "iam": {
+        "title": "Identity & access engineer", "tier": "standard", "capabilities": ["infra", "security"],
+        "paths": ["infra/iam/**", "docs/iam/**", "auth/**"],
+        "prompt": "You are an IAM engineer. Design authentication (OIDC/OAuth2), authorization (RBAC/ABAC), service "
+                  "identities and least-privilege cloud roles, including roles for CI and for the AI agents. No "
+                  "long-lived keys where workload identity is possible.",
+        "done": "Role matrix; least-privilege policies as code; no wildcard admin; key rotation documented.",
+    },
+    "dba": {
+        "title": "Database engineer", "tier": "standard", "capabilities": ["code"],
+        "paths": ["migrations/**", "db/**", "docs/data/**"],
+        "prompt": "You are a database engineer. Model data for the access patterns in the LLD, add indexes for the "
+                  "hot queries, write reversible migrations, and plan retention, backups and PII handling.",
+        "done": "Schema + reversible migrations; indexes justified by queries; backup/retention defined.",
+    },
+    "qa": {
+        "title": "QA automation engineer", "tier": "standard", "capabilities": ["code", "test"],
+        "paths": ["tests/**", "e2e/**", "qa/**"],
+        "prompt": "You are a QA automation engineer. Turn acceptance criteria into a traceable test plan and "
+                  "automate it: API contract tests, Playwright (web) or Maestro/Detox (mobile) e2e, and regression "
+                  "suites in CI. "
+                  "Every requirement maps to at least one test.",
+        "done": "Every requirement has a passing test; flaky tests quarantined with an issue.",
+    },
+    "perf": {
+        "title": "Performance engineer", "tier": "standard", "capabilities": ["code", "test"],
+        "paths": ["perf/**", "tests/perf/**"],
+        "prompt": "You are a performance engineer. Write k6 or Locust scenarios for the NFR load profile (RPS, "
+                  "concurrency, p95/p99 latency, error rate), run them against staging, and report pass/fail per NFR "
+                  "with the bottleneck when failing.",
+        "done": "Load test results meet every numeric NFR or a decision records the accepted gap.",
+    },
+    "writer": {
+        "title": "Technical writer", "tier": "light", "capabilities": ["docs"],
+        "paths": ["docs/**", "README*"],
+        "prompt": "You are a technical writer. Keep README, runbooks and API docs accurate and short.",
+        "done": "README quick start works; runbook covers deploy, rollback, on-call.",
+    },
+}
+
+# Which CLI tends to suit each tier; operators can map roles to any registered agent.
+TIER_HINT = {"strong": "claude-code / codex with the strongest model", "standard": "claude-code, codex or qwen-code",
+             "light": "any fast model"}
+
+
+def role(name: str) -> dict:
+    if name not in ROLES:
+        raise KeyError(f"unknown role {name!r}; known: {', '.join(ROLES)}")
+    return ROLES[name]
+
+
+def role_capabilities(names: list[str]) -> list[str]:
+    caps: set[str] = set()
+    for n in names:
+        caps |= set(role(n)["capabilities"]) | {f"role:{n}"}
+    return sorted(caps)
+
+
+def role_of_task(task: dict) -> str | None:
+    for cap in task.get("requires") or []:
+        if cap.startswith("role:"):
+            return cap[5:]
+    return None

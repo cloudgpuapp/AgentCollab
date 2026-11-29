@@ -256,6 +256,26 @@ def build(client: Client | None = None) -> _Server:
         return out(c().resume_task(task_id, reason))
 
     @tool
+    def list_roles() -> str:
+        """The architect's team: roles with their responsibilities, model tier and definition of done."""
+        return out({k: {x: v[x] for x in ("title", "tier", "capabilities", "done")} for k, v in c().roles().items()})
+
+    @tool
+    def project_stage(workspace: str = "") -> str:
+        """Architect mode: current SDLC stage, deliverables (approved/proposed/missing), tasks and gate blockers."""
+        return out(c().stage(workspace or c().workspace))
+
+    @tool
+    def advance_stage(workspace: str = "") -> str:
+        """Ask the human to approve moving to the next stage once the gate is open."""
+        return out(c().advance(workspace or c().workspace))
+
+    @tool
+    def traceability(workspace: str = "") -> str:
+        """Requirement ids (R1, NFR-2) → tasks → PRs → test evidence, with gaps."""
+        return out(c().trace(workspace or c().workspace))
+
+    @tool
     def split_task(task_id: int, subtasks: list[str], requires: list[str] | None = None) -> str:
         """Split your in-progress task into parallel subtasks (titles) that other instances can pick up.
         They branch off your branch and merge back into it automatically once reviewed and green."""

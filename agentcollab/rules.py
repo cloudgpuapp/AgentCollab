@@ -68,7 +68,7 @@ def get_rules(name: str | None = None, transport: httpx.BaseTransport | None = N
     """{'name', 'text', 'source'} for the rules every agent should follow."""
     path = os.environ.get("AGENTCOLLAB_RULES_FILE")
     if path:
-        return {"name": "custom", "text": Path(path).read_text(), "source": path}
+        return {"name": "custom", "text": Path(path).read_text(encoding="utf-8"), "source": path}
     name = (name or os.environ.get("AGENTCOLLAB_RULES", "ponytail")).lower()
     if name in ("none", "off", ""):
         return {"name": "none", "text": "", "source": "disabled"}

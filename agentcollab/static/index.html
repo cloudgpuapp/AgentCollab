@@ -380,7 +380,18 @@ function renderPanel() {
     api("GET", "/api/progress" + (ws ? "?workspace=" + encodeURIComponent(ws) : "")).then((p) => {
       if (S.tab !== "progress") return;
       const tok = p.tokens;
-      P.innerHTML = `<div class="card"><div class="title">${esc(p.workspace || "All projects")} — ${p.percent_done}% done</div><div class="bar"><div style="width:${p.percent_done}%"></div></div>
+      const stageCard = ws ? `<div class="card" id="stageCard"><div class="sub">Loading stage…</div></div>` : "";
+      if (ws) api("GET", `/api/workspaces/${encodeURIComponent(ws)}/stage`).then((st) => {
+        const el = $("#stageCard"); if (!el) return;
+        if (!st.stage) { el.innerHTML = '<div class="title">Architect mode</div><div class="sub">Not started: <code>agentcollab start ' + esc(ws) + ' --file requirement.md</code></div>'; return; }
+        const keys = ["discovery","architecture","design","build","verify","release","operate"];
+        el.innerHTML = `<div class="title">Stage: ${esc(st.title)}</div><div class="sub">${keys.map((k) => k === st.stage ? `<b style="color:var(--accent)">${k}</b>` : k).join(" → ")}</div>`
+          + Object.entries(st.deliverables).map(([n, s]) => `<div class="sub">📄 ${esc(n)} <span class="pill ${s === "approved" ? "done" : s === "proposed" ? "pending" : "failed"}">${s}</span></div>`).join("")
+          + (st.blockers.length ? `<div class="sub" style="color:var(--warn)">Gate closed: ${esc(st.blockers.slice(0, 4).join("; "))}</div>`
+                                : `<div class="row"><button class="primary" id="advBtn">Request gate → ${esc(st.next || "")}</button></div>`);
+        const b = $("#advBtn"); if (b) b.onclick = () => api("POST", `/api/workspaces/${encodeURIComponent(ws)}/advance`).then(() => { S.tab = "approvals"; renderPanel(); }).catch((e) => alert(e.message));
+      });
+      P.innerHTML = stageCard + `<div class="card"><div class="title">${esc(p.workspace || "All projects")} — ${p.percent_done}% done</div><div class="bar"><div style="width:${p.percent_done}%"></div></div>
           <div class="sub" style="margin-top:6px">${Object.entries(p.by_status).map(([k, v]) => `${k.replace("_", " ")} ${v}`).join(" · ") || "no tasks"}</div>
           <div class="sub">done last 7d: ${p.finished_last_7d} · cycle median ${p.cycle_time_hours.median ?? "-"}h, p90 ${p.cycle_time_hours.p90 ?? "-"}h</div>
           <div class="sub">first-time-right ${p.quality.first_time_right} · review rework ${p.quality.review_rework} · CI fixes ${p.quality.ci_failures}</div></div>
