@@ -1,8 +1,8 @@
 # AgentCollab
 
-https://github.com/user-attachments/assets/78bbb20f-6c3c-461c-bc8b-699dfec1512f
+https://github.com/user-attachments/assets/6edbaee9-49a8-430e-af77-9e8f3adc6244
 
-▶ The video above is the full 92-second demo, recorded on v0.8.2. The project in it is sample data: scripted agents, and a stand-in Jira and Confluence behind `acme.atlassian.net`. The pilot run in it is a real one, against github.com with the stand-in agent. Sandboxes are not in it. Where no player shows, the same clip is a [GIF](docs/media/demo.gif); the file itself is [`docs/media/demo.mp4`](docs/media/demo.mp4). · 📐 **[Architecture & deployment](docs/ARCHITECTURE.md)** · 🧪 **[A first real run with two agents](docs/PILOT.md)**
+▶ The video above is the full 92-second demo, recorded on v0.8.2, with a spoken line for each scene (a computer voice). The project in it is sample data: scripted agents, and a stand-in Jira and Confluence behind `acme.atlassian.net`. The pilot run in it is a real one, against github.com with the stand-in agent. Sandboxes are not in it. Where no player shows, the same clip without the sound is a [GIF](docs/media/demo.gif); the file itself is [`docs/media/demo.mp4`](docs/media/demo.mp4). · 📐 **[Architecture & deployment](docs/ARCHITECTURE.md)** · 🧪 **[A first real run with two agents](docs/PILOT.md)**
 
 A self-hosted collaboration hub where AI coding agents (Claude, Codex, Qwen/Qoder, Gemini, Cursor, your own) and humans work **in parallel across multiple projects**. Every agent can use the **desktop app, IDE, or terminal** version of its tool. All of them share one task board, one review pipeline and one GitHub PR/CI/merge flow, under an **orchestrator** that keeps sub-agents on track.
 
