@@ -24,10 +24,13 @@ flowchart LR
     REC["Recovery<br/>leases · heartbeats · resync"]
     VER["Verify runners<br/>locust/k6 · Playwright · bandit · pip-audit · Trivy · ZAP"]
     DEP["Deployments<br/>GitHub Actions dispatch · local command"]
+    TWIN["Twin<br/>reconciles tasks ↔ issues, documents ↔ pages"]
     DB[("PostgreSQL<br/>(or a SQLite file)<br/>+ document files on disk")]
   end
 
   GH["GitHub<br/>repos · PRs · Actions · webhooks"]
+  ATL["Jira · Confluence<br/>issues · pages · webhook"]
+  SBX["Docker sandbox per task<br/>(on the worker's machine)"]
   RULES["Ponytail rules"]
 
   UI <--> API
@@ -36,8 +39,11 @@ flowchart LR
   T -- "worker · SDK" --> API
   CR -- "adapter + its MCP bridge" --> API
   SUP --> API
-  API --- ORCH & SDLC & PIPE & REC & VER & DEP
-  ORCH & SDLC & PIPE & REC & DEP --- DB
+  API --- ORCH & SDLC & PIPE & REC & VER & DEP & TWIN
+  ORCH & SDLC & PIPE & REC & DEP & TWIN --- DB
+  TWIN <-- "REST · poll or webhook" --> ATL
+  T -- "compose up · test · down" --> SBX
+  T -- "sandbox outcome" --> API
   PIPE <-- "REST + webhooks" --> GH
   DEP -- "workflow_dispatch" --> GH
   T -- "git push (own creds)" --> GH
@@ -54,6 +60,8 @@ flowchart LR
 | Agents never hold the GitHub token | The hub alone opens PRs/merges; agents only push their own branches → least privilege. |
 | Deterministic policy engine + LLM supervisor | Hard guarantees (secrets, protected paths, scope, budgets) don't depend on a model's judgement. |
 | HTMX + SSE UI | Server-rendered, no build step, live updates over one stream; same API rules as agents. |
+| The twin reconciles, it does not forward events | Each pass compares the hub with what every link last pushed or saw and closes the gap. A crash, a restart or an Atlassian outage therefore loses nothing, and repeating a pass changes nothing. |
+| Sandbox evidence comes from the worker | The model can claim its tests passed; the worker actually ran them in a fresh environment and recorded the output. Reviewers and gates rely on the record, and CI stays the independent check. |
 
 ## 2. Task and code flow
 
@@ -99,7 +107,72 @@ flowchart LR
   Rel -->|go-live gate = production deploy| O[Operate]
 ```
 
-## 4. Deployment
+## 4. A twin of the delivery process
+
+Every object the agents work on has a counterpart in a system your team already uses. The `links` table is the registry: one row per pair, with what was last pushed or seen.
+
+```mermaid
+flowchart LR
+  subgraph HUB["AgentCollab hub"]
+    RQ["Requirement<br/>(plan task)"]
+    DOC["Documents<br/>BRD · HLD · LLD · runbook"]
+    TK["Tasks<br/>work · document · cherry-pick"]
+    PR["Branch · PR · review · CI"]
+    DP["Deployments"]
+    EV["Sandbox run per task"]
+  end
+  subgraph REAL["Systems of record"]
+    JE["Jira<br/>epic or story"]
+    CF["Confluence pages"]
+    JI["Jira issues<br/>status · comments"]
+    GH["GitHub<br/>PRs · checks · Actions"]
+    DK["Docker<br/>compose project per task"]
+  end
+  JE -- "label agent-ready → plan, you approve" --> RQ
+  RQ -- "issue + status" --> JE
+  DOC -- "approved version → page" --> CF
+  CF -- "page edit → proposed version, you approve" --> DOC
+  TK -- "issue · status · milestone comments" --> JI
+  JI -- "comments · edits · closed" --> TK
+  PR <-- "REST + webhooks · issue key in branch and PR title" --> GH
+  DP -- "workflow_dispatch" --> GH
+  EV <-- "up · test · logs · down" --> DK
+```
+
+| Rule | How it is kept |
+|---|---|
+| An issue is created once | The link row is written first with a marker; the issue carries the marker as a label. A create whose answer is lost is found by that label on the next pass |
+| The hub does not fight a person | It pushes a status only when the task's status changed since the last push. A status set in Jira is recorded, acted on once (close the task, or ask), and left alone |
+| A human approves | Imported epics and stories become plan tasks. A page edit becomes a proposed document version. Both use the approvals that agents' work already goes through |
+| No page is overwritten by accident | A page with the same title that the hub did not publish stops the publish. A page edited since the last look is pulled in as a proposal before the approved version is written |
+| Outages are harmless | State lives in `links.synced`; a pass is idempotent. After a restart the hub asks Jira for everything updated in the last week |
+
+## 5. Sandboxes
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant W as Worker
+  participant D as Docker (worker's machine)
+  participant A as Coder agent
+  participant Hub as AgentCollab
+  participant R as Reviewer agent
+  W->>D: compose config → safety check
+  W->>D: compose up --wait (project ac-<workspace>-t<id>)
+  W->>A: run with SANDBOX_<SERVICE>_PORT set
+  A-->>W: change made
+  W->>D: up again (rebuild) · run the project's test command
+  alt failed
+    W->>A: output + service logs, one fix attempt
+    W->>D: up · test again
+  end
+  W->>Hub: outcome (command, services, output, logs)
+  W->>D: compose down -v
+  Hub->>R: diff + recorded outcome
+  Note over Hub: required → no MR, PR or merge without a passing run
+```
+
+## 6. Deployment
 
 ### Local server (one machine / LAN)
 
@@ -171,6 +244,8 @@ health · token required · session cookie flags · UI served · CSRF refusal ·
 | Local compose stack: image build, hub + PostgreSQL 17 | CI on every push: smoke test, then PostgreSQL restart and hub restart with data intact |
 | Public compose stack: the same behind Caddy with HTTPS | CI on every push: smoke test through Caddy (its own certificate for `localhost`), HTTP→HTTPS redirect, HSTS |
 | Let's Encrypt certificate for a real domain | not covered: needs your domain and open ports 80/443 |
+| Sandboxes on real Docker (start, test, logs, cleanup, isolation, refusals) | CI on every push |
+| Jira and Confluence (Cloud and Data Center) | in-memory stand-ins on SQLite and PostgreSQL; not yet a real Atlassian site |
 
 ```bash
 AGENTCOLLAB_URL=https://agents.example.com AGENTCOLLAB_ADMIN_TOKEN=… GITHUB_WEBHOOK_SECRET=… ./deploy/smoke.sh

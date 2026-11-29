@@ -89,3 +89,5 @@
   dialog::backdrop { background: rgba(0,0,0,.6); }
   .htmx-indicator { opacity: 0; } .htmx-request .htmx-indicator, .htmx-request.htmx-indicator { opacity: 1; }
   form.inline { display: inline; }
+  table.grid { border-collapse: collapse; width: 100%; } table.grid th, table.grid td { text-align: left; padding: 6px 10px;
+    border-bottom: 1px solid var(--line, #8883); vertical-align: top; } table.grid th { font-weight: 600; }

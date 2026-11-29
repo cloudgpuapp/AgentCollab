@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import gitutil
+from . import sandbox as sandboxes
 from .sdk import Client, HubError
 
 PRESETS: dict[str, list[str]] = {
@@ -140,6 +141,7 @@ class Worker:
 
     def __post_init__(self) -> None:
         self._seen_diffs: dict[int, float] = {}
+        self._task_env: dict[str, dict] = {}   # worktree -> how to reach that task's sandbox services
         self._pool = ThreadPoolExecutor(self.parallel) if self.parallel > 1 else None
         self._running: set = set()
         if self.workspace is None:
@@ -191,7 +193,7 @@ class Worker:
         raw, usage = "", None
         try:
             if self.adapter is not None:
-                code, raw, usage = self.adapter.run(prompt, cwd or self.cwd, self._env(), self.timeout,
+                code, raw, usage = self.adapter.run(prompt, cwd or self.cwd, self._env(cwd), self.timeout,
                                                     run_id=f"ac-t{task_id}-{int(time.time())}" if task_id else "")
             else:
                 code, raw = self._run_cli(prompt, cwd)
@@ -208,16 +210,17 @@ class Worker:
                 except Exception as e:  # metrics must never break the work
                     LOG.debug("recording run for task %s failed: %r", task_id, e)
 
-    def _env(self) -> dict:
+    def _env(self, cwd: str | None = None) -> dict:
         return {"PONYTAIL_DEFAULT_MODE": "full", **os.environ, "AGENTCOLLAB_URL": self.client.url,
-                "AGENTCOLLAB_TOKEN": self.client.token, "AGENTCOLLAB_AGENT": self.name}
+                "AGENTCOLLAB_TOKEN": self.client.token, "AGENTCOLLAB_AGENT": self.name,
+                **self._task_env.get(cwd or "", {})}
 
     def _run_cli(self, prompt: str, cwd: str | None = None) -> tuple[int, str]:
         if any("{prompt}" in a for a in self.command):
             argv = [a.replace("{prompt}", prompt) for a in self.command]
         else:
             argv = self.command + [prompt]
-        env = self._env()
+        env = self._env(cwd)
         try:
             # argv is the operator-configured agent CLI; the prompt is one argument (no shell)
             p = subprocess.run(argv, cwd=cwd or self.cwd, env=env, capture_output=True, text=True,  # noqa: S603 # nosec B603
@@ -324,14 +327,23 @@ class Worker:
             return
         what = ("Fix the problem described below on this branch." if t["kind"] == "fix"
                 else "Implement the task below.")
+        cfg = self._sandbox_cfg(t)
+        box = sandboxes.open_sandbox(wt, cfg, t["workspace"], t["id"]) if cfg else None
         prompt = (self.preamble(t["room"], t) + f"\nTask #{t['id']} ({t['kind']}): {t['title']}\n\n{t['detail']}\n"
                   + self.history(t) +
                   f"\nYou are in a git worktree on branch `{t['branch']}`. {what} Edit files and run tests as needed. "
-                  + QUALITY_RULES +
+                  + (self.start_sandbox(t, wt, box, cfg) if box else "") + QUALITY_RULES +
                   "\nDo not push or open PRs yourself; the worker commits and pushes. End with a short summary.")
-        code, out = self.run_cli(prompt, cwd=wt, task_id=t["id"], purpose=t["kind"])
-        if code == 0 and self.checks:
-            code, out = self.run_checks_with_one_fix(t, wt, out)
+        try:
+            code, out = self.run_cli(prompt, cwd=wt, task_id=t["id"], purpose=t["kind"])
+            if code == 0 and self.checks:
+                code, out = self.run_checks_with_one_fix(t, wt, out)
+            if code == 0 and cfg:
+                code, out, box = self.sandbox_evidence(t, wt, cfg, box, out)
+        finally:   # the environment lives only as long as the work on it
+            self._task_env.pop(wt, None)
+            if box:
+                box.down()
         if code != 0:
             # keep partial work: push a WIP commit so the next attempt (any tool) continues from it
             try:
@@ -358,6 +370,71 @@ class Worker:
             self.client.open_pr(t["id"], t["title"], out[:8000])
         else:
             self.client.complete(t["id"], out[:20000], "done")
+
+    # ---------- Docker sandbox: the change runs as a real environment before anyone reviews it ----------
+    def _sandbox_cfg(self, t: dict) -> dict:
+        ws = next((w for w in self.client.workspaces() if w["name"] == t.get("workspace")), None)
+        return (ws or {}).get("sandbox") or {}
+
+    def start_sandbox(self, t: dict, wt: str, box: sandboxes.Sandbox, cfg: dict) -> str:
+        """Bring the task's sandbox up before the agent starts, and tell the agent how to reach it."""
+        try:
+            box.up()
+        except sandboxes.SandboxError as e:
+            self.log(f"[{self.name}] sandbox for task #{t['id']} did not start: {e}")
+            return (f"\nThis project has a Docker sandbox ({box.compose}) but it did not start:\n{str(e)[:1200]}\n"
+                    "If that is part of your task, fix it. The worker starts it again after your work.\n")
+        self._task_env[wt] = box.env()
+        test = shlex.join(cfg.get("test") or []) or "(none configured)"
+        return (f"\nA Docker sandbox for this task is running (compose file `{box.compose}`, project "
+                f"`{box.project}`): the app's dependencies, simulated in containers.\n{box.describe()}\n"
+                "Their ports are in your environment as SANDBOX_<SERVICE>_PORT. Use it to try your change. After "
+                f"your work the worker runs `{test}` against it and records the outcome for the reviewer.\n")
+
+    def sandbox_evidence(self, t: dict, wt: str, cfg: dict, box: sandboxes.Sandbox | None,
+                         out: str) -> tuple[int, str, sandboxes.Sandbox | None]:
+        """Run the project's test command against the task's sandbox and record the outcome on the hub (on the
+        work task, also for a fix). The agent gets one chance to repair a failure, like the quality checks."""
+        target = t["parent_id"] if t["kind"] == "fix" and t.get("parent_id") else t["id"]
+        rec: dict = {}
+        for attempt in (1, 2):
+            box = box or sandboxes.open_sandbox(wt, cfg, t["workspace"], t["id"])   # the task may have added the file
+            if box is None:
+                rec = {"status": "error", "command": "", "services": [], "logs": "", "duration": 0,
+                       "output": "no sandbox compose file in the repository "
+                                 f"(expected {cfg.get('compose') or sandboxes.COMPOSE_FILES[0]})"}
+            else:
+                t0 = time.monotonic()
+                try:
+                    box.up()                       # also applies what the agent changed (images are rebuilt)
+                    self._task_env[wt] = box.env()
+                    rec = box.evidence(t0)
+                except sandboxes.SandboxError as e:
+                    rec = {"status": "error", "command": "", "services": [], "output": str(e),
+                           "logs": box.logs() if box.started else "", "duration": round(time.monotonic() - t0, 1)}
+            try:
+                self.client.sandbox_report(target, rec["status"], rec["command"], rec["services"], rec["output"],
+                                           rec["logs"], None, rec["duration"])
+            except HubError as e:
+                self.log(f"[{self.name}] could not record the sandbox run for task #{target}: {e}")
+            docker_missing = "Docker is not available" in rec["output"]
+            if rec["status"] == "passed" or attempt == 2 or docker_missing or (
+                    rec["status"] == "error" and not cfg.get("required")):
+                break
+            self.client.heartbeat(t["id"], f"sandbox run {rec['status']}; asking the agent to fix")
+            code, out2 = self.run_cli(
+                "The project's sandbox run did not pass in this worktree. Fix the cause properly (do not weaken "
+                f"the tests or the sandbox).\n\nCommand: {rec['command'] or '(sandbox start)'}\n\n"
+                f"{rec['output'][-4000:]}\n\nService logs:\n{rec['logs'][-2500:]}",
+                cwd=wt, task_id=t["id"], purpose="sandbox-fix")
+            if code != 0:
+                return code, out2, box
+            out = out + "\n\n" + out2
+        if rec["status"] == "passed":
+            return 0, out, box
+        if rec["status"] == "failed" or cfg.get("required"):
+            return 1, f"sandbox run {rec['status']}:\n{rec['output'][-3000:]}", box
+        return 0, out + f"\n\n(the sandbox could not run: {rec['output'][:400]})", box
 
     def _pre_push_review(self, t: dict) -> bool:
         ws = next((w for w in self.client.workspaces() if w["name"] == t.get("workspace")), None)
@@ -519,8 +596,15 @@ class Worker:
     def do_review(self, t: dict) -> None:
         """Review task: read the PR diff from the hub (no checkout needed), ask the CLI for a verdict."""
         d = self.client.diff(t["id"])
+        run = d.get("sandbox")
+        evidence = ""
+        if run:   # recorded by the author's worker when it ran the change in the project's Docker sandbox
+            evidence = (f"\nSandbox run recorded by the author's worker (not written by the model): "
+                        f"{run['status'].upper()}. Command: `{run['command'] or 'start only'}`; services: "
+                        f"{', '.join(run['services']) or '-'}.\n```\n{run['output'][-1500:]}\n```\n"
+                        "A run that did not pass is a reason for VERDICT: CHANGES.\n")
         prompt = (self.preamble(t["room"], t) + f"\nReview PR #{d['pr']} ({d['url']}) for task: {t['title']}\n"
-                  + REVIEW_CHECKLIST + "Give concrete, actionable comments with file:line.\n"
+                  + REVIEW_CHECKLIST + evidence + "Give concrete, actionable comments with file:line.\n"
                   "Your LAST line must be exactly `VERDICT: APPROVE` or `VERDICT: CHANGES`.\n\n"
                   f"```diff\n{d['diff']}\n```")
         code, out = self.run_cli(prompt, task_id=t["id"], purpose="review")

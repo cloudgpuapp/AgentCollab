@@ -13,7 +13,7 @@ import threading
 import time
 from typing import Any
 
-from .db import connect
+from .db import add_missing_columns, connect
 
 # runtime -> (vendor, surface). Desktop and terminal versions of one tool are separate agents.
 RUNTIMES: dict[str, tuple[str, str]] = {
@@ -96,6 +96,8 @@ create table if not exists workspaces(
     stage text not null default '',               -- architect mode: discovery … operate ('' = not used)
     deploy text not null default '{}',            -- {"mode": "github", "workflow": "deploy.yml"} or command mode
     pre_push_review integer not null default 0,   -- internal MR: another agent approves before anything is pushed
+    twin text not null default '{}',              -- mirrors in real systems: {"jira": {...}, "confluence": {...}}
+    sandbox text not null default '{}',           -- per-task Docker environment: {"compose": ..., "test": [...]}
     created_at real not null
 );
 create table if not exists tasks(
@@ -138,6 +140,8 @@ create table if not exists tasks(
     merge_sha text,                               -- commit created by the merge (for cherry-picks)
     source_sha text,                              -- cherry-pick tasks: the commit to apply
     live_diff_at real,
+    jira_key text,                                -- the Jira issue that mirrors this task (APP-12)
+    jira_url text,
     created_at real not null,
     updated_at real not null
 );
@@ -231,6 +235,36 @@ create table if not exists deployments(
     created_at real not null,
     updated_at real not null
 );
+create table if not exists links(               -- twin registry: a hub object and its counterpart in a real system
+    id integer primary key,
+    system text not null,                         -- jira | confluence
+    kind text not null,                           -- task | artifact
+    local_id integer not null,
+    remote_id text not null,                      -- issue key (APP-12) or page id; 'pending:<marker>' while creating
+    url text not null default '',
+    workspace text,
+    synced text not null default '{}',            -- what was last pushed to, or seen on, the other side (JSON)
+    error text not null default '',               -- last sync problem (shown in the UI)
+    created_at real not null,
+    updated_at real not null
+);
+create unique index if not exists ux_links_local on links(system, kind, local_id);
+create index if not exists ix_links_remote on links(system, remote_id);
+create table if not exists sandbox_runs(        -- evidence: what a worker ran in a task's Docker sandbox
+    id integer primary key,
+    task_id integer not null,
+    agent text not null,
+    purpose text not null default 'work',         -- work | review
+    status text not null,                         -- passed | failed | error
+    command text not null default '',
+    services text not null default '[]',
+    output text not null default '',              -- tail of the test output
+    logs text not null default '',                -- tail of the service logs
+    commit_sha text,
+    duration real not null default 0,
+    created_at real not null
+);
+create index if not exists ix_sandbox_task on sandbox_runs(task_id);
 create table if not exists decisions(           -- shared project decisions every agent must follow (ADR-lite)
     id integer primary key,
     workspace text,
@@ -282,8 +316,11 @@ def _row(r: dict | None) -> dict[str, Any] | None:
         d["plan"] = json.loads(d["plan"])
     if isinstance(d.get("policy"), str):
         d["policy"] = json.loads(d["policy"])
-    if isinstance(d.get("deploy"), str):
-        d["deploy"] = json.loads(d["deploy"])
+    for k in ("deploy", "twin", "sandbox", "synced"):
+        if isinstance(d.get(k), str):
+            d[k] = json.loads(d[k])
+    if isinstance(d.get("services"), str):
+        d["services"] = json.loads(d["services"])
     for k in ("ci_required", "review_required", "pre_push_review"):
         if k in d:
             d[k] = bool(d[k])
@@ -311,6 +348,7 @@ class Store:
         self._lock = threading.RLock()
         self.db = connect(path)
         self.db.init_schema(SCHEMA)
+        self.migrated = add_missing_columns(self.db, SCHEMA)  # a database from an older version gains new columns
 
     def close(self) -> None:
         self.db.close()
@@ -775,7 +813,8 @@ class Store:
                                               "claimed_instance": instance, "attempts": t["attempts"] + 1,
                                               "lease_expires": _now() + self.lease_seconds}
                     if t["workspace"] and not t["branch"] and t["kind"] in ("work", "fix", "cherry-pick"):
-                        fields["branch"] = f"agent/{agent_name}/t{t['id']}-{slug(t['title'])}"
+                        key = f"{t['jira_key']}-" if t.get("jira_key") else ""  # Jira links branches by issue key
+                        fields["branch"] = f"agent/{agent_name}/{key}t{t['id']}-{slug(t['title'])}"
                     cols = ", ".join(f"{k}=?" for k in fields)  # fixed internal column names
                     won = self._x(f"update tasks set {cols}, updated_at=? where id=? and status='open'",  # noqa: S608 # nosec B608
                                   (*fields.values(), _now(), t["id"]))
@@ -953,7 +992,7 @@ class Store:
 
     def update_workspace(self, name: str, **fields) -> dict:
         allowed = {"deploy", "pre_push_review", "merge_method", "ci_required", "review_required", "policy",
-                   "required_checks", "rules"}
+                   "required_checks", "rules", "twin", "sandbox"}
         bad = set(fields) - allowed
         if bad:
             raise StoreError(f"cannot change {sorted(bad)}")
@@ -1135,6 +1174,70 @@ class Store:
         nid = self._insert("insert into artifact_notes(artifact_id, version, author, text, created_at)"
                       " values(?,?,?,?,?)", (aid, version, author, text, _now()))
         return dict(self._q("select * from artifact_notes where id=?", (nid,))[0])
+
+    # ---------- twin registry: hub objects and their counterparts in Jira / Confluence ----------
+    def add_link(self, system: str, kind: str, local_id: int, remote_id: str, url: str = "",
+                 workspace: str | None = None, synced: dict | None = None) -> dict:
+        t = _now()
+        try:
+            lid = self._insert("insert into links(system, kind, local_id, remote_id, url, workspace, synced,"
+                               " created_at, updated_at) values(?,?,?,?,?,?,?,?,?)",
+                               (system, kind, local_id, remote_id, url, workspace, json.dumps(synced or {}), t, t))
+        except self.db.integrity_error as exc:
+            raise StoreError(f"{kind} {local_id} is already linked to {system}", 409) from exc
+        return self.get_link_id(lid)
+
+    def get_link_id(self, lid: int) -> dict:
+        r = self._q("select * from links where id=?", (lid,))
+        if not r:
+            raise StoreError(f"no link {lid}", 404)
+        return _row(r[0])
+
+    def get_link(self, system: str, kind: str, local_id: int) -> dict | None:
+        r = self._q("select * from links where system=? and kind=? and local_id=?", (system, kind, local_id))
+        return _row(r[0]) if r else None
+
+    def link_by_remote(self, system: str, remote_id: str) -> dict | None:
+        r = self._q("select * from links where system=? and remote_id=?", (system, remote_id))
+        return _row(r[0]) if r else None
+
+    def list_links(self, workspace: str | None = None, system: str | None = None) -> list[dict]:
+        sql, args = "select * from links where 1=1", []
+        if workspace:
+            sql += " and workspace=?"
+            args.append(workspace)
+        if system:
+            sql += " and system=?"
+            args.append(system)
+        return [_row(r) for r in self._q(sql + " order by id", tuple(args))]
+
+    def update_link(self, lid: int, **fields) -> dict:
+        bad = set(fields) - {"remote_id", "url", "synced", "error"}
+        if bad:
+            raise StoreError(f"cannot change {sorted(bad)}")
+        for k, v in fields.items():
+            self._x(f"update links set {k}=?, updated_at=? where id=?",  # noqa: S608 # nosec B608 (allow-listed)
+                    (json.dumps(v) if k == "synced" else v, _now(), lid))
+        return self.get_link_id(lid)
+
+    def delete_link(self, lid: int) -> None:
+        self._x("delete from links where id=?", (lid,))
+
+    # ---------- sandbox evidence ----------
+    def add_sandbox_run(self, task_id: int, agent: str, status: str, command: str = "", services: list | None = None,
+                        output: str = "", logs: str = "", commit_sha: str | None = None, duration: float = 0,
+                        purpose: str = "work") -> dict:
+        self.require_task(task_id)
+        if status not in ("passed", "failed", "error"):
+            raise StoreError("sandbox status must be passed, failed or error")
+        rid = self._insert("insert into sandbox_runs(task_id, agent, purpose, status, command, services, output, logs,"
+                           " commit_sha, duration, created_at) values(?,?,?,?,?,?,?,?,?,?,?)",
+                           (task_id, agent, purpose, status, command[:2000], json.dumps(services or []),
+                            output[-20000:], logs[-20000:], commit_sha, duration, _now()))
+        return _row(self._q("select * from sandbox_runs where id=?", (rid,))[0])
+
+    def list_sandbox_runs(self, task_id: int) -> list[dict]:
+        return [_row(r) for r in self._q("select * from sandbox_runs where task_id=? order by id desc", (task_id,))]
 
     def recovery_report(self) -> dict:
         now = _now()

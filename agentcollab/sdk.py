@@ -151,6 +151,32 @@ class Client:
     def workspace_settings(self, workspace: str, **settings) -> dict:
         return self._call("PUT", f"/api/workspaces/{workspace}", json=settings)
 
+    # ---------- the twin (Jira, Confluence) and Docker sandboxes ----------
+    def twin(self, workspace: str) -> dict:
+        """Which hub objects are mirrored where (Jira issues, Confluence pages, GitHub PRs) and any sync problem."""
+        return self._call("GET", f"/api/workspaces/{workspace}/twin")
+
+    def twin_sync(self, workspace: str) -> dict:
+        return self._call("POST", f"/api/workspaces/{workspace}/twin/sync")
+
+    def import_page(self, workspace: str, page: str, kind: str = "doc", artifact: int | None = None) -> dict:
+        """Bring a Confluence page (id or URL) in as a project document, or tie it to an existing document."""
+        return self._call("POST", f"/api/workspaces/{workspace}/twin/pages",
+                          json={"page": page, "kind": kind, "artifact": artifact})
+
+    def link_issue(self, task_id: int, key: str) -> dict:
+        return self._call("POST", f"/api/tasks/{task_id}/jira", json={"key": key})
+
+    def sandbox_report(self, task_id: int, status: str, command: str = "", services: list[str] | None = None,
+                       output: str = "", logs: str = "", commit_sha: str | None = None, duration: float = 0,
+                       purpose: str = "work") -> dict:
+        return self._call("POST", f"/api/tasks/{task_id}/sandbox", json={
+            "status": status, "command": command, "services": services or [], "output": output[-20000:],
+            "logs": logs[-20000:], "commit_sha": commit_sha, "duration": duration, "purpose": purpose})
+
+    def sandbox_runs(self, task_id: int) -> list[dict]:
+        return self._call("GET", f"/api/tasks/{task_id}/sandbox")
+
     def deploy(self, workspace: str, environment: str = "staging", ref: str | None = None) -> dict:
         return self._call("POST", f"/api/workspaces/{workspace}/deploy", json={"environment": environment, "ref": ref})
 

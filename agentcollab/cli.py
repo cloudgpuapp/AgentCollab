@@ -303,6 +303,76 @@ def cmd_settings(args) -> None:
     print(json.dumps(_client(args).workspace_settings(args.workspace, **settings), indent=1))
 
 
+def cmd_twin(args) -> None:
+    """Mirror a project into Jira and Confluence, or show what is mirrored where."""
+    c = _client(args)
+    ws = next((w for w in c.workspaces() if w["name"] == args.workspace), None)
+    if ws is None:
+        sys.exit(f"no workspace {args.workspace}")
+    twin = dict(ws.get("twin") or {})
+    if args.off:
+        twin = {}
+    if args.jira_project:
+        twin["jira"] = {**(twin.get("jira") or {}), "project": args.jira_project}
+    for flag, key in ((args.issue_type, "issue_type"), (args.requirement_type, "requirement_type"),
+                      (args.import_label, "import_label"), (args.import_as, "import_as")):
+        if flag is not None:
+            twin.setdefault("jira", {})[key] = flag
+    if args.confluence_space:
+        twin["confluence"] = {**(twin.get("confluence") or {}), "space": args.confluence_space}
+    if args.confluence_parent is not None:
+        twin.setdefault("confluence", {})["parent"] = args.confluence_parent
+    if args.no_publish:
+        twin.setdefault("confluence", {})["publish"] = False
+    if twin != (ws.get("twin") or {}):
+        c.workspace_settings(args.workspace, twin=twin)
+    if args.import_page:
+        art = c.import_page(args.workspace, args.import_page, args.kind)
+        print(f"imported “{art['name']}” as document {art['id']}")
+    if args.link:
+        print(f"task #{args.link[0]} ↔ {c.link_issue(int(args.link[0]), args.link[1])['jira_key']}")
+    s = c.twin_sync(args.workspace) if args.sync else c.twin(args.workspace)
+    for name in ("jira", "confluence"):
+        cfg = (s["config"].get(name) or {})
+        where = cfg.get("project") or cfg.get("space") or "not set for this project"
+        print(f"{name:<11} {s[name]['site'] or 'not connected (see README: Twin)':<40} {where}")
+    if args.sync:
+        r = s["report"]
+        print(f"sync: {r.get('created', 0)} created, {r.get('updated', 0)} updated, {r.get('imported', 0)} imported"
+              + "".join(f"\n  problem: {e}" for e in r.get("errors", [])))
+    for x in s["links"]:
+        print(f"  {x['system']:<10} {x['remote']:<14} {x['state']:<18} {x['local'][:60]}"
+              + (f"\n{'':13}problem: {x['error']}" if x["error"] else ""))
+
+
+def cmd_sandbox(args) -> None:
+    """Per-task Docker sandbox: settings for a project, or one run for a task from this checkout."""
+    from . import sandbox as sandboxes
+    c = _client(args)
+    ws = next((w for w in c.workspaces() if w["name"] == args.workspace), None)
+    if ws is None:
+        sys.exit(f"no workspace {args.workspace}")
+    cfg = dict(ws.get("sandbox") or {})
+    if args.off:
+        cfg = {}
+    for flag, key in ((args.compose, "compose"), (args.test, "test"), (args.service, "service")):
+        if flag is not None:
+            cfg[key] = flag
+    if args.required is not None:
+        cfg["required"] = args.required == "on"
+    if cfg != (ws.get("sandbox") or {}):
+        cfg = c.workspace_settings(args.workspace, sandbox=cfg)["sandbox"]
+    if args.run is None:
+        print(json.dumps(cfg, indent=1) if cfg else "no sandbox configured for this project")
+        return
+    rec = sandboxes.run_once(os.path.abspath(args.repo or "."), cfg, args.workspace, args.run)
+    c.sandbox_report(args.run, rec["status"], rec["command"], rec["services"], rec["output"], rec["logs"], None,
+                     rec["duration"])
+    print(f"sandbox run {rec['status']} in {rec['duration']}s ({', '.join(rec['services']) or 'no services'})\n"
+          f"{rec['output'][-4000:]}")
+    sys.exit(0 if rec["status"] == "passed" else 1)
+
+
 def cmd_approvals(args) -> None:
     for a in _client(args).approvals("pending"):
         print(f"{BOLD}#{a['id']}{RESET} [{a['kind']}] {a['action']}  {DIM}by {a['requester']}{RESET}")
@@ -687,6 +757,35 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--deploy-workflow", help="GitHub Actions workflow file, e.g. deploy.yml")
     s.add_argument("--deploy-command", action="append", help="local deploy: ENV='command args' (repeatable)")
     s.set_defaults(fn=cmd_settings)
+
+    s = sub.add_parser("twin", help="mirror a project into Jira and Confluence; show what is mirrored where")
+    s.add_argument("workspace")
+    s.add_argument("--jira-project", help="Jira project key, e.g. APP")
+    s.add_argument("--issue-type", help="issue type for tasks (default Task)")
+    s.add_argument("--requirement-type", help="issue type for requirements (default Story, else the task type)")
+    s.add_argument("--import-label", help="issues with this label become hub tasks (default agent-ready; '' = none)")
+    s.add_argument("--import-as", choices=["auto", "task", "requirement"],
+                   help="auto: epics and stories get a plan first, the rest become tasks")
+    s.add_argument("--confluence-space", help="space key for the project's documents, e.g. ENG")
+    s.add_argument("--confluence-parent", help="page id the documents are published under")
+    s.add_argument("--no-publish", action="store_true", help="only import pages, never create them")
+    s.add_argument("--import-page", metavar="URL_OR_ID", help="bring a Confluence page in as a project document")
+    s.add_argument("--kind", default="doc", help="document kind for --import-page (brd, spec, doc…)")
+    s.add_argument("--link", nargs=2, metavar=("TASK", "KEY"), help="tie an existing Jira issue to a task")
+    s.add_argument("--sync", action="store_true", help="sync now")
+    s.add_argument("--off", action="store_true", help="stop mirroring this project")
+    s.set_defaults(fn=cmd_twin)
+
+    s = sub.add_parser("sandbox", help="per-task Docker sandbox: project settings, or --run TASK from a checkout")
+    s.add_argument("workspace")
+    s.add_argument("--compose", help="compose file in the repo (default compose.sandbox.yml)")
+    s.add_argument("--test", help="command run against the sandbox, e.g. 'pytest -q tests/integration'")
+    s.add_argument("--service", help="run the test inside this service instead of on the worker's machine")
+    s.add_argument("--required", choices=["on", "off"], help="a passing run is needed for MR, PR and merge")
+    s.add_argument("--run", type=int, metavar="TASK", help="run the sandbox for this task now and record it")
+    s.add_argument("--repo", help="checkout to run in (default: current directory)")
+    s.add_argument("--off", action="store_true", help="remove the sandbox settings")
+    s.set_defaults(fn=cmd_sandbox)
 
     s = sub.add_parser("approvals", help="list pending approvals")
     s.set_defaults(fn=cmd_approvals)

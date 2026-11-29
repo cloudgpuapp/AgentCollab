@@ -1,0 +1,24 @@
+{% if not ws %}<p class="sub">Open a project room to see what is mirrored to Jira, Confluence and GitHub.</p>
+{% elif not twin or twin.links is not defined %}<p class="sub">{{ twin.detail if twin else 'No data.' }}</p>
+{% else %}
+{% set j = twin.config.get('jira') or {} %}{% set c = twin.config.get('confluence') or {} %}
+<div class="card"><div class="title">The real systems this project is mirrored in</div>
+  <div class="sub">Jira: {% if twin.jira.connected %}{{ twin.jira.site }} · {% if j %}project <b>{{ j.project }}</b>{% if j.import_label %} · issues labelled <b>{{ j.import_label }}</b> become tasks{% endif %}{% else %}no project set{% endif %}{% else %}not connected (start the hub with JIRA_URL, JIRA_EMAIL, JIRA_TOKEN){% endif %}</div>
+  <div class="sub">Confluence: {% if twin.confluence.connected %}{{ twin.confluence.site }} · {% if c %}space <b>{{ c.space }}</b>{% if c.parent %} under page {{ c.parent }}{% endif %}{% else %}no space set{% endif %}{% else %}not connected{% endif %}</div>
+  {% if twin.last %}<div class="sub">Last sync {{ twin.last.at|ago }}: {{ twin.last.created }} created, {{ twin.last.updated }} updated, {{ twin.last.imported }} imported{% for e in twin.last.errors %}<br><span style="color:var(--bad)">{{ e }}</span>{% endfor %}</div>{% endif %}
+  {% if me.kind == 'human' %}<form hx-post="/ui/workspace/{{ ws }}/twin?room={{ room|urlencode }}" hx-target="#panel" hx-swap="outerHTML" style="margin-top:10px">
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+      <label class="sub">Jira project key<input name="jira_project" placeholder="APP" value="{{ j.project or '' }}" style="width:100%"></label>
+      <label class="sub">Issues with this label become tasks<input name="import_label" placeholder="(none)" value="{{ j.import_label if j else 'agent-ready' }}" style="width:100%"></label>
+      <label class="sub">Confluence space key<input name="space" placeholder="ENG" value="{{ c.space or '' }}" style="width:100%"></label>
+      <label class="sub">Publish under page id<input name="parent" placeholder="(space root)" value="{{ c.parent or '' }}" style="width:100%"></label>
+    </div>
+    <div class="row"><button>Save</button>
+    <button type="button" hx-post="/ui/workspace/{{ ws }}/twin/sync?room={{ room|urlencode }}" hx-target="#panel" hx-swap="outerHTML">Sync now</button></div></form>{% endif %}
+</div>
+<table class="grid"><tr><th>System</th><th>In the hub</th><th>Mirror</th><th>State</th></tr>
+{% for x in twin.links %}<tr><td>{{ x.system }}</td><td>{{ x.local }}</td>
+  <td>{% if x.pending %}<span class="sub">being created…</span>{% elif x.url %}<a href="{{ x.url }}" target="_blank" rel="noopener">{{ 'page ' if x.system == 'confluence' }}{{ x.remote }}</a>{% else %}{{ x.remote }}{% endif %}</td>
+  <td>{{ x.state }}{% if x.error %}<br><span style="color:var(--bad)">{{ x.error }}</span>{% endif %}</td></tr>
+{% else %}<tr><td colspan="4" class="sub">Nothing mirrored yet.</td></tr>{% endfor %}</table>
+{% endif %}

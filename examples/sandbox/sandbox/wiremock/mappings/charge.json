@@ -1,0 +1,2 @@
+{"request": {"method": "POST", "urlPath": "/v1/charges"},
+ "response": {"status": 201, "jsonBody": {"id": "ch_test_1", "status": "succeeded"}}}

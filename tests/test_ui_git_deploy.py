@@ -40,7 +40,7 @@ def test_htmx_ui_pages_and_actions(hub, admin):
     assert admin.messages("general")[-1]["text"] == "hello @here"
     r = c.post("/ui/tasks?room=general", data={"title": "UI task", "requires": "role:backend"}, headers=hx)
     assert "UI task" in r.text and 'id="panel"' in r.text and "role:backend" in r.text
-    for tab in ("tasks", "approvals", "changes", "docs", "progress", "live", "locks", "audit"):
+    for tab in ("tasks", "approvals", "changes", "docs", "progress", "twin", "live", "locks", "audit"):
         assert c.get(f"/ui/panel/{tab}?room=general").status_code == 200, tab
     a = admin.request_approval("general", "deploy?")
     r = c.post(f"/ui/approval/{a['id']}/decide?approve=1&room=general", headers=hx)
@@ -50,6 +50,11 @@ def test_htmx_ui_pages_and_actions(hub, admin):
     admin.heartbeat(t["id"], diff="diff --git a/a.py b/a.py\n@@ -1 +1 @@\n-old\n+<b>new</b>\n")
     modal = c.get(f"/ui/diff/task/{t['id']}").text
     assert 'class="add"' in modal and "&lt;b&gt;new&lt;/b&gt;" in modal  # escaped
+    assert "🧪" not in modal
+    admin.sandbox_report(t["id"], "failed", "pytest -q", ["db (running)"], "1 failed: <test_export>")
+    modal = c.get(f"/ui/diff/task/{t['id']}").text         # the reviewer sees the sandbox run above the diff
+    assert "🧪 Sandbox run failed" in modal and "pytest -q · db (running)" in modal
+    assert "1 failed: &lt;test_export&gt;" in modal and "<details class=\"card\" open>" in modal
     r = c.post("/ui/agents", data={"name": "fe", "runtime": "codex-cli", "roles": "frontend"}, headers=hx)
     assert "registered" in r.text and "ac_" in r.text
     r = c.post("/ui/docs?room=general", headers=hx, data={"name": "Notes", "kind": "notes"},

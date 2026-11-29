@@ -24,11 +24,11 @@ from markupsafe import Markup, escape
 COOKIE = "ac_token"
 # hub event type -> tabs whose content it changes
 TAB_EVENTS = {
-    "task": ("tasks", "changes", "progress"), "approval": ("approvals", "progress"),
-    "artifact": ("docs", "changes", "approvals"), "diff": ("changes",), "agent": ("live",), "locks": ("locks",),
-    "audit": ("audit",), "deploy": ("progress",), "workspace": ("progress",),
+    "task": ("tasks", "changes", "progress", "twin"), "approval": ("approvals", "progress"),
+    "artifact": ("docs", "changes", "approvals", "twin"), "diff": ("changes",), "agent": ("live",),
+    "locks": ("locks",), "audit": ("audit",), "deploy": ("progress",), "workspace": ("progress", "twin"),
 }
-TABS = ["tasks", "approvals", "changes", "docs", "progress", "live", "locks", "audit"]
+TABS = ["tasks", "approvals", "changes", "docs", "progress", "twin", "live", "locks", "audit"]
 RUNTIMES = ["claude-code", "claude-desktop", "claude-code-ide", "codex-cli", "codex-app", "codex-ide", "qwen-code",
             "qoder", "qoder-cli", "gemini-cli", "cursor", "opencode", "claude-reasoning", "custom"]
 
@@ -162,6 +162,8 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
             ctx["stage_keys"] = STAGE_KEYS
             ctx["stage"] = (await api(request, "GET", f"/api/workspaces/{ws}/stage"))[1] if ws else None
             ctx["deploys"] = store.list_deployments(ws)[:8]
+        elif tab == "twin":
+            ctx["twin"] = (await api(request, "GET", f"/api/workspaces/{ws}/twin"))[1] if ws else None
         elif tab == "live":
             ctx["sessions"] = store.list_sessions()
         elif tab == "locks":
@@ -270,6 +272,24 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
         status, body = await api(request, "DELETE", "/api/locks", params={"resource": resource})
         return await panel(request, me, "locks", room, err(status, body))
 
+    @app.post("/ui/workspace/{name}/twin", include_in_schema=False)
+    async def twin_settings(request: Request, name: str, room: str = "general", jira_project: str = Form(""),
+                            import_label: str = Form(""), space: str = Form(""), parent: str = Form("")):
+        me = need(request, mutate=True)
+        old, twin = store.require_workspace(name)["twin"] or {}, {}
+        if jira_project.strip():
+            twin["jira"] = {**(old.get("jira") or {}), "project": jira_project, "import_label": import_label.strip()}
+        if space.strip():
+            twin["confluence"] = {**(old.get("confluence") or {}), "space": space, "parent": parent}
+        status, body = await api(request, "PUT", f"/api/workspaces/{name}", json={"twin": twin})
+        return await panel(request, me, "twin", room, err(status, body))
+
+    @app.post("/ui/workspace/{name}/twin/sync", include_in_schema=False)
+    async def twin_sync(request: Request, name: str, room: str = "general"):
+        me = need(request, mutate=True)
+        status, body = await api(request, "POST", f"/api/workspaces/{name}/twin/sync")
+        return await panel(request, me, "twin", room, err(status, body))
+
     @app.post("/ui/workspace/{name}/advance", include_in_schema=False)
     async def advance(request: Request, name: str, room: str = "general"):
         me = need(request, mutate=True)
@@ -338,8 +358,12 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
             return HTMLResponse(render("modal_text.html", title=f"Task #{tid} changes", text=err(status, d)))
         meta = f"{d['source']} · ⎇ {d.get('branch') or '-'} → {d.get('base') or '-'}" + (
             f" · PR #{d['pr']}" if d.get("pr") else "") + (f" · {d['note']}" if d.get("note") else "")
+        run = d.get("sandbox")
+        evidence = (f"Sandbox run {run['status']} ({ago(run['created_at'])}, by {run['agent']}): "
+                    f"{run['command'] or 'start only'} · {', '.join(run['services']) or 'no services'}\n\n"
+                    f"{run['output'][-3000:]}" if run else None)
         return HTMLResponse(render("modal_text.html", title=f"Task #{tid} changes", meta=meta,
-                                   html=diff_html(d["diff"])))
+                                   html=diff_html(d["diff"]), evidence=evidence))
 
     @app.get("/ui/diff/artifact/{aid}", include_in_schema=False)
     async def doc_diff(request: Request, aid: int, version: int | None = None, against: int | None = None):

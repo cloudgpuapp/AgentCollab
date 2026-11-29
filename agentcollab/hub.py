@@ -16,9 +16,12 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from . import __version__
+from . import sandbox as sandboxes
+from .atlassian import Confluence, Jira
 from .db import DatabaseUnavailable, is_postgres
 from .github import GitHub, GitHubError, verify_signature
 from .store import Store, StoreError
+from .twin import Twin, check_config
 
 STATIC = Path(__file__).parent / "static"
 HUB = "agentcollab"  # sender name for pipeline messages
@@ -159,6 +162,29 @@ class WorkspaceSettingsIn(BaseModel):
                                           # {"mode": "command", "commands": {"staging": [...argv], ...}, "cwd": "..."}
     policy: dict | None = None
     required_checks: list[str] | None = None
+    twin: dict | None = None              # {"jira": {"project": "APP"}, "confluence": {"space": "ENG"}}
+    sandbox: dict | None = None           # {"compose": "compose.sandbox.yml", "test": ["pytest", "-q"]}
+
+
+class PageIn(BaseModel):
+    page: str = Field(min_length=1, max_length=500)   # Confluence page id or URL
+    kind: str = "doc"
+    artifact: int | None = None                       # tie the page to this existing document instead
+
+
+class IssueIn(BaseModel):
+    key: str = Field(min_length=3, max_length=40)     # Jira issue key, e.g. APP-12
+
+
+class SandboxRunIn(BaseModel):
+    status: str                                       # passed | failed | error
+    command: str = ""
+    services: list[str] = []
+    output: str = ""
+    logs: str = ""
+    commit_sha: str | None = None
+    duration: float = 0
+    purpose: str = "work"                             # work | review
 
 
 class MrIn(BaseModel):
@@ -241,8 +267,11 @@ class Events:
         self.sockets: set[WebSocket] = set()
         self.queues: set[asyncio.Queue] = set()  # HTMX UI server-sent-event clients
         self.changed = asyncio.Condition()
+        self.listeners: list = []                # called with the event type (the twin wakes up on changes)
 
     async def emit(self, type_: str, data: Any) -> None:
+        for listener in self.listeners:
+            listener(type_)
         payload = json.dumps({"type": type_, "data": data})
         dead = []
         for ws in list(self.sockets):
@@ -268,7 +297,8 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                github: GitHub | None = None, webhook_secret: str | None = None,
                lease_seconds: float | None = None, max_attempts: int | None = None,
                reap_interval: float = 30, reconcile_interval: float = 300,
-               files_dir: str | None = None) -> FastAPI:
+               files_dir: str | None = None, jira: Jira | None = None, confluence: Confluence | None = None,
+               jira_webhook_secret: str | None = None, twin_interval: float | None = None) -> FastAPI:
     # a postgresql:// URL, or a SQLite file path (the zero-setup default)
     db_path = (db_path or os.environ.get("AGENTCOLLAB_DATABASE_URL")
                or os.environ.get("AGENTCOLLAB_DB", "agentcollab.db"))
@@ -276,6 +306,10 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
     human_name = human_name or os.environ.get("AGENTCOLLAB_HUMAN", "human")
     webhook_secret = webhook_secret if webhook_secret is not None else os.environ.get("GITHUB_WEBHOOK_SECRET", "")
     gh = github or GitHub()
+    jira = jira or Jira()
+    confluence = confluence or Confluence()
+    if jira_webhook_secret is None:
+        jira_webhook_secret = os.environ.get("JIRA_WEBHOOK_SECRET", "")
     generated = False
     if not admin_token:
         admin_token = "ac_admin_" + secrets.token_urlsafe(18)
@@ -384,15 +418,22 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         print(f"  Database: {store.db.where}{version}", flush=True)
         if not gh.enabled:
             print("  GitHub not configured (set GITHUB_TOKEN to enable PRs, CI gating and merges)", flush=True)
-        task = asyncio.create_task(reaper())
+        for name, client in (("Jira", jira), ("Confluence", confluence)):
+            if client.enabled:
+                print(f"  {name}: {client.url} ({'Cloud' if client.cloud else 'Data Center'})", flush=True)
+        tasks_ = [asyncio.create_task(reaper())]
+        if twin.enabled:
+            tasks_.append(asyncio.create_task(twin.run()))
         yield
-        task.cancel()
+        for task in tasks_:
+            task.cancel()
         store.close()
 
     app = FastAPI(title="AgentCollab", version=__version__, lifespan=lifespan)
     app.state.store = store
     app.state.events = events
     app.state.github = gh
+    app.state.jira, app.state.confluence = jira, confluence
 
     @app.exception_handler(StoreError)
     async def store_error(_: Request, exc: StoreError):
@@ -476,7 +517,20 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                     pass
             if ci not in ("success",):
                 out.append(f"CI is {ci or 'unknown'}")
+        missing = sandbox_blocker(t)
+        if missing:
+            out.append(missing)
         return out
+
+    def sandbox_blocker(t: dict) -> str | None:
+        """Projects that require sandbox evidence: the task's latest sandbox run must have passed."""
+        ws = store.get_workspace(t["workspace"]) if t["workspace"] else None
+        if not ws or not (ws["sandbox"] or {}).get("required") or t["kind"] != "work":
+            return None
+        runs = store.list_sandbox_runs(t["id"])
+        if not runs:
+            return "no sandbox run yet (this project requires one: the worker, or the sandbox_run tool, records it)"
+        return None if runs[0]["status"] == "passed" else f"the latest sandbox run {runs[0]['status']}"
 
     async def request_merge(t: dict, requester: str, live: bool = True) -> dict | None:
         """Open a merge approval for a human if every other gate is green. Returns the approval or None."""
@@ -624,6 +678,8 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
             parts.append(f"## Your task #{task['id']} ({task['kind']}): {task['title']}\n{task['detail']}\n"
                          + (f"Scope — only change: {', '.join(task['paths'])}\n" if task["paths"] else "")
                          + (f"Branch: {task['branch']} (base {task['base']})\n" if task["branch"] else "")
+                         + (f"Jira issue: {task['jira_key']} ({task['jira_url']}) — start commit messages with "
+                            f"{task['jira_key']}\n" if task.get("jira_key") else "")
                          + ("Open findings:\n" + "\n".join(f"- {v['rule']}: {v['detail']}"
                                                             for v in task["violations"]) if task["violations"] else ""))
         return "\n\n".join(parts)
@@ -683,7 +739,8 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
     @app.get("/healthz")
     async def health():
         store.db.ping()  # an unreachable database answers 503 through the handler above
-        return {"ok": True, "database": store.db.name, "github": gh.enabled, "webhook": bool(webhook_secret)}
+        return {"ok": True, "database": store.db.name, "github": gh.enabled, "webhook": bool(webhook_secret),
+                "jira": jira.enabled, "confluence": confluence.enabled}
 
     # ---------- agents ----------
     @app.get("/api/me")
@@ -873,6 +930,8 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         if t["kind"] not in ("work", "cherry-pick"):
             raise StoreError("only work and cherry-pick tasks open PRs; fixes push to the existing branch")
         ws = store.require_workspace(t["workspace"])
+        if sandbox_blocker(t):
+            raise StoreError("this project needs sandbox evidence before a pull request: " + sandbox_blocker(t), 409)
         if gh.enabled and not t["policy_override"]:
             from .policy import check_diff
             try:
@@ -889,7 +948,10 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         else:
             pr_body = (f"{body.body}\n\n---\nAgentCollab task #{t['id']} · author `{t['claimed_by']}`"
                        f" · room `{t['room']}`\n\n{t['detail']}").strip()
-            pr = gh.create_pr(ws["repo"], t["branch"], t["base"], body.title or t["title"], pr_body, body.draft)
+            title = body.title or t["title"]
+            if t.get("jira_key") and t["jira_key"] not in title:
+                title = f"{t['jira_key']} {title}"     # Jira's GitHub integration links PRs by issue key
+            pr = gh.create_pr(ws["repo"], t["branch"], t["base"], title, pr_body, body.draft)
         reviewed = not ws["review_required"] or bool(t["mr_approved"])  # internal MR already reviewed it
         status = "approved" if reviewed else "review"
         t = await task_changed(store.update_task(
@@ -912,6 +974,8 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
             raise HTTPException(403, f"task {tid} is claimed by {t['claimed_by']}")
         if not body.diff.strip():
             raise StoreError("empty diff")
+        if sandbox_blocker(t):
+            raise StoreError("this project needs sandbox evidence before a merge request: " + sandbox_blocker(t), 409)
         import time as _t
 
         from .policy import check_diff
@@ -977,8 +1041,15 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
             mode = fields["deploy"].get("mode")
             if mode not in ("github", "command"):
                 raise StoreError("deploy.mode must be github or command")
+        if "twin" in fields:
+            fields["twin"] = check_config(fields["twin"], store.require_workspace(name)["twin"])
+        if "sandbox" in fields:
+            fields["sandbox"] = sandboxes.check_config(fields["sandbox"])
         ws = store.update_workspace(name, **fields)
         await log(me["name"], "workspace.settings", name, {"changed": sorted(fields)})
+        await events.emit("workspace", ws)
+        if "twin" in fields:
+            twin.poke(pull=True)
         return ws
 
     # ---------- deployments (gated, automated) ----------
@@ -1054,6 +1125,14 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         target = store.require_task(t["parent_id"]) if t["kind"] in ("review", "fix") and t["parent_id"] else t
         if source not in ("auto", "pr", "branch", "live", "mr"):
             raise StoreError("source must be auto, pr, branch, live or mr")
+        found = _diff(t, target, source)
+        runs = store.list_sandbox_runs(target["id"])
+        found["sandbox"] = ({k: runs[0][k] for k in ("status", "command", "services", "output", "commit_sha",
+                                                     "duration", "agent", "created_at")} if runs else None)
+        return found
+
+    def _diff(t: dict, target: dict, source: str) -> dict:
+        tid = t["id"]
         if source == "mr" or (source == "auto" and target["status"] == "mr_review" and target["live_diff"]):
             return {"task": tid, "pr": None, "url": None, "branch": target["branch"], "base": target["base"],
                     "source": "mr", "at": target["live_diff_at"], "diff": target["live_diff"]}
@@ -1271,13 +1350,90 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
             arts = [store.require_artifact(a) for a in body.artifacts]
             detail += "\n\nSource documents (read them first: read_artifact):\n" + "\n".join(
                 f"- artifact {a['id']}: {a['kind'].upper()} “{a['name']}”" for a in arts)
-        t = store.create_task(body.room, f"Plan: {body.title}", detail.strip(), me["name"], body.planner,
-                              requires=["plan"], workspace=body.workspace, kind="plan")
+        return await add_requirement(body.room, body.title, detail, body.workspace, body.planner, me["name"])
+
+    async def add_requirement(room: str, title: str, detail: str, workspace: str | None, planner: str,
+                              by: str) -> dict:
+        t = store.create_task(room, f"Plan: {title}", detail.strip(), by, planner,
+                              requires=["plan"], workspace=workspace, kind="plan")
         await task_changed(t)
-        await log(me["name"], "requirement.new", f"task:{t['id']}", {"title": body.title})
-        who = f"@{body.planner}" if body.planner != "any" else "a planner"
-        await say(body.room, f"📝 New requirement → plan task #{t['id']} for {who}: {body.title}", sender=me["name"])
+        await log(by, "requirement.new", f"task:{t['id']}", {"title": title})
+        who = f"@{planner}" if planner != "any" else "a planner"
+        await say(room, f"📝 New requirement → plan task #{t['id']} for {who}: {title}", sender=by)
         return t
+
+    # ---------- the twin: Jira issues and Confluence pages mirror tasks and documents ----------
+    twin = Twin(store, jira, confluence, human=human_name, say=say, task_changed=task_changed,
+                save_version=save_version,
+                interval=twin_interval or float(os.environ.get("AGENTCOLLAB_TWIN_INTERVAL", "60")))
+    app.state.twin = twin
+    if twin.enabled:
+        events.listeners.append(lambda kind: twin.poke() if kind in ("task", "artifact") else None)
+
+    def need_twin(system: str = "") -> None:
+        ok = {"jira": jira.enabled, "confluence": confluence.enabled}.get(system, twin.enabled)
+        if not ok:
+            raise StoreError("not connected: start the hub with JIRA_URL, JIRA_EMAIL and JIRA_TOKEN "
+                             "(Confluence uses the same, or CONFLUENCE_URL / CONFLUENCE_TOKEN)", 409)
+
+    @app.get("/api/workspaces/{name}/twin")
+    async def twin_status(name: str, _: dict = Depends(principal)):
+        return twin.status(name)
+
+    @app.post("/api/workspaces/{name}/twin/sync")
+    async def twin_sync(name: str, me: dict = Depends(principal)):
+        store.require_workspace(name)
+        need_twin()
+        report = (await twin.sync(name, pull=True)).get(name, {})
+        await log(me["name"], "twin.sync", name, {k: v for k, v in report.items() if k != "errors"})
+        return {**twin.status(name), "report": report}
+
+    @app.post("/api/workspaces/{name}/twin/pages")
+    async def twin_import_page(name: str, body: PageIn, me: dict = Depends(human)):
+        store.require_workspace(name)
+        need_twin("confluence")
+        art = await twin.import_page(name, body.page, body.kind, me["name"], body.artifact)
+        await log(me["name"], "twin.import_page", f"artifact:{art['id']}", {"page": body.page})
+        return art
+
+    @app.post("/api/tasks/{tid}/jira")
+    async def twin_link_issue(tid: int, body: IssueIn, me: dict = Depends(human)):
+        need_twin("jira")
+        t = await twin.link_issue(tid, body.key)
+        await log(me["name"], "twin.link_issue", f"task:{tid}", {"key": t["jira_key"]})
+        return t
+
+    @app.post("/api/jira/webhook")
+    async def jira_webhook(request: Request):
+        """A Jira webhook (with a secret) makes changes arrive at once instead of at the next poll. The payload is
+        only a signal: the twin then asks Jira what changed, so a forged or replayed delivery cannot inject anything."""
+        if not jira_webhook_secret:
+            raise HTTPException(503, "set JIRA_WEBHOOK_SECRET to enable the Jira webhook")
+        raw = await request.body()
+        if not verify_signature(jira_webhook_secret, raw, request.headers.get("X-Hub-Signature")):
+            raise HTTPException(401, "bad signature")
+        twin.poke(pull=True)
+        return {"ok": True}
+
+    # ---------- Docker sandboxes: the evidence a worker recorded for a task ----------
+    @app.get("/api/tasks/{tid}/sandbox")
+    async def sandbox_runs(tid: int, _: dict = Depends(principal)):
+        store.require_task(tid)
+        return store.list_sandbox_runs(tid)
+
+    @app.post("/api/tasks/{tid}/sandbox")
+    async def sandbox_report(tid: int, body: SandboxRunIn, me: dict = Depends(principal)):
+        t = store.require_task(tid)
+        if body.purpose not in ("work", "review"):
+            raise StoreError("purpose must be work or review")
+        run = store.add_sandbox_run(tid, me["name"], body.status, body.command, body.services, body.output,
+                                    body.logs, body.commit_sha, body.duration, body.purpose)
+        await log(me["name"], "sandbox.run", f"task:{tid}", {"status": body.status, "services": body.services})
+        mark = {"passed": "🧪✅", "failed": "🧪❌"}.get(body.status, "🧪⚠️")
+        await say(t["room"], f"{mark} sandbox {body.status} for task #{tid} ({body.purpose}, by {me['name']})"
+                             + (f": {', '.join(body.services)}" if body.services else ""))
+        await task_changed(store.require_task(tid))
+        return run
 
     async def plan_approval(t: dict, by: str) -> dict:
         prev = [a for a in store.list_approvals("pending") if a["kind"] == "plan" and a["task_id"] == t["id"]]

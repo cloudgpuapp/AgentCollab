@@ -44,7 +44,7 @@ jobs:
           SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
 
   postgres:
-    name: tests on PostgreSQL ${{ matrix.postgres }}
+    name: tests on PostgreSQL ${{ matrix.postgres }} + real Docker
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -60,13 +60,14 @@ jobs:
           --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 20
     env:
       AGENTCOLLAB_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+      AGENTCOLLAB_TEST_DOCKER: "1"     # the sandbox tests start real containers here
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
       - run: pip install -e ".[dev,postgres]"
-      - name: the whole suite against PostgreSQL (no test may be skipped)
+      - name: the whole suite against PostgreSQL and real Docker (no test may be skipped)
         run: |
           pytest -q -rs | tee pytest.log
           if grep -Eq "[0-9]+ skipped" pytest.log; then echo "a test was skipped"; exit 1; fi

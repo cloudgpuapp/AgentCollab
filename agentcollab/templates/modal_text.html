@@ -1,2 +1,3 @@
 <h3 style="margin-top:0">{{ title }}</h3>{% if meta %}<p class="sub">{{ meta }}</p>{% endif %}
+{% if evidence %}<details class="card"{% if 'passed' not in evidence[:22] %} open{% endif %}><summary>🧪 {{ evidence.split('\n')[0] }}</summary><pre style="white-space:pre-wrap">{{ evidence.split('\n', 2)[2] if evidence.count('\n') > 1 else '' }}</pre></details>{% endif %}
 {% if html %}{{ html }}{% else %}<pre style="white-space:pre-wrap">{{ text }}</pre>{% endif %}

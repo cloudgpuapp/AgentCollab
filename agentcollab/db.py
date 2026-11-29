@@ -52,6 +52,48 @@ def postgres_schema(schema: str) -> list[str]:
     return [s.strip() for s in text.split(";") if s.strip()]
 
 
+def schema_columns(schema: str) -> dict[str, dict[str, str]]:
+    """{table: {column: definition}} for every `create table` statement of the schema."""
+    tables: dict[str, dict[str, str]] = {}
+    text = re.sub(r"--[^\n]*", "", schema)
+    for m in re.finditer(r"create table if not exists (\w+)\s*\((.*?)\)\s*;", text, re.S):
+        parts, depth, quoted, start, body = [], 0, False, 0, m.group(2)
+        for i, ch in enumerate(body):  # split on commas that are not inside (...) or '...'
+            if ch == "'":
+                quoted = not quoted
+            elif not quoted and ch in "()":
+                depth += 1 if ch == "(" else -1
+            elif not quoted and depth == 0 and ch == ",":
+                parts.append(body[start:i])
+                start = i + 1
+        parts.append(body[start:])
+        cols = {}
+        for part in (p.strip() for p in parts):
+            name = part.split(None, 1)[0] if part else ""
+            if name and not re.match(r"(?i)(primary|unique|foreign|check|constraint)\b", part):
+                cols[name] = part[len(name):].strip()
+        tables[m.group(1)] = cols
+    return tables
+
+
+def add_missing_columns(database, schema: str) -> list[str]:
+    """Bring a database made by an older version up to the current schema: add the columns it lacks.
+    Nothing is ever dropped or rewritten; a column that cannot be added safely stops the start with the reason."""
+    added = []
+    for table, cols in schema_columns(schema).items():
+        have = database.columns(table)
+        for name, definition in cols.items():
+            if name in have:
+                continue
+            if re.search(r"(?i)\b(primary key|unique|references)\b", definition) or (
+                    re.search(r"(?i)\bnot null\b", definition) and not re.search(r"(?i)\bdefault\b", definition)):
+                raise RuntimeError(f"this database predates the column {table}.{name}, which cannot be added "
+                                   "automatically; start with a new database or add it by hand")
+            database.add_column(table, name, definition)
+            added.append(f"{table}.{name}")
+    return added
+
+
 def postgres_args(args: tuple | list) -> tuple:
     """Values SQLite accepts as they are but PostgreSQL rejects."""
     out: list[Any] = []
@@ -92,6 +134,9 @@ class SqliteDatabase:
 
     def columns(self, table: str) -> set[str]:
         return {d[0] for d in self.conn.execute(f"select * from {table} limit 0").description}  # noqa: S608 # nosec B608
+
+    def add_column(self, table: str, name: str, definition: str) -> None:
+        self.conn.execute(f"alter table {table} add column {name} {definition}")  # names come from our own schema
 
     def ping(self) -> None:
         self.conn.execute("select 1")
@@ -214,6 +259,11 @@ class PostgresDatabase:
 
     def columns(self, table: str) -> set[str]:
         return {d.name for d in self._run(f"select * from {table} limit 0", (), retry=True).description}  # noqa: S608 # nosec B608
+
+    def add_column(self, table: str, name: str, definition: str) -> None:
+        self._ensure()
+        definition = re.sub(r"\breal\b", "double precision", definition)
+        self.conn.execute(f"alter table {table} add column if not exists {name} {definition}")
 
     def ping(self) -> None:
         self.query("select 1 as ok")

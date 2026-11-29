@@ -19,6 +19,7 @@ try:  # mcp >= 2
 except ImportError:  # mcp 1.x
     from mcp.server.fastmcp import FastMCP as _Server
 
+from . import sandbox as sandboxes
 from .gitutil import detect_workspace
 from .sdk import Client, HubError
 
@@ -234,6 +235,61 @@ def build(client: Client | None = None) -> _Server:
             d = c().diff(task_id)
             return f"source: {d['source']} branch: {d.get('branch')}\n\n{d['diff'] or d.get('note', '')}"
         return out(c().changes(c().workspace))
+
+    # ----- Docker sandbox: run the change as a real environment (on the machine this bridge runs on) -----
+    def box_for(task_id: int, path: str) -> tuple[dict, sandboxes.Sandbox | None, dict]:
+        t = c().task(task_id)
+        ws = next((w for w in c().workspaces() if w["name"] == t.get("workspace")), None) or {}
+        cfg = ws.get("sandbox") or {}
+        return t, sandboxes.open_sandbox(path or os.getcwd(), cfg, t.get("workspace") or "local", task_id), cfg
+
+    @tool
+    def sandbox_up(task_id: int, path: str = "") -> str:
+        """Start the project's Docker sandbox for your task (its compose file: the app's dependencies simulated
+        in containers) and get the ports to reach it. path: the checkout, default the current directory."""
+        _, box, _ = box_for(task_id, path)
+        if box is None:
+            return f"error: no sandbox compose file here (expected {sandboxes.COMPOSE_FILES[0]})"
+        try:
+            box.up()
+        except sandboxes.SandboxError as e:
+            return f"error: {e}"
+        return f"sandbox {box.project} is up\n{box.describe()}\n" + out(box.env())
+
+    @tool
+    def sandbox_run(task_id: int, path: str = "") -> str:
+        """Start the sandbox, run the project's test command against it, record the outcome on the hub for the
+        reviewer, and remove the sandbox. Do this before submit_internal_mr / open_pr: projects can require it."""
+        t, _, cfg = box_for(task_id, path)
+        rec = sandboxes.run_once(path or os.getcwd(), cfg, t.get("workspace") or "local", task_id)
+        c().sandbox_report(task_id, rec["status"], rec["command"], rec["services"], rec["output"], rec["logs"],
+                           None, rec["duration"])
+        return (f"sandbox run {rec['status']} ({rec['command'] or 'start only'}), recorded on task #{task_id}\n"
+                f"{rec['output'][-3000:]}" + (f"\n\nservice logs:\n{rec['logs'][-2000:]}" if rec["logs"] else ""))
+
+    @tool
+    def sandbox_down(task_id: int, path: str = "") -> str:
+        """Stop and remove your task's sandbox (containers, network, volumes)."""
+        _, box, _ = box_for(task_id, path)
+        if box is None:
+            return "nothing to remove: no sandbox compose file here"
+        box.started = True
+        box.down()
+        return f"sandbox {box.project} removed"
+
+    # ----- the twin: Jira issues and Confluence pages -----
+    @tool
+    def twin_status(workspace: str = "") -> str:
+        """Which tasks and documents are mirrored to Jira, Confluence and GitHub, with any sync problem."""
+        s = c().twin(workspace or c().workspace or "")
+        return out({"jira": s["jira"], "confluence": s["confluence"], "config": s["config"], "last": s["last"],
+                    "links": [{k: x[k] for k in ("system", "local", "remote", "url", "state", "error")}
+                              for x in s["links"]]})
+
+    @tool
+    def twin_sync(workspace: str = "") -> str:
+        """Run a sync with Jira and Confluence now (it also runs by itself every minute and on every change)."""
+        return out(c().twin_sync(workspace or c().workspace or "")["report"])
 
     @tool
     def progress_report(workspace: str = "") -> str:

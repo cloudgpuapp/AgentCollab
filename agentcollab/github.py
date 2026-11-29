@@ -18,7 +18,8 @@ class GitHubError(Exception):
 
 
 def verify_signature(secret: str, body: bytes, signature: str | None) -> bool:
-    """Check GitHub's X-Hub-Signature-256 header."""
+    """Check a webhook signature: `sha256=<hex HMAC of the body>`. GitHub sends it as X-Hub-Signature-256, and
+    Jira (for a webhook that has a secret) as X-Hub-Signature."""
     if not secret or not signature or not signature.startswith("sha256="):
         return False
     expected = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()

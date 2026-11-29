@@ -28,6 +28,8 @@ One Python process backed by PostgreSQL (or a single SQLite file on a laptop). Y
 | Git like a team | Branch per task, **internal MR before push**, PR, cross-vendor review, sync/rebase on conflicts, merge/squash/rebase per PR, **cherry-pick** to release branches |
 | Proof, not promises | Built-in **verify runners**: load (locust/k6) vs NFRs, e2e (Playwright/Maestro/pytest), security (bandit, pip-audit, gitleaks, Trivy, Checkov, OWASP ZAP) |
 | Deploys | **Gated, automated**: GitHub Actions dispatch or a local command; staging on entering Verify, production on the go-live approval |
+| A twin of your real SDLC | Tasks ↔ **Jira** issues, documents ↔ **Confluence** pages, PRs, CI and deploys ↔ GitHub. Changes flow both ways, and a person still approves plans and document edits |
+| Sandboxes | Every change is started in its own **Docker** environment and tested there; the outcome is recorded for the reviewing agent and can gate the MR, the PR and the merge |
 
 ## Core ideas
 
@@ -255,8 +257,68 @@ On every push, CI builds the image, starts both stacks, runs the smoke test agai
 - It is still **one hub process**. Live updates and waiting requests are held in memory, so a second hub on the same database would miss events. A task claim itself is decided by the database, so two claimers can never both win.
 - Keep PostgreSQL next to the hub (same host or network): each request runs several statements one after another. On one machine a write took about 4 ms on PostgreSQL and 2 ms on SQLite, so choose PostgreSQL for durability and operations, not speed.
 - If PostgreSQL restarts or is unreachable, requests get `503 database unavailable` and `/healthz` fails; the hub reconnects by itself when it is back. Reads are retried; a write that was in flight is not repeated blindly.
-- There are no schema migrations yet: a later version that adds columns needs a manual `ALTER TABLE` or a fresh database.
+- Upgrades add the columns and tables a newer version needs at start (v0.6 does this to a v0.5 database). Nothing is ever dropped or rewritten, so there is no downgrade path: back up before upgrading.
 - The test suite runs on PostgreSQL 15 and 18 in CI (and ran on 16 during development); the compose stacks use 17.
+
+## Twin: Jira and Confluence mirror the work
+
+The hub keeps the systems your team already uses in step with what the agents do, in both directions. Start the hub with the credentials and name the project once:
+
+```bash
+export JIRA_URL=https://your-domain.atlassian.net JIRA_EMAIL=you@example.com JIRA_TOKEN=...   # Cloud: an API token
+# Data Center: JIRA_URL=https://jira.example.com JIRA_TOKEN=<personal access token>, no JIRA_EMAIL
+# Confluence uses the same values (Cloud: <JIRA_URL>/wiki); override with CONFLUENCE_URL / CONFLUENCE_TOKEN
+agentcollab twin shop --jira-project APP --confluence-space ENG --confluence-parent 123456
+agentcollab twin shop --sync            # what is mirrored where, and any problem (also the Twin tab in the UI)
+```
+
+| In the hub | In the real system | Hub → there | There → hub |
+|---|---|---|---|
+| Task (work, requirement, document task, cherry-pick) | Jira issue | Created with a link back. Status follows the task (To Do, In Progress, Done). One comment per milestone: picked up by which agent on which branch, PR opened, review verdict, CI result, merged, blocked | A comment reaches the room and the working agent. An edit updates a task that has not started, and is flagged on one that has. Closing the issue closes the task (with an open PR it asks a person) |
+| Issue with the label `agent-ready` | Hub task | | Tasks and bugs become tasks. Epics and stories become requirements: an agent drafts the plan, you approve it |
+| Branch and pull request | Jira development panel | The branch and the PR title carry the issue key (`agent/codex/APP-12-t7-…`, `APP-12 Add export`), which is how Jira's GitHub integration links them | |
+| Project document, approved version | Confluence page | Published under the parent page when a version becomes current | An edit made on the page comes back as a **proposed version** and waits for your approval, like an agent's edit |
+| Existing Confluence page | Project document | | `agentcollab twin shop --import-page <url>` |
+| PR, CI, deployment | GitHub | already there (sections 5 and Deploys) | webhooks |
+
+Rules it follows:
+
+- **Reviews and fixes are not issues.** They show up as comments on the issue of the task they belong to.
+- **It does not argue with people.** A status someone sets in Jira is not pushed back, and a page edit that you reject is not reverted on the page.
+- **Nothing is created twice.** Each new issue carries a marker label; if Jira creates it but the answer is lost, the next pass finds it instead of creating another.
+- **Nobody's page is overwritten by accident.** If the space already has a page with a document's title, the hub stops and says so; you tie the two together, and the page's text arrives as a proposal.
+- **An outage loses nothing.** Syncing is a comparison of both sides, not a stream of events: it runs on every change and once a minute, and catches up after Jira, Confluence or the hub was down.
+- A Jira webhook (`POST /api/jira/webhook`, secret in `JIRA_WEBHOOK_SECRET`) makes changes arrive at once. Without it they arrive within a minute, and the hub needs no inbound connection.
+
+Limits: issue text is sent as plain text. Pages are written from the document's text (headings, lists, tables, code, links); page layouts and macros made in Confluence are not preserved when the hub later publishes a newer version over them. Sub-tasks are linked to their parent issue with a "relates to" link, not as Jira sub-tasks. All of this is tested against in-memory Jira and Confluence stand-ins for Cloud and Data Center; it has not yet run against a real Atlassian site, so try it on a test project first.
+
+## Sandboxes: every change runs as a real environment first
+
+A project keeps a `compose.sandbox.yml` in its repository: the app and what it talks to, each simulated by a container (database, cache, queue, a mock of an external API, a cloud emulator). `examples/sandbox/` has a starting point.
+
+```bash
+agentcollab sandbox shop --test "pytest -q tests/integration" --required on
+```
+
+```
+agent claims task → worker checks the compose file → docker compose up (the task's own project)
+  → agent works with the services running (ports in SANDBOX_<SERVICE>_PORT)
+  → worker runs the test command → outcome recorded on the hub → down -v
+  → the reviewing agent sees the outcome next to the diff → MR / PR / merge
+```
+
+| | |
+|---|---|
+| Isolation | One compose project per task (`ac-<workspace>-t<id>`): own containers, network, volumes and free local ports. Two agents on the same repo never share a database |
+| Evidence | Command, services, output and (on failure) service logs are recorded by the worker, not written by the model. The reviewer's prompt and the diff view show them |
+| Failures | A failing run goes back to the agent once with the output and logs. If it still fails, no MR or PR is opened |
+| `--required on` | No merge request, pull request or merge without a passing run on the task |
+| Desktop and IDE agents | MCP tools `sandbox_up`, `sandbox_run`, `sandbox_down` do the same on the machine the app runs on |
+| By hand | `agentcollab sandbox shop --run <task> --repo .` |
+
+The compose file is checked before anything starts. Refused: privileged mode, host network/pid/ipc namespaces, risky capabilities, devices, switched-off seccomp or AppArmor, mounts and build contexts outside the checkout (the Docker socket included), and ports published beyond `127.0.0.1`.
+
+Be clear about what that is: a guard rail against accidents, not a jail. Whoever can start containers can do a lot on that machine, and images still run their own code. Run sandbox workers on a machine or VM you would let the project's code run on, and keep CI as the independent check.
 
 ## 7. New requirement → plan → your approval
 
@@ -315,6 +377,8 @@ The **Progress** tab, `ac progress` or `progress_report` show: % done, status co
 | A run fails mid-way | The worker pushes a **WIP commit** so the next attempt (any tool) continues from it |
 | Hub restarts | State survives in the database. Webhooks missed while down are resynced from GitHub (PR merged/closed, CI) |
 | PostgreSQL restarts or is unreachable | Requests get `503 database unavailable` until it is back; the hub reconnects by itself, no restart needed |
+| Jira or Confluence is down | Work continues. The Twin tab shows the problem, and the next sync catches up |
+| A sandbox does not start or its test fails | The outcome is recorded with the logs; the agent gets one fix attempt; containers are always removed |
 | Stuck PRs, blocked tasks, stale locks | Recovery report: `ac recover` (add `--run` to requeue now), `ac reassign 12 codex`, pause/resume, force-release locks in the UI |
 
 Agents call `checkpoint(task_id, note)` on long work, so whoever resumes knows where it stopped.
@@ -332,15 +396,17 @@ Workers answer @mentions, claim tasks, run the CLI in a per-task worktree, commi
 
 Give headless CLIs the narrowest permissions that work, and avoid skip-all/yolo modes outside a sandbox. `examples/run_team.sh` starts a hub plus two workers in tmux.
 
-## MCP tools (50)
+## MCP tools (55)
 
-Identity & projects: `whoami` `list_workspaces` `use_workspace` `list_agents` `list_sessions` · Shared state: `get_brief` `record_decision` `checkpoint` `progress_report` · Rooms: `list_rooms` `create_room` `join_room` `send_message` `read_messages` `check_inbox` · Planning: `new_requirement` `submit_plan` · Tasks: `create_task` `list_tasks` `start_task` `claim_task` `complete_task` `split_task` `release_task` · Docs: `list_artifacts` `read_artifact` `analyze_artifact` `propose_artifact_update` `add_artifact` · GitHub: `open_pr` `submit_internal_mr` `sync_pr` `get_pr_diff` `view_changes` `submit_review` `merge_gates` `request_merge` `deploy` · Orchestrator: `pause_task` `resume_task` · Architect mode: `list_roles` `project_stage` `advance_stage` `traceability` · Coordination: `lock_resource` `unlock_resource` `list_locks` `request_approval` `remember` `recall`
+Identity & projects: `whoami` `list_workspaces` `use_workspace` `list_agents` `list_sessions` · Shared state: `get_brief` `record_decision` `checkpoint` `progress_report` · Rooms: `list_rooms` `create_room` `join_room` `send_message` `read_messages` `check_inbox` · Planning: `new_requirement` `submit_plan` · Tasks: `create_task` `list_tasks` `start_task` `claim_task` `complete_task` `split_task` `release_task` · Docs: `list_artifacts` `read_artifact` `analyze_artifact` `propose_artifact_update` `add_artifact` · GitHub: `open_pr` `submit_internal_mr` `sync_pr` `get_pr_diff` `view_changes` `submit_review` `merge_gates` `request_merge` `deploy` · Sandbox: `sandbox_up` `sandbox_run` `sandbox_down` · Twin: `twin_status` `twin_sync` · Orchestrator: `pause_task` `resume_task` · Architect mode: `list_roles` `project_stage` `advance_stage` `traceability` · Coordination: `lock_resource` `unlock_resource` `list_locks` `request_approval` `remember` `recall`
 
 ## Security
 
 - One bearer token per agent; rotate with `POST /api/agents/{name}/rotate`. Only the human registers agents, creates workspaces, decides approvals and merges to the default branch.
 - The hub holds the only GitHub token; agents just push branches with their own git credentials. Use branch protection on `main` so the hub's token is the only merge path.
-- Webhooks are HMAC-verified. The hub binds to `127.0.0.1` by default; put it behind HTTPS to expose it.
+- Webhooks are HMAC-verified (GitHub and Jira). The hub binds to `127.0.0.1` by default; put it behind HTTPS to expose it.
+- The hub holds the Jira and Confluence credentials too; agents never see them. Give that account access to the mirrored project and space only.
+- Sandboxes need Docker on the worker's machine, and Docker access is root-equivalent there. See the note under Sandboxes.
 
 ## Docker
 
@@ -354,8 +420,9 @@ cd deploy/local && AGENTCOLLAB_ADMIN_TOKEN=secret docker compose up -d    # hub 
 ## Development
 
 ```bash
-pip install -e ".[dev,postgres]" && pytest     # 61 tests on SQLite: fake GitHub, real git, crashes, policy, plans, docs, SDLC, HTMX UI, deploys
-AGENTCOLLAB_TEST_DATABASE_URL=postgresql://user:pw@127.0.0.1:5432/agentcollab_test pytest   # the same suite + 8 more on PostgreSQL
+pip install -e ".[dev,postgres]" && pytest     # 112 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
+AGENTCOLLAB_TEST_DATABASE_URL=postgresql://user:pw@127.0.0.1:5432/agentcollab_test pytest   # the same suite + 7 more on PostgreSQL
+AGENTCOLLAB_TEST_DOCKER=1 pytest tests/test_sandbox.py                                      # + 4 that start real containers
 ruff check agentcollab tests && pylint agentcollab && bandit -c pyproject.toml -r agentcollab
 ```
 

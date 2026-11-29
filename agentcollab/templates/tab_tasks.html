@@ -11,6 +11,7 @@
   <span class="sub">→ {{ t.claimed_by or t.assignee }} · {{ t.updated_at|ago }}</span>
   {% if t.branch %}<div class="sub">⎇ {{ t.branch }} → {{ t.base }}</div>{% endif %}
   {% if t.pr_url %}<div><a href="{{ t.pr_url }}" target="_blank" rel="noopener">PR #{{ t.pr_number }}</a></div>{% endif %}
+  {% if t.jira_key %}<div><a href="{{ t.jira_url }}" target="_blank" rel="noopener">Jira {{ t.jira_key }}</a></div>{% endif %}
   {% if t.paths %}<div class="sub">scope: {{ t.paths|join(', ') }}</div>{% endif %}
   {% for v in t.violations %}<div class="sub" style="color:var(--warn)">⚠ {{ v.rule }}: {{ v.detail }}</div>{% endfor %}
   {% if t.detail %}<div class="result">{{ t.detail }}</div>{% endif %}{% if t.result %}<div class="result">{{ t.result }}</div>{% endif %}
