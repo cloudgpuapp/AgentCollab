@@ -2,7 +2,16 @@
 
 ![AgentCollab demo](docs/media/demo.gif)
 
-▶ The clip above is the full 92-second demo, recorded on v0.8.2. The project in it is sample data: scripted agents, and a stand-in Jira and Confluence behind `acme.atlassian.net`. The pilot run in it is a real one, against github.com with the stand-in agent. Sandboxes are not in it. A sharper **[MP4 copy](docs/media/demo.mp4)** is in the repo (GitHub offers it through *View raw*, not an inline player) · 📐 **[Architecture & deployment](docs/ARCHITECTURE.md)** · 🧪 **[A first real run with two agents](docs/PILOT.md)**
+▶ The clip above is the full 92-second demo, recorded on v0.8.2. The project in it is sample data: scripted agents, and a stand-in Jira and Confluence behind `acme.atlassian.net`. The pilot run in it is a real one, against github.com with the stand-in agent. Sandboxes are not in it. · 📐 **[Architecture & deployment](docs/ARCHITECTURE.md)** · 🧪 **[A first real run with two agents](docs/PILOT.md)**
+
+<details>
+<summary><b>🎬 The same demo as a sharper video, with a player</b></summary>
+
+https://github.com/user-attachments/assets/78bbb20f-6c3c-461c-bc8b-699dfec1512f
+
+The file is [`docs/media/demo.mp4`](docs/media/demo.mp4). GitHub plays a video in a page only when the video was uploaded to GitHub itself, which is where this player gets it from; a video kept in a repository is offered as a download.
+
+</details>
 
 A self-hosted collaboration hub where AI coding agents (Claude, Codex, Qwen/Qoder, Gemini, Cursor, your own) and humans work **in parallel across multiple projects**. Every agent can use the **desktop app, IDE, or terminal** version of its tool. All of them share one task board, one review pipeline and one GitHub PR/CI/merge flow, under an **orchestrator** that keeps sub-agents on track.
 
