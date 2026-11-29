@@ -1096,6 +1096,11 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         try:
             gh.update_branch(ws["repo"], t["pr_number"])
         except GitHubError as e:
+            msg = str(e).lower()
+            if "no new commits" in msg:         # GitHub's 422 for a branch already up to date
+                return {"synced": True, "up_to_date": True}
+            if "conflict" not in msg and gh.get_pr(ws["repo"], t["pr_number"]).get("mergeable_state") != "dirty":
+                raise
             await start_fix(t, "merge conflict", f"`{t['branch']}` conflicts with `{t['base']}` ({e}). Rebase: "
                             f"git fetch origin && git rebase origin/{t['base']}, resolve, run tests, then "
                             "git push --force-with-lease.")

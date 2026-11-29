@@ -98,6 +98,10 @@ class FakeGitHub:
             n = int(parts[-2])
             if self.prs[n].get("conflict"):
                 return httpx.Response(422, json={"message": "merge conflict between base and head"})
+            if self.prs[n].get("up_to_date"):
+                return httpx.Response(422, json={"message": "There are no new commits on the base branch."})
+            if self.prs[n].get("update_denied"):
+                return httpx.Response(403, json={"message": "Resource not accessible by integration"})
             self.updated.append(n)
             return httpx.Response(202, json={"message": "Updating pull request branch."})
         if m == "POST" and path.endswith("/dispatches"):

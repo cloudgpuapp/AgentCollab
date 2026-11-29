@@ -188,6 +188,14 @@ def test_sync_conflict_merge_method_and_cherry_pick(admin, agent, fake_github):
     dev.claim()
     pr = dev.open_pr(t["id"])["pr_number"]
     assert dev.sync(t["id"]) == {"synced": True} and fake_github.updated == [pr]
+    fake_github.prs[pr]["up_to_date"] = True
+    assert dev.sync(t["id"]) == {"synced": True, "up_to_date": True}
+    fake_github.prs[pr]["up_to_date"] = False
+    fake_github.prs[pr]["update_denied"] = True
+    with pytest.raises(HubError, match="403"):
+        dev.sync(t["id"])
+    fake_github.prs[pr]["update_denied"] = False
+    assert not [x for x in admin.tasks() if x["kind"] == "fix"]
     fake_github.prs[pr]["conflict"] = True
     assert dev.sync(t["id"])["conflict"] is True
     fix = next(x for x in admin.tasks(status="open") if x["kind"] == "fix")
