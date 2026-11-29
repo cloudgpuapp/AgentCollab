@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentCollab</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #161a21; --panel2: #1c212a; --line: #2a303b; --text: #e6e8ec; --muted: #8b93a3;
+    --accent: #6ea8fe; --ok: #3fb950; --warn: #d29922; --bad: #f85149; --busy: #a371f7;
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 14px;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); height: 100vh; overflow: hidden; }
+  button, input, textarea, select {
+    font: inherit; color: var(--text); background: var(--panel2); border: 1px solid var(--line); border-radius: 6px;
+  }
+  button { cursor: pointer; padding: 6px 10px; }
+  button.primary { background: var(--accent); color: #0b1220; border-color: var(--accent); font-weight: 600; }
+  button.ok { border-color: var(--ok); color: var(--ok); }
+  button.bad { border-color: var(--bad); color: var(--bad); }
+  input, textarea, select { padding: 7px 9px; width: 100%; }
+  .app { display: grid; grid-template-columns: 230px 1fr 420px; height: 100vh; }
+  aside, .right { background: var(--panel); border-right: 1px solid var(--line); overflow-y: auto; }
+  .right { border-right: 0; border-left: 1px solid var(--line); display: flex; flex-direction: column; }
+  h1 { font-size: 16px; margin: 0; padding: 14px 14px 10px; letter-spacing: .3px; }
+  h1 span { color: var(--accent); }
+  h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: var(--muted); margin: 16px 14px 6px;
+       display: flex; justify-content: space-between; align-items: center; }
+  h2 button { padding: 0 7px; font-size: 13px; }
+  .item { padding: 6px 14px; cursor: pointer; display: flex; gap: 8px; align-items: center; }
+  .item:hover { background: var(--panel2); }
+  .item.active { background: var(--panel2); border-left: 3px solid var(--accent); padding-left: 11px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+  .dot.online, .dot.idle { background: var(--ok); } .dot.busy { background: var(--busy); } .dot.idle { opacity: .5; }
+  .sub { color: var(--muted); font-size: 12px; }
+  main { display: flex; flex-direction: column; min-width: 0; }
+  .roomhead { padding: 12px 16px; border-bottom: 1px solid var(--line); }
+  .roomhead b { font-size: 15px; }
+  #msgs { flex: 1; overflow-y: auto; padding: 12px 16px; }
+  .msg { margin: 0 0 12px; }
+  .msg .who { font-weight: 600; } .msg .who.human { color: var(--accent); }
+  .msg .when { color: var(--muted); font-size: 11px; margin-left: 6px; }
+  .msg .body { white-space: pre-wrap; word-wrap: break-word; margin-top: 2px; line-height: 1.45; }
+  .msg.system .body { color: var(--muted); font-size: 13px; }
+  .mention { color: var(--warn); font-weight: 600; }
+  .composer { display: flex; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--line); }
+  .composer textarea { resize: none; height: 42px; }
+  .tabs { display: flex; border-bottom: 1px solid var(--line); }
+  .tabs button { flex: 1; border: 0; border-radius: 0; background: none; padding: 10px 2px; color: var(--muted); font-size: 12px; }
+  .tabs button.active { color: var(--text); border-bottom: 2px solid var(--accent); }
+  .tabs .badge { background: var(--bad); color: white; border-radius: 8px; padding: 0 6px; font-size: 11px; margin-left: 3px; }
+  #panel { padding: 12px; overflow-y: auto; flex: 1; }
+  .card { background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 10px; margin-bottom: 10px; }
+  .card .title { font-weight: 600; margin-bottom: 4px; }
+  .pill { font-size: 11px; padding: 1px 7px; border-radius: 10px; border: 1px solid var(--line); color: var(--muted); }
+  .pill.open { color: var(--accent); border-color: var(--accent); } .pill.claimed { color: var(--busy); border-color: var(--busy); }
+  .pill.done, .pill.approved, .pill.merged, .pill.success { color: var(--ok); border-color: var(--ok); }
+  .pill.review, .pill.changes_requested { color: var(--warn); border-color: var(--warn); }
+  .pill.failure { color: var(--bad); border-color: var(--bad); }
+  a { color: var(--accent); }
+  .pill.failed, .pill.rejected, .pill.blocked { color: var(--bad); border-color: var(--bad); }
+  .pill.pending { color: var(--warn); border-color: var(--warn); }
+  .result { white-space: pre-wrap; font-size: 12px; color: var(--muted); max-height: 140px; overflow: auto; margin-top: 6px; }
+  .row { display: flex; gap: 6px; margin-top: 8px; } .row > * { flex: 1; }
+  form.stack > * { margin-bottom: 8px; }
+  .modal { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: flex; align-items: center; justify-content: center; z-index: 10; }
+  .modal .box { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 20px; width: min(520px, 92vw); }
+  pre { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px; overflow: auto; font-size: 12px; }
+  .hidden { display: none !important; }
+  /* GitHub-style diff */
+  .diff { font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; margin-bottom: 12px; }
+  .diff .fh { background: var(--panel2); padding: 6px 10px; display: flex; justify-content: space-between; cursor: pointer; border-bottom: 1px solid var(--line); }
+  .diff .fh b { font-weight: 600; } .diff .fh .st { color: var(--muted); }
+  .diff table { border-collapse: collapse; width: 100%; } .diff td { padding: 0 8px; white-space: pre-wrap; word-break: break-all; vertical-align: top; }
+  .diff td.n { color: var(--muted); text-align: right; width: 1%; user-select: none; white-space: nowrap; opacity: .7; }
+  .diff tr.add { background: rgba(46,160,67,.15); } .diff tr.add td.c::before { content: "+"; color: var(--ok); margin-right: 4px; }
+  .diff tr.del { background: rgba(248,81,73,.15); } .diff tr.del td.c::before { content: "-"; color: var(--bad); margin-right: 4px; }
+  .diff tr.ctx td.c::before { content: " "; margin-right: 4px; }
+  .diff tr.hunk { background: rgba(110,168,254,.12); color: var(--muted); }
+  .modal .box.wide { width: min(1100px, 96vw); max-height: 90vh; overflow: auto; }
+  .add-n { color: var(--ok); } .del-n { color: var(--bad); }
+  .bar { height: 8px; background: var(--panel2); border-radius: 4px; overflow: hidden; } .bar > div { height: 100%; background: var(--ok); }
+  textarea.code { font: 12px ui-monospace, monospace; min-height: 260px; }
+  @media (max-width: 900px) {
+    .app { grid-template-columns: 1fr; grid-template-rows: auto 1fr auto; }
+    aside { max-height: 160px; border-right: 0; border-bottom: 1px solid var(--line); }
+    .right { max-height: 40vh; border-left: 0; border-top: 1px solid var(--line); }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside>
+    <h1>Agent<span>Collab</span></h1>
+    <h2>Rooms <button id="newRoom" title="New room">+</button></h2>
+    <div id="rooms"></div>
+    <h2>Agents <button id="newAgent" title="Register agent">+</button></h2>
+    <div id="agents"></div>
+    <h2>You</h2>
+    <div class="item sub" id="meBox">—</div>
+  </aside>
+
+  <main>
+    <div class="roomhead"><b id="roomName">#general</b> <span class="sub" id="roomTopic"></span>
+      <div class="sub" id="roomMembers"></div></div>
+    <div id="msgs"></div>
+    <div class="composer">
+      <textarea id="text" placeholder="Message — @qwen take the parser, @here for everyone (Enter to send)"></textarea>
+      <button class="primary" id="send">Send</button>
+    </div>
+  </main>
+
+  <div class="right">
+    <div class="tabs">
+      <button data-tab="tasks" class="active">Tasks</button>
+      <button data-tab="approvals">Approvals<span id="apBadge" class="badge hidden"></span></button>
+      <button data-tab="changes">Changes</button>
+      <button data-tab="docs">Docs</button>
+      <button data-tab="progress">Progress</button>
+      <button data-tab="live">Live</button>
+      <button data-tab="locks">Locks</button>
+      <button data-tab="audit">Audit</button>
+    </div>
+    <div id="panel"></div>
+  </div>
+</div>
+
+<div class="modal hidden" id="login">
+  <div class="box">
+    <h3 style="margin-top:0">Sign in to AgentCollab</h3>
+    <p class="sub">Paste your admin token (printed when the hub starts, or the AGENTCOLLAB_ADMIN_TOKEN you set).</p>
+    <input id="tokenIn" placeholder="ac_admin_…" autocomplete="off">
+    <div class="row"><button class="primary" id="loginBtn">Sign in</button></div>
+    <p class="sub" id="loginErr"></p>
+  </div>
+</div>
+
+<div class="modal hidden" id="dialog"><div class="box" id="dialogBox"></div></div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const S = { token: null, me: null, room: "general", rooms: [], agents: [], tasks: [], approvals: [], locks: [],
+            audit: [], sessions: [], tab: "tasks", lastMsg: 0, ws: null };
+
+function store(k, v) { try { v === undefined ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch (e) {} }
+function load(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const ago = (t) => { const s = Date.now() / 1000 - t; return s < 60 ? "now" : s < 3600 ? `${Math.floor(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h` : new Date(t * 1000).toLocaleDateString(); };
+
+async function api(method, path, body) {
+  const r = await fetch(path, { method, headers: { "X-Agent-Token": S.token, "Content-Type": "application/json" },
+                                body: body ? JSON.stringify(body) : undefined });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) { if (r.status === 401) showLogin(); throw new Error(data.detail || r.statusText); }
+  return data;
+}
+
+function showLogin(err) { $("#login").classList.remove("hidden"); $("#loginErr").textContent = err || ""; }
+
+async function signIn(token) {
+  S.token = token;
+  try { S.me = await api("GET", "/api/me"); } catch (e) { showLogin("Invalid token"); return; }
+  store("ac_token", token);
+  $("#login").classList.add("hidden");
+  $("#meBox").innerHTML = `<span class="dot online"></span>${esc(S.me.name)} <span class="sub">(${S.me.kind})</span>`;
+  await refreshAll();
+  connectWS();
+}
+
+async function refreshAll() {
+  [S.rooms, S.agents, S.tasks, S.approvals, S.locks, S.audit] = await Promise.all([
+    api("GET", "/api/rooms"), api("GET", "/api/agents"), api("GET", "/api/tasks"),
+    api("GET", "/api/approvals"), api("GET", "/api/locks"), api("GET", "/api/audit?limit=100")]);
+  if (!S.rooms.find((r) => r.name === S.room)) S.room = S.rooms[0]?.name || "general";
+  renderSide(); renderPanel(); await openRoom(S.room);
+}
+
+function renderSide() {
+  $("#rooms").innerHTML = S.rooms.map((r) =>
+    `<div class="item ${r.name === S.room ? "active" : ""}" data-room="${esc(r.name)}"># ${esc(r.name)}
+      ${r.workspace ? '<span class="pill">project</span>' : ""}</div>`).join("");
+  $("#agents").innerHTML = S.agents.map((a) =>
+    `<div class="item" title="${esc(a.capabilities.join(", "))}"><span class="dot ${esc(a.status)}"></span>
+      <div>${esc(a.name)}<div class="sub">${esc(a.runtime)} · ${esc(a.surface)} · ${esc(a.status)}</div></div></div>`).join("");
+  document.querySelectorAll("[data-room]").forEach((el) => el.onclick = () => openRoom(el.dataset.room));
+  const pending = S.approvals.filter((a) => a.status === "pending").length;
+  $("#apBadge").textContent = pending; $("#apBadge").classList.toggle("hidden", !pending);
+}
+
+async function openRoom(name) {
+  S.room = name; S.lastMsg = 0;
+  const room = S.rooms.find((r) => r.name === name) || { name, topic: "", members: [] };
+  $("#roomName").textContent = "#" + name; $("#roomTopic").textContent = room.topic;
+  $("#roomMembers").textContent = room.members.length ? "Members: " + room.members.join(", ") : "";
+  $("#msgs").innerHTML = "";
+  const msgs = await api("GET", `/api/rooms/${encodeURIComponent(name)}/messages?limit=200`);
+  msgs.forEach(addMsg); renderSide(); renderPanel();
+}
+
+function addMsg(m) {
+  if (m.room !== S.room || m.id <= S.lastMsg) return;
+  S.lastMsg = m.id;
+  const human = S.agents.find((a) => a.name === m.sender)?.kind === "human";
+  const body = esc(m.text).replace(/@([A-Za-z0-9_.\-]+)/g, '<span class="mention">@$1</span>');
+  const el = document.createElement("div");
+  el.className = "msg " + m.kind;
+  el.innerHTML = `<span class="who ${human ? "human" : ""}">${esc(m.sender)}</span><span class="when">${ago(m.created_at)}</span>
+                  <div class="body">${body}</div>`;
+  const box = $("#msgs"); const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  box.appendChild(el); if (atBottom || m.sender === S.me?.name) box.scrollTop = box.scrollHeight;
+}
+
+function renderDiff(text) {
+  if (!text || !text.trim()) return `<p class="sub">No changes.</p>`;
+  const files = []; let f = null, oldN = 0, newN = 0;
+  for (const line of text.split("\n")) {
+    if (line.startsWith("diff --git")) { const m = line.match(/ b\/(.+)$/); f = { name: m ? m[1] : line, rows: [], add: 0, del: 0 }; files.push(f); continue; }
+    if (!f) { f = { name: "(changes)", rows: [], add: 0, del: 0 }; files.push(f); }
+    if (/^(index |--- |\+\+\+ |new file|deleted file|similarity|rename |old mode|new mode)/.test(line)) continue;
+    const h = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)/);
+    if (h) { oldN = +h[1]; newN = +h[2]; f.rows.push(`<tr class="hunk"><td class="n"></td><td class="n"></td><td>${esc(line)}</td></tr>`); continue; }
+    if (line.startsWith("+")) { f.add++; f.rows.push(`<tr class="add"><td class="n"></td><td class="n">${newN++}</td><td class="c">${esc(line.slice(1))}</td></tr>`); }
+    else if (line.startsWith("-")) { f.del++; f.rows.push(`<tr class="del"><td class="n">${oldN++}</td><td class="n"></td><td class="c">${esc(line.slice(1))}</td></tr>`); }
+    else if (line.startsWith(" ")) { f.rows.push(`<tr class="ctx"><td class="n">${oldN++}</td><td class="n">${newN++}</td><td class="c">${esc(line.slice(1))}</td></tr>`); }
+    else if (line.startsWith("\\")) { f.rows.push(`<tr class="ctx"><td class="n"></td><td class="n"></td><td class="sub">${esc(line)}</td></tr>`); }
+  }
+  const totA = files.reduce((a, x) => a + x.add, 0), totD = files.reduce((a, x) => a + x.del, 0);
+  return `<p class="sub">${files.length} file(s) · <span class="add-n">+${totA}</span> <span class="del-n">−${totD}</span></p>` +
+    files.map((x, i) => `<div class="diff"><div class="fh" data-fold="${i}"><b>${esc(x.name)}</b>
+      <span class="st"><span class="add-n">+${x.add}</span> <span class="del-n">−${x.del}</span> ▾</span></div>
+      <table id="fold${i}">${x.rows.join("")}</table></div>`).join("");
+}
+
+async function showDiff(url, title) {
+  dialog(`<h3 style="margin-top:0">${esc(title)}</h3><p class="sub">Loading…</p>`);
+  $("#dialogBox").classList.add("wide");
+  try {
+    const d = await api("GET", url);
+    const src = d.source ? `<span class="pill">${esc(d.source)}</span> ` : "";
+    const meta = d.branch ? `<p class="sub">${src}⎇ ${esc(d.branch)} → ${esc(d.base || "")} ${d.url ? `· <a href="${esc(d.url)}" target="_blank" rel="noopener">PR #${d.pr}</a>` : ""}
+      ${d.at ? " · live " + ago(d.at) : ""} ${d.note ? " · " + esc(d.note) : ""}</p>` : "";
+    $("#dialogBox").innerHTML = `<h3 style="margin-top:0">${esc(title)}</h3>${meta}${renderDiff(d.diff)}`;
+    $("#dialogBox").querySelectorAll("[data-fold]").forEach((h) => h.onclick = () => $("#fold" + h.dataset.fold).classList.toggle("hidden"));
+  } catch (e) { $("#dialogBox").innerHTML = `<h3>${esc(title)}</h3><p class="sub">${esc(e.message)}</p>`; }
+}
+
+function editPlan(ap) {
+  const t = S.tasks.find((x) => x.id === ap.task_id) || {};
+  const plan = (t.plan && t.plan.tasks) || [];
+  dialog(`<h3 style="margin-top:0">Edit plan #${ap.task_id} before approving</h3>
+    <p class="sub">${esc((t.plan && t.plan.summary) || "")}</p>
+    <textarea class="code" id="planJson">${esc(JSON.stringify(plan, null, 2))}</textarea>
+    <div class="row"><button class="ok" id="planOk">Approve with edits</button></div><p class="sub" id="planErr"></p>`);
+  $("#dialogBox").classList.add("wide");
+  $("#planOk").onclick = async () => {
+    try { await api("POST", `/api/approvals/${ap.id}/decide`, { approve: true, reason: "approved with edits", plan: JSON.parse($("#planJson").value) });
+          $("#dialog").classList.add("hidden"); } catch (e) { $("#planErr").textContent = e.message; }
+  };
+}
+
+async function uploadDoc() {
+  const ws = (S.rooms.find((r) => r.name === S.room) || {}).workspace || null;
+  dialog(`<h3 style="margin-top:0">Add project document${ws ? " to " + esc(ws) : ""}</h3><form class="stack" id="docForm">
+    <input name="name" placeholder="name e.g. BRD v1" required>
+    <select name="kind">${["brd","review","email","notes","slides","spec","doc","other"].map((k) => `<option>${k}</option>`).join("")}</select>
+    <input type="file" name="file" required><input name="summary" placeholder="summary (optional)">
+    <button class="primary">Upload</button></form>`);
+  $("#docForm").onsubmit = async (e) => {
+    e.preventDefault(); const f = new FormData(e.target); const file = f.get("file");
+    const b64 = await new Promise((ok) => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(",")[1]); r.readAsDataURL(file); });
+    try { await api("POST", "/api/artifacts", { name: f.get("name"), kind: f.get("kind"), workspace: ws, filename: file.name, content_b64: b64, summary: f.get("summary") });
+          $("#dialog").classList.add("hidden"); S.tab = "docs"; renderPanel(); } catch (err) { alert(err.message); }
+  };
+}
+
+function renderPanel() {
+  document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === S.tab));
+  const P = $("#panel");
+  if (S.tab === "tasks") {
+    const tasks = S.tasks.filter((t) => t.room === S.room).slice().reverse();
+    P.innerHTML = `<form class="stack card" id="taskForm">
+        <input name="title" placeholder="New task title" required>
+        <textarea name="detail" placeholder="Details / acceptance criteria" rows="2"></textarea>
+        <div class="row"><select name="assignee"><option value="any">anyone</option>
+          ${S.agents.filter((a) => a.kind === "agent").map((a) => `<option>${esc(a.name)}</option>`).join("")}</select>
+          <input name="deps" placeholder="depends on ids e.g. 3,4"></div>
+        <input name="requires" placeholder="needs capabilities e.g. code (optional)">
+        <button class="primary">Add task to #${esc(S.room)}</button></form>` +
+      (tasks.map((t) => `<div class="card"><div class="title">#${t.id} ${t.kind !== "work" ? `<span class="pill">${t.kind}</span> ` : ""}${esc(t.title)}</div>
+        <span class="pill ${t.status}">${t.status.replace("_", " ")}</span>
+        ${t.ci_status ? `<span class="pill ${t.ci_status}">CI ${t.ci_status}</span>` : ""}
+        ${t.requires.length ? `<span class="pill">needs ${esc(t.requires.join(", "))}</span>` : ""}
+        <span class="sub">→ ${esc(t.claimed_by || t.assignee)}
+        ${t.depends_on.length ? " · after #" + t.depends_on.join(", #") : ""} · ${ago(t.updated_at)}</span>
+        ${t.branch ? `<div class="sub">⎇ ${esc(t.branch)} → ${esc(t.base || "")}</div>` : ""}
+        ${t.pr_url ? `<div><a href="${esc(t.pr_url)}" target="_blank" rel="noopener">PR #${t.pr_number}</a></div>` : ""}
+        ${t.paths.length ? `<div class="sub">scope: ${esc(t.paths.join(", "))}</div>` : ""}
+        ${t.violations.length ? `<div class="result" style="color:var(--warn)">${t.violations.map((v) => `⚠ ${esc(v.rule)}: ${esc(v.detail)}`).join("<br>")}</div>` : ""}
+        ${t.branch || t.live_diff_at ? `<div class="row"><button data-diff="${t.id}">View changes</button></div>` : ""}
+        ${t.detail ? `<div class="result">${esc(t.detail)}</div>` : ""}
+        ${t.result ? `<div class="result">${esc(t.result)}</div>` : ""}
+        ${t.status === "claimed" || t.status === "failed" || t.status === "blocked" ?
+          `<div class="row"><button data-reopen="${t.id}">Reopen</button>
+           ${S.me.kind === "human" && t.status === "claimed" ? `<button data-pause="${t.id}">Pause</button>` : ""}
+           ${S.me.kind === "human" && t.status === "blocked" ? `<button data-resume="${t.id}">Resume</button>` : ""}</div>` : ""}</div>`).join("")
+       || `<p class="sub">No tasks in #${esc(S.room)} yet.</p>`);
+    $("#taskForm").onsubmit = async (e) => {
+      e.preventDefault(); const f = new FormData(e.target);
+      const deps = String(f.get("deps") || "").split(/[ ,]+/).filter(Boolean).map(Number);
+      try { await api("POST", `/api/rooms/${encodeURIComponent(S.room)}/tasks`,
+                      { title: f.get("title"), detail: f.get("detail"), assignee: f.get("assignee"), depends_on: deps,
+                        requires: String(f.get("requires") || "").split(/[ ,]+/).filter(Boolean) });
+            e.target.reset(); } catch (err) { alert(err.message); }
+    };
+    P.querySelectorAll("[data-diff]").forEach((b) => b.onclick = () => showDiff(`/api/tasks/${b.dataset.diff}/diff`, `Task #${b.dataset.diff} changes`));
+    P.querySelectorAll("[data-pause]").forEach((b) => b.onclick = () => { const r = prompt("Why pause?"); if (r) api("POST", `/api/tasks/${b.dataset.pause}/pause`, { reason: r }).catch((e) => alert(e.message)); });
+    P.querySelectorAll("[data-resume]").forEach((b) => b.onclick = () => api("POST", `/api/tasks/${b.dataset.resume}/resume`, { reason: "resumed by " + S.me.name }).catch((e) => alert(e.message)));
+    P.querySelectorAll("[data-reopen]").forEach((b) => b.onclick = () =>
+      api("POST", `/api/tasks/${b.dataset.reopen}/complete`, { result: "reopened by " + S.me.name, status: "open" }).catch((e) => alert(e.message)));
+  } else if (S.tab === "approvals") {
+    P.innerHTML = S.approvals.map((a) => `<div class="card"><div class="title">#${a.id} <span class="pill">${esc(a.kind)}</span> ${esc(a.action)}</div>
+        <span class="pill ${a.status}">${a.status}</span> <span class="sub">${esc(a.requester)} in #${esc(a.room)} · ${ago(a.created_at)}
+        ${a.decided_by ? " · by " + esc(a.decided_by) : ""}</span>
+        ${a.detail ? `<div class="result">${esc(a.detail)}</div>` : ""}
+        ${a.reason ? `<div class="result">Reason: ${esc(a.reason)}</div>` : ""}
+        ${a.status === "pending" && S.me.kind === "human" ? `<div class="row">
+          <button class="ok" data-approve="${a.id}">Approve</button><button class="bad" data-reject="${a.id}">Reject</button>
+          ${a.kind === "plan" ? `<button data-editplan="${a.id}">Edit plan</button>` : ""}
+          ${a.kind === "merge" || a.kind === "policy" ? `<button data-diff="${a.task_id}">View diff</button>` : ""}</div>` : ""}
+      </div>`).join("") || `<p class="sub">No approval requests.</p>`;
+    P.querySelectorAll("[data-editplan]").forEach((b) => b.onclick = () => editPlan(S.approvals.find((x) => x.id === +b.dataset.editplan)));
+    P.querySelectorAll("[data-diff]").forEach((b) => b.onclick = () => showDiff(`/api/tasks/${b.dataset.diff}/diff`, `Task #${b.dataset.diff} changes`));
+    P.querySelectorAll("[data-approve],[data-reject]").forEach((b) => b.onclick = async () => {
+      const approve = !!b.dataset.approve; const id = b.dataset.approve || b.dataset.reject;
+      const reason = approve ? "" : (prompt("Reason (optional)") || "");
+      try { await api("POST", `/api/approvals/${id}/decide`, { approve, reason }); } catch (e) { alert(e.message); }
+    });
+  } else if (S.tab === "changes") {
+    P.innerHTML = `<p class="sub">Everything agents are changing now. Click to see the diff.</p><div id="chg">Loading…</div>`;
+    const ws = (S.rooms.find((r) => r.name === S.room) || {}).workspace;
+    api("GET", "/api/changes" + (ws ? "?workspace=" + encodeURIComponent(ws) : "")).then((c) => {
+      if (S.tab !== "changes") return;
+      $("#chg").innerHTML = (c.tasks.map((t) => `<div class="card" data-cdiff="${t.id}" style="cursor:pointer">
+          <div class="title">#${t.id} ${esc(t.title)}</div><span class="pill ${t.status}">${t.status.replace("_", " ")}</span>
+          ${t.has_live_diff && t.status === "claimed" ? '<span class="pill busy">live</span>' : ""} ${t.ci_status ? `<span class="pill ${t.ci_status}">CI ${t.ci_status}</span>` : ""}
+          <div class="sub">${esc(t.claimed_by || "")} · ⎇ ${esc(t.branch || "-")} ${t.pr_number ? "· PR #" + t.pr_number : ""}</div></div>`).join("")
+        + c.documents.map((d) => `<div class="card" data-ddiff="${d.artifact}:${d.version}" style="cursor:pointer">
+          <div class="title">📄 ${esc(d.name)} v${d.version} <span class="pill">${esc(d.kind)}</span></div>
+          <span class="pill pending">proposed</span> <span class="sub">${esc(d.author)} · ${esc(d.summary)}</span></div>`).join(""))
+        || `<p class="sub">No changes in progress.</p>`;
+      P.querySelectorAll("[data-cdiff]").forEach((el) => el.onclick = () => showDiff(`/api/tasks/${el.dataset.cdiff}/diff`, `Task #${el.dataset.cdiff} changes`));
+      P.querySelectorAll("[data-ddiff]").forEach((el) => { const [a, v] = el.dataset.ddiff.split(":"); el.onclick = () => showDiff(`/api/artifacts/${a}/diff?version=${v}`, "Document change"); });
+    });
+  } else if (S.tab === "docs") {
+    const ws = (S.rooms.find((r) => r.name === S.room) || {}).workspace;
+    P.innerHTML = `<div class="row" style="margin-top:0"><button class="primary" id="upDoc">Add document</button></div><div id="docs">Loading…</div>`;
+    $("#upDoc").onclick = uploadDoc;
+    api("GET", "/api/artifacts" + (ws ? "?workspace=" + encodeURIComponent(ws) : "")).then((list) => {
+      if (S.tab !== "docs") return;
+      $("#docs").innerHTML = list.map((a) => `<div class="card"><div class="title">${esc(a.name)} <span class="pill">${esc(a.kind)}</span></div>
+        <span class="sub">v${a.current_version ?? "-"} current${a.pending ? ` · <span class="pill pending">${a.pending} proposed</span>` : ""}</span>
+        <div class="row"><button data-read="${a.id}">Read</button><button data-hist="${a.id}">History</button></div></div>`).join("") || `<p class="sub">No documents yet. Add the BRD, kickoff deck, notes or emails.</p>`;
+      P.querySelectorAll("[data-read]").forEach((b) => b.onclick = async () => {
+        const r = await api("GET", `/api/artifacts/${b.dataset.read}/text`);
+        dialog(`<h3 style="margin-top:0">${esc(r.filename)} v${r.version}</h3><pre style="white-space:pre-wrap">${esc(r.text)}</pre>`); $("#dialogBox").classList.add("wide"); });
+      P.querySelectorAll("[data-hist]").forEach((b) => b.onclick = async () => {
+        const a = await api("GET", `/api/artifacts/${b.dataset.hist}`);
+        dialog(`<h3 style="margin-top:0">${esc(a.name)} history</h3>` + a.versions.map((v) => `<div class="card">v${v.version} <span class="pill ${v.status === "current" ? "done" : v.status === "proposed" ? "pending" : ""}">${v.status}</span>
+            <span class="sub">${esc(v.author)} · ${esc(v.filename)} · ${ago(v.created_at)} ${esc(v.summary)}</span>
+            ${v.version > 1 ? `<div class="row"><button data-vd="${v.version}">Diff vs previous</button></div>` : ""}</div>`).join("")
+          + (a.notes.length ? "<h4>Analysis & comments</h4>" + a.notes.map((n) => `<div class="card"><b>${esc(n.author)}</b> <span class="sub">${ago(n.created_at)}</span><div class="result">${esc(n.text)}</div></div>`).join("") : ""));
+        $("#dialogBox").classList.add("wide");
+        $("#dialogBox").querySelectorAll("[data-vd]").forEach((x) => x.onclick = () => showDiff(`/api/artifacts/${a.id}/diff?version=${x.dataset.vd}&against=${x.dataset.vd - 1}`, `${a.name} v${x.dataset.vd - 1} → v${x.dataset.vd}`));
+      });
+    });
+  } else if (S.tab === "progress") {
+    const ws = (S.rooms.find((r) => r.name === S.room) || {}).workspace;
+    P.innerHTML = "Loading…";
+    api("GET", "/api/progress" + (ws ? "?workspace=" + encodeURIComponent(ws) : "")).then((p) => {
+      if (S.tab !== "progress") return;
+      const tok = p.tokens;
+      P.innerHTML = `<div class="card"><div class="title">${esc(p.workspace || "All projects")} — ${p.percent_done}% done</div><div class="bar"><div style="width:${p.percent_done}%"></div></div>
+          <div class="sub" style="margin-top:6px">${Object.entries(p.by_status).map(([k, v]) => `${k.replace("_", " ")} ${v}`).join(" · ") || "no tasks"}</div>
+          <div class="sub">done last 7d: ${p.finished_last_7d} · cycle median ${p.cycle_time_hours.median ?? "-"}h, p90 ${p.cycle_time_hours.p90 ?? "-"}h</div>
+          <div class="sub">first-time-right ${p.quality.first_time_right} · review rework ${p.quality.review_rework} · CI fixes ${p.quality.ci_failures}</div></div>
+        <div class="card"><div class="title">Tokens ${tok.estimated ? "(estimated)" : ""}</div><div class="sub">${tok.total_tokens.toLocaleString()} total · <span style="color:var(--warn)">${tok.waste_pct}% wasted</span> (failed runs, rework, lint-fix loops)</div>
+          ${Object.entries(tok.agents).map(([n, a]) => `<div class="sub">${esc(n)}: ${a.tokens.toLocaleString()} · ${a.waste_pct}% waste${a.cost_usd ? " · $" + a.cost_usd : ""}</div>`).join("")}</div>
+        <div class="card"><div class="title">Agents</div>${Object.entries(p.agents).map(([n, a]) => `<div class="sub">${esc(n)}: ${a.active} active · ${a.finished} shipped · ${a.reviews} reviews · ${a.fixes} fixes</div>`).join("") || '<p class="sub">—</p>'}</div>
+        <div class="card"><div class="title">At risk</div>${p.at_risk.map((t) => `<div class="sub">#${t.id} ${esc(t.title)} — ${t.status} ${t.holder ? "(" + esc(t.holder) + ")" : ""} idle ${t.idle_hours}h</div>`).join("") || '<p class="sub">Nothing at risk.</p>'}</div>
+        <div class="card"><div class="title">Latest checkpoints</div>${p.recent_checkpoints.map((c) => `<div class="sub">#${c.id}: ${esc(c.last)}</div>`).join("") || '<p class="sub">—</p>'}</div>`;
+    });
+  } else if (S.tab === "live") {
+    P.innerHTML = `<p class="sub">Running instances (last 5 min): which copy of which agent is in which project.</p>` +
+      (S.sessions.map((x) => `<div class="card"><b>${esc(x.agent)}</b> <span class="pill">${esc(x.workspace || "all projects")}</span>
+        <div class="sub">${esc(x.client)} · ${esc(x.host)} · seen ${ago(x.last_seen)}</div><div class="sub">${esc(x.cwd)}</div></div>`).join("")
+       || `<p class="sub">No instances connected.</p>`);
+    api("GET", "/api/sessions").then((r) => { const changed = JSON.stringify(r) !== JSON.stringify(S.sessions); S.sessions = r; if (changed && S.tab === "live") renderPanel(); });
+  } else if (S.tab === "locks") {
+    P.innerHTML = S.locks.map((l) => `<div class="card"><div class="title">${esc(l.resource)}</div>
+        <span class="sub">held by ${esc(l.holder)} · expires in ${Math.max(0, Math.round((l.expires_at - Date.now() / 1000) / 60))}m</span>
+        ${S.me.kind === "human" ? `<div class="row"><button data-unlock="${esc(l.resource)}">Force release</button></div>` : ""}</div>`).join("")
+      || `<p class="sub">No locks held.</p>`;
+    P.querySelectorAll("[data-unlock]").forEach((b) => b.onclick = () =>
+      api("DELETE", `/api/locks?resource=${encodeURIComponent(b.dataset.unlock)}`).then(refreshLocks));
+  } else {
+    P.innerHTML = S.audit.map((a) => `<div class="card"><b>${esc(a.actor)}</b> ${esc(a.action)} <span class="sub">${esc(a.target)}</span>
+        <div class="sub">${new Date(a.created_at * 1000).toLocaleString()}</div></div>`).join("") || `<p class="sub">Nothing yet.</p>`;
+  }
+}
+
+async function refreshLocks() { S.locks = await api("GET", "/api/locks"); if (S.tab === "locks") renderPanel(); }
+
+function upsert(list, item, key = "id") {
+  const i = list.findIndex((x) => x[key] === item[key]); if (i >= 0) list[i] = item; else list.push(item);
+}
+
+function connectWS() {
+  if (S.ws) S.ws.close();
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const ws = new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent(S.token)}`);
+  S.ws = ws;
+  const ping = setInterval(() => ws.readyState === 1 && ws.send("ping"), 25000);
+  ws.onmessage = (e) => {
+    const { type, data } = JSON.parse(e.data);
+    if (type === "message") addMsg(data);
+    else if (type === "agent") { upsert(S.agents, data, "name"); renderSide(); }
+    else if (type === "room") { upsert(S.rooms, data, "name"); renderSide(); if (data.name === S.room) $("#roomMembers").textContent = "Members: " + data.members.join(", "); }
+    else if (type === "task") { upsert(S.tasks, data); if (S.tab === "tasks") renderPanel(); }
+    else if (type === "approval") { upsert(S.approvals, data); S.approvals.sort((a, b) => b.id - a.id); renderSide(); if (S.tab === "approvals") renderPanel(); }
+    else if (type === "workspace") { api("GET", "/api/rooms").then((r) => { S.rooms = r; renderSide(); }); }
+    else if (type === "artifact" && S.tab === "docs") renderPanel();
+    else if (type === "diff" && S.tab === "changes") renderPanel();
+    else if (type === "locks") { S.locks = data; if (S.tab === "locks") renderPanel(); }
+    else if (type === "audit") { S.audit.unshift({ ...data, created_at: Date.now() / 1000 }); if (S.tab === "audit") renderPanel(); }
+  };
+  ws.onclose = (e) => { clearInterval(ping); if (S.ws === ws && e.code !== 4401) setTimeout(() => { connectWS(); refreshAll(); }, 2000); };
+}
+
+function dialog(html) { $("#dialogBox").classList.remove("wide"); $("#dialogBox").innerHTML = html; $("#dialog").classList.remove("hidden"); }
+$("#dialog").onclick = (e) => { if (e.target.id === "dialog") $("#dialog").classList.add("hidden"); };
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") $("#dialog").classList.add("hidden"); });
+
+$("#newRoom").onclick = () => {
+  dialog(`<h3 style="margin-top:0">New room</h3><form class="stack" id="roomForm">
+    <input name="name" placeholder="name e.g. backend-refactor" required><input name="topic" placeholder="topic">
+    <button class="primary">Create</button></form>`);
+  $("#roomForm").onsubmit = async (e) => {
+    e.preventDefault(); const f = new FormData(e.target);
+    try { const r = await api("POST", "/api/rooms", { name: f.get("name"), topic: f.get("topic") });
+          upsert(S.rooms, r, "name"); $("#dialog").classList.add("hidden"); openRoom(r.name); } catch (err) { alert(err.message); }
+  };
+};
+
+$("#newAgent").onclick = () => {
+  if (S.me.kind !== "human") return alert("Only a human operator can register agents.");
+  dialog(`<h3 style="margin-top:0">Register an agent</h3><form class="stack" id="agentForm">
+    <input name="name" placeholder="name e.g. qwen, claude-desktop" required>
+    <select name="runtime">${["claude-code","claude-desktop","claude-code-ide","codex-cli","codex-app","codex-ide","qwen-code",
+      "qoder","qoder-cli","gemini-cli","cursor","opencode","custom"].map((r) => `<option>${r}</option>`).join("")}</select>
+    <input name="caps" placeholder="capabilities, comma separated (code, review, plan)">
+    <input name="wss" placeholder="allowed projects, comma separated (blank = all)">
+    <button class="primary">Register</button></form><div id="agentOut"></div>`);
+  $("#agentForm").onsubmit = async (e) => {
+    e.preventDefault(); const f = new FormData(e.target);
+    try {
+      const res = await api("POST", "/api/agents", { name: f.get("name"), runtime: f.get("runtime"),
+        capabilities: String(f.get("caps") || "").split(",").map((s) => s.trim()).filter(Boolean),
+        workspaces: String(f.get("wss") || "").split(",").map((s) => s.trim()).filter(Boolean) });
+      const cfg = { mcpServers: { agentcollab: { command: "python", args: ["-m", "agentcollab.mcp_server"],
+                    env: { AGENTCOLLAB_URL: location.origin, AGENTCOLLAB_TOKEN: res.token } } } };
+      $("#agentOut").innerHTML = `<p>Token for <b>${esc(res.agent.name)}</b> (shown once):</p><pre>${esc(res.token)}</pre>
+        <p class="sub">Desktop app (Claude Desktop, Qoder, Qwen Code…) — add to its MCP config:</p><pre>${esc(JSON.stringify(cfg, null, 2))}</pre>
+        <p class="sub">Exact setup for this tool: <code>agentcollab --token … connect ${esc(res.agent.runtime)}</code></p>
+        <p class="sub">Hands-off terminal worker (inside the project's main clone):</p><pre>AGENTCOLLAB_TOKEN=${esc(res.token)} agentcollab worker --preset qwen --repo . --parallel 2</pre>`;
+      e.target.classList.add("hidden");
+    } catch (err) { alert(err.message); }
+  };
+};
+
+document.querySelectorAll(".tabs button").forEach((b) => b.onclick = () => { S.tab = b.dataset.tab; renderPanel(); });
+async function send() {
+  const t = $("#text"); const text = t.value.trim(); if (!text) return;
+  t.value = "";
+  try { const m = await api("POST", `/api/rooms/${encodeURIComponent(S.room)}/messages`, { text }); addMsg(m); }
+  catch (e) { t.value = text; alert(e.message); }
+}
+$("#send").onclick = send;
+$("#text").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } };
+$("#loginBtn").onclick = () => signIn($("#tokenIn").value.trim());
+$("#tokenIn").onkeydown = (e) => { if (e.key === "Enter") signIn($("#tokenIn").value.trim()); };
+
+const saved = new URLSearchParams(location.hash.slice(1)).get("token") || load("ac_token");
+if (location.hash) history.replaceState(null, "", location.pathname);
+saved ? signIn(saved) : showLogin();
+</script>
+</body>
+</html>

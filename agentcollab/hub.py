@@ -1,0 +1,1435 @@
+"""The AgentCollab hub: REST + WebSocket server, GitHub PR/CI pipeline, and the web UI."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import secrets
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field
+
+from .github import GitHub, GitHubError, verify_signature
+from .store import Store, StoreError
+
+STATIC = Path(__file__).parent / "static"
+HUB = "agentcollab"  # sender name for pipeline messages
+
+
+# ---------- request bodies ----------
+class AgentIn(BaseModel):
+    name: str
+    runtime: str = "custom"
+    capabilities: list[str] = Field(default_factory=list)
+    workspaces: list[str] = Field(default_factory=list)
+    kind: str = "agent"
+
+
+class CapsIn(BaseModel):
+    capabilities: list[str]
+
+
+class AgentWorkspacesIn(BaseModel):
+    workspaces: list[str]
+
+
+class RoomIn(BaseModel):
+    name: str
+    topic: str = ""
+    workspace: str | None = None
+
+
+class MessageIn(BaseModel):
+    text: str
+
+
+class WorkspaceIn(BaseModel):
+    name: str
+    repo: str
+    default_branch: str = "main"
+    ci_required: bool = True
+    review_required: bool = True
+    merge_method: str = "squash"
+    required_checks: list[str] = Field(default_factory=list)
+    rules: str = "ponytail"
+    policy: dict = Field(default_factory=dict)
+
+
+class RunIn(BaseModel):
+    purpose: str = "work"
+    tokens_in: int = 0
+    tokens_out: int = 0
+    seconds: float = 0
+    exit_code: int = 0
+    cost_usd: float | None = None
+    estimated: bool = True
+
+
+class TaskIn(BaseModel):
+    title: str
+    detail: str = ""
+    assignee: str = "any"
+    depends_on: list[int] = Field(default_factory=list)
+    requires: list[str] = Field(default_factory=list)
+    workspace: str | None = None
+    paths: list[str] = Field(default_factory=list)  # scope: what this task may change
+
+
+class DecisionIn(BaseModel):
+    text: str
+    workspace: str | None = None
+
+
+class PauseIn(BaseModel):
+    reason: str
+
+
+class ClaimIn(BaseModel):
+    room: str | None = None
+    task_id: int | None = None
+    workspace: str | None = None  # overrides the instance's X-Workspace scope
+    resume: bool = False          # a restarted instance gets back the tasks it already held
+
+
+class CompleteIn(BaseModel):
+    result: str = ""
+    status: str = "done"
+
+
+class PrIn(BaseModel):
+    title: str | None = None
+    body: str = ""
+    draft: bool = False
+    pr_number: int | None = None  # register a PR you opened yourself instead
+
+
+class ArtifactIn(BaseModel):
+    name: str
+    kind: str = "doc"
+    workspace: str | None = None
+    filename: str | None = None
+    content_b64: str | None = None   # binary files (docx, pptx, pdf, eml…)
+    text: str | None = None          # or plain text / markdown
+    summary: str = ""
+    task_id: int | None = None
+
+
+class VersionIn(BaseModel):
+    filename: str | None = None
+    content_b64: str | None = None
+    text: str | None = None
+    summary: str = ""
+    task_id: int | None = None
+
+
+class NoteIn(BaseModel):
+    text: str
+    version: int | None = None
+
+
+class RequirementIn(BaseModel):
+    room: str
+    title: str
+    detail: str = ""
+    planner: str = "any"          # agent with the 'plan' capability, or any
+    workspace: str | None = None
+    artifacts: list[int] = Field(default_factory=list)  # BRD, notes, emails… the planner must read
+
+
+class PlanIn(BaseModel):
+    summary: str = ""
+    tasks: list[dict]
+
+
+class HeartbeatIn(BaseModel):
+    note: str | None = None
+    diff: str | None = None  # current uncommitted diff of the agent's worktree (for live review)
+
+
+class ReassignIn(BaseModel):
+    assignee: str = "any"
+    note: str = ""
+
+
+class SubtaskIn(BaseModel):
+    title: str
+    detail: str = ""
+    assignee: str = "any"
+    requires: list[str] = Field(default_factory=list)
+
+
+class SplitIn(BaseModel):
+    subtasks: list[SubtaskIn]
+
+
+class ReviewIn(BaseModel):
+    verdict: str  # approve | changes
+    comments: str = ""
+
+
+class LockIn(BaseModel):
+    resource: str
+    ttl: float = 600
+
+
+class ApprovalIn(BaseModel):
+    room: str
+    action: str
+    detail: str = ""
+
+
+class DecideIn(BaseModel):
+    approve: bool
+    reason: str = ""
+    plan: list[dict] | None = None  # plan approvals: the human's edited task list
+
+
+class MemoryIn(BaseModel):
+    value: str
+
+
+class StatusIn(BaseModel):
+    status: str = "online"
+
+
+# ---------- live events ----------
+class Events:
+    def __init__(self) -> None:
+        self.sockets: set[WebSocket] = set()
+        self.changed = asyncio.Condition()
+
+    async def emit(self, type_: str, data: Any) -> None:
+        payload = json.dumps({"type": type_, "data": data})
+        dead = []
+        for ws in list(self.sockets):
+            try:
+                await ws.send_text(payload)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.sockets.discard(ws)
+        async with self.changed:
+            self.changed.notify_all()
+
+    async def wait(self, timeout: float) -> None:
+        with contextlib.suppress(asyncio.TimeoutError):
+            async with self.changed:
+                await asyncio.wait_for(self.changed.wait(), timeout)
+
+
+def create_app(db_path: str | None = None, admin_token: str | None = None, human_name: str | None = None,
+               github: GitHub | None = None, webhook_secret: str | None = None,
+               lease_seconds: float | None = None, max_attempts: int | None = None,
+               reap_interval: float = 30, reconcile_interval: float = 300,
+               files_dir: str | None = None) -> FastAPI:
+    db_path = db_path or os.environ.get("AGENTCOLLAB_DB", "agentcollab.db")
+    admin_token = admin_token or os.environ.get("AGENTCOLLAB_ADMIN_TOKEN")
+    human_name = human_name or os.environ.get("AGENTCOLLAB_HUMAN", "human")
+    webhook_secret = webhook_secret if webhook_secret is not None else os.environ.get("GITHUB_WEBHOOK_SECRET", "")
+    gh = github or GitHub()
+    generated = False
+    if not admin_token:
+        admin_token = "ac_admin_" + secrets.token_urlsafe(18)
+        generated = True
+
+    from .store import LEASE_SECONDS, MAX_ATTEMPTS
+
+    files_root = Path(files_dir or os.environ.get("AGENTCOLLAB_FILES")
+                      or Path(db_path).resolve().parent / "agentcollab-files")
+    store = Store(db_path,
+                  lease_seconds or float(os.environ.get("AGENTCOLLAB_LEASE_SECONDS", LEASE_SECONDS)),
+                  max_attempts or int(os.environ.get("AGENTCOLLAB_MAX_ATTEMPTS", MAX_ATTEMPTS)))
+    events = Events()
+
+    if store.get_agent(human_name) is None:
+        store.register_agent(human_name, runtime="web", kind="human", token=admin_token)
+    else:
+        store.set_human_token(human_name, admin_token)
+    if not store.get_room("general"):
+        store.create_room("general", "Default room", human_name)
+
+    def store_lease() -> float:
+        import time as _t
+        return _t.time() + store.lease_seconds
+
+    async def recover_once() -> list[dict]:
+        """Expire leases of crashed/stuck holders and mark silent agents offline."""
+        for name in store.mark_stale_offline():
+            await events.emit("agent", store.get_agent(name))
+        changed = store.expire_leases()
+        for t in changed:
+            await task_changed(t)
+            if t["status"] == "blocked":
+                await log(HUB, "task.blocked", f"task:{t['id']}", {"attempts": t["attempts"]})
+                await say(t["room"], f"🧯 Task #{t['id']} {t['title']}: timed out {t['attempts']}× — blocked. "
+                                     f"@here a human should look (reassign or split it).")
+            else:
+                await log(HUB, "task.lease_expired", f"task:{t['id']}")
+                note = f" Branch `{t['branch']}` and notes are kept." if t["branch"] else ""
+                await say(t["room"], f"♻️ Task #{t['id']} {t['title']}: its holder stopped responding, so it's "
+                                     f"open again (attempt {t['attempts'] + 1} next).{note} @here")
+        return changed
+
+    async def reconcile_github() -> int:
+        """Catch up on webhooks missed while the hub was down: PR merged/closed and CI results."""
+        if not gh.enabled:
+            return 0
+        n = 0
+        for t in store.list_tasks():
+            if t["kind"] != "work" or not t["pr_number"] or t["status"] not in ("review", "changes_requested",
+                                                                                "approved"):
+                continue
+            ws = store.get_workspace(t["workspace"])
+            if not ws:
+                continue
+            try:
+                pr = gh.get_pr(ws["repo"], t["pr_number"])
+                if pr.get("merged") or pr.get("merged_at"):
+                    await task_changed(store.update_task(t["id"], status="merged"))
+                    await say(t["room"], f"🎉 PR #{t['pr_number']} was merged (synced) — task #{t['id']} done")
+                    n += 1
+                    continue
+                if pr.get("state") == "closed":
+                    await task_changed(store.update_task(t["id"], status="blocked", result="PR closed (synced)"))
+                    n += 1
+                    continue
+                state = gh.ci_status(ws["repo"], t["branch"], ws["required_checks"])
+                if state in ("success", "failure") and state != t["ci_status"]:
+                    await handle_ci(t, state, (pr.get("head") or {}).get("sha") or t["branch"], t["pr_url"])
+                    n += 1
+            except GitHubError:
+                continue
+        return n
+
+    async def reaper() -> None:
+        last_reconcile = 0.0
+        loop = asyncio.get_running_loop()
+        while True:
+            try:
+                await recover_once()
+                if loop.time() - last_reconcile > reconcile_interval:
+                    last_reconcile = loop.time()
+                    await asyncio.to_thread(lambda: None)
+                    await reconcile_github()
+            except Exception as e:  # never let the recovery loop die
+                print(f"recovery loop error: {e!r}", flush=True)
+            await asyncio.sleep(reap_interval)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if generated:
+            print(f"\n  AgentCollab admin token (log in to the UI as '{human_name}'):\n  {admin_token}\n", flush=True)
+        if not gh.enabled:
+            print("  GitHub not configured (set GITHUB_TOKEN to enable PRs, CI gating and merges)", flush=True)
+        task = asyncio.create_task(reaper())
+        yield
+        task.cancel()
+
+    app = FastAPI(title="AgentCollab", version="0.2.0", lifespan=lifespan)
+    app.state.store = store
+    app.state.events = events
+    app.state.github = gh
+
+    @app.exception_handler(StoreError)
+    async def store_error(_: Request, exc: StoreError):
+        return JSONResponse({"detail": str(exc)}, status_code=exc.status)
+
+    @app.exception_handler(GitHubError)
+    async def gh_error(_: Request, exc: GitHubError):
+        return JSONResponse({"detail": str(exc)}, status_code=502)
+
+    # ---------- auth ----------
+    def principal(
+        authorization: str | None = Header(default=None), x_agent_token: str | None = Header(default=None),
+        x_workspace: str | None = Header(default=None), x_instance: str | None = Header(default=None),
+        x_cwd: str | None = Header(default=None), x_host: str | None = Header(default=None),
+        x_client: str | None = Header(default=None),
+    ) -> dict:
+        token = x_agent_token
+        if not token and authorization and authorization.lower().startswith("bearer "):
+            token = authorization[7:].strip()
+        agent = store.agent_by_token(token) if token else None
+        if not agent:
+            raise HTTPException(401, "missing or invalid token")
+        store.touch(agent["name"], agent["status"] if agent["status"] != "offline" else "online")
+        # Instance scope: each running copy of an agent (a Claude Code tab in repo A, another in repo B, Claude
+        # Desktop with no repo) says which project it is in. '-' means 'cross-project rooms only'.
+        ws = x_workspace
+        agent["scoped"] = ws is not None
+        agent["scope"] = None if ws in (None, "", "-") else ws
+        if agent["scope"]:
+            store.require_workspace(agent["scope"])
+            if agent["workspaces"] and agent["scope"] not in agent["workspaces"]:
+                raise HTTPException(403, f"{agent['name']} is not allowed in workspace {agent['scope']}")
+        agent["instance"] = x_instance[:64] if x_instance else None
+        if x_instance:
+            store.renew_instance_leases(agent["name"], agent["instance"])
+            store.heartbeat_session(x_instance[:64], agent["name"], agent["scope"], (x_cwd or "")[:300],
+                                    (x_host or "")[:100], (x_client or "")[:100])
+        return agent
+
+    def human(me: dict = Depends(principal)) -> dict:
+        if me["kind"] != "human":
+            raise HTTPException(403, "only a human operator can do this")
+        return me
+
+    async def log(actor: str, action: str, target: str = "", detail: dict | None = None) -> None:
+        store.audit(actor, action, target, detail)
+        await events.emit("audit", {"actor": actor, "action": action, "target": target, "detail": detail or {}})
+
+    async def say(room: str, text: str, sender: str = HUB, kind: str = "system") -> dict:
+        msg = store.post_message(room, sender, text, kind=kind, join=sender != HUB)
+        await events.emit("message", msg)
+        return msg
+
+    async def task_changed(t: dict) -> dict:
+        await events.emit("task", t)
+        return t
+
+    # ---------- PR pipeline ----------
+    def merge_blockers(t: dict, live: bool = True) -> list[str]:
+        if not t["pr_number"]:
+            return ["no pull request yet"]
+        if t["status"] == "merged":
+            return ["already merged"]
+        ws = store.require_workspace(t["workspace"])
+        out = []
+        if ws["review_required"] and t["review_verdict"] != "approve":
+            out.append("review not approved")
+        if ws["ci_required"]:
+            ci = t["ci_status"]
+            if live and gh.enabled and t["branch"]:
+                try:
+                    ci = gh.ci_status(ws["repo"], t["branch"], ws["required_checks"])
+                except GitHubError:
+                    pass
+            if ci not in ("success",):
+                out.append(f"CI is {ci or 'unknown'}")
+        return out
+
+    async def request_merge(t: dict, requester: str, live: bool = True) -> dict | None:
+        """Open a merge approval for a human if every other gate is green. Returns the approval or None."""
+        if merge_blockers(t, live):
+            return None
+        ws = store.require_workspace(t["workspace"])
+        if t["base"] and t["base"] != ws["default_branch"]:
+            # a subtask PR into its parent's feature branch: no human gate here, the parent PR has one
+            await do_merge(t, requester)
+            return None
+        existing = store.pending_merge_approval(t["id"])
+        if existing:
+            return existing
+        a = store.request_approval(
+            t["room"], requester, f"Merge PR #{t['pr_number']}: {t['title']}",
+            f"{t['pr_url']}\nbranch {t['branch']} → {t['base']} · review ✅ · CI ✅", kind="merge", task_id=t["id"])
+        await events.emit("approval", a)
+        await log(requester, "merge.requested", f"task:{t['id']}", {"pr": t["pr_number"]})
+        await say(t["room"], f"🛂 Approval #{a['id']}: PR #{t['pr_number']} is green and reviewed. Merge? @here")
+        return a
+
+    async def do_merge(t: dict, by: str) -> dict:
+        ws = store.require_workspace(t["workspace"])
+        blockers = merge_blockers(t)
+        if blockers:
+            raise StoreError("cannot merge: " + "; ".join(blockers), 409)
+        gh.merge(ws["repo"], t["pr_number"], ws["merge_method"], f"{t['title']} (#{t['pr_number']})")
+        gh.delete_branch(ws["repo"], t["branch"])
+        t = store.update_task(t["id"], status="merged")
+        await task_changed(t)
+        await log(by, "pr.merged", f"task:{t['id']}", {"pr": t["pr_number"]})
+        await say(t["room"], f"🎉 PR #{t['pr_number']} merged into {t['base']} — task #{t['id']} {t['title']}"
+                             f" @{t['claimed_by']}")
+        await subtask_finished(t)
+        return t
+
+    async def subtask_finished(t: dict) -> None:
+        if not t["parent_id"] or t["kind"] != "work":
+            return
+        parent = store.get_task(t["parent_id"])
+        if not parent:
+            return
+        kids = [k for k in store.list_tasks(parent_id=parent["id"]) if k["kind"] == "work"]
+        if kids and all(k["status"] in ("merged", "done") for k in kids):
+            who = f"@{parent['claimed_by']}" if parent["claimed_by"] else "@here"
+            await say(parent["room"], f"🧩 All {len(kids)} subtasks of #{parent['id']} are in `{parent['branch']}`. "
+                                      f"{who} pull the branch and finish/open the PR.")
+
+    # ---------- orchestrator: guardrails so sub-agents don't drift ----------
+    def policy_for(t: dict) -> dict:
+        from .policy import merged_policy
+        ws = store.get_workspace(t["workspace"]) if t.get("workspace") else None
+        return merged_policy(ws["policy"] if ws else None)
+
+    def orchestrators() -> list[str]:
+        return [a["name"] for a in store.list_agents() if "orchestrate" in a["capabilities"]]
+
+    async def enforce(t: dict, violations: list[dict], where: str) -> dict:
+        """Record findings; warn the agent (and supervisor) on drift; pause the task on blocking findings."""
+        before = t["violations"]
+        t = store.update_task(t["id"], violations=json.dumps(violations))
+        if violations == before or not violations:
+            return await task_changed(t)
+        blocking = [v for v in violations if v["severity"] == "block"] if not t["policy_override"] else []
+        lines = "\n".join(f"- [{v['severity']}] {v['rule']}: {v['detail']}" for v in violations)
+        sup = " ".join(f"@{o}" for o in orchestrators() if o != t["claimed_by"])
+        await log(HUB, "policy.violation", f"task:{t['id']}", {"where": where, "violations": violations})
+        if blocking and t["status"] == "claimed":
+            t = store.update_task(t["id"], status="blocked", lease_expires=None)
+            a = store.request_approval(t["room"], HUB, f"Policy block on task #{t['id']}: {t['title']}", lines,
+                                       kind="policy", task_id=t["id"])
+            await events.emit("approval", a)
+            await say(t["room"], f"🛑 Orchestrator paused task #{t['id']} ({where}) @{t['claimed_by']} {sup}\n{lines}"
+                                 f"\nApproval #{a['id']}: a human can override, or reject to send it back.")
+        else:
+            await say(t["room"], f"⚠️ Orchestrator ({where}) on task #{t['id']} @{t['claimed_by']} {sup}: stay in "
+                                 f"scope and fix these before opening a PR:\n{lines}")
+        return await task_changed(t)
+
+    async def check_budget(t: dict) -> None:
+        pol = policy_for(t)
+        used = store.task_tokens(t["id"])
+        if used > pol["max_tokens_per_task"] and t["status"] == "claimed" and not t["policy_override"]:
+            await enforce(t, t["violations"] + [{"rule": "token_budget", "severity": "block",
+                                                  "detail": f"{used} tokens > {pol['max_tokens_per_task']} "
+                                                            "(task is too big or the agent is looping)"}],
+                          "token budget")
+
+    def brief(workspace: str | None, task: dict | None = None) -> str:
+        """The shared state every sub-agent starts from: rules, policy, decisions, plan, its scope, neighbours."""
+        from .policy import merged_policy
+        from .worker import QUALITY_RULES
+        ws = store.get_workspace(workspace) if workspace else None
+        pol = merged_policy(ws["policy"] if ws else None)
+        parts = [f"# Project brief: {workspace or 'cross-project'}" + (f" ({ws['repo']})" if ws else "")]
+        parts.append("## Guardrails (enforced by the orchestrator; violations pause your task)\n"
+                     f"- Max {pol['max_diff_lines']} changed lines / {pol['max_files']} files per task; "
+                     "split bigger work.\n"
+                     f"- Never touch: {', '.join(pol['protected_paths'])}.\n"
+                     f"- New dependencies ({', '.join(pol['dependency_files'][:4])}…) need a stated reason.\n"
+                     f"- Token budget per task: {pol['max_tokens_per_task']:,}.\n"
+                     "- No secrets in code. Work only on your task's branch. Never merge; never edit CI config.")
+        parts.append("## Code quality" + QUALITY_RULES)
+        decs = store.list_decisions(workspace)
+        if decs:
+            parts.append("## Decisions (binding)\n" + "\n".join(f"- D{d['id']}: {d['text']}" for d in decs[-30:]))
+        plans = [x for x in store.list_tasks() if x["kind"] == "plan" and x["workspace"] == workspace
+                 and x["status"] == "done" and x["plan"]]
+        if plans:
+            parts.append("## Approved plan\n" + (plans[-1]["plan"].get("summary") or "") + "\n" + "\n".join(
+                f"- {p['title']}" for p in plans[-1]["plan"]["tasks"]))
+        docs = [a for a in store.list_artifacts(workspace) if a["current_version"]] if workspace else []
+        if docs:
+            parts.append("## Project documents (read_artifact)\n" + "\n".join(
+                f"- {a['id']}: {a['kind'].upper()} {a['name']} v{a['current_version']}" for a in docs))
+        active = [x for x in store.list_tasks() if x["workspace"] == workspace and x["status"] == "claimed"
+                  and (not task or x["id"] != task["id"])]
+        if active:
+            parts.append("## Others are working on (don't overlap)\n" + "\n".join(
+                f"- #{x['id']} {x['title']} — {x['claimed_by']}" + (f" paths {x['paths']}" if x["paths"] else "")
+                for x in active))
+        locks = store.list_locks()
+        if locks:
+            parts.append("## Locked\n" + "\n".join(f"- {lk['resource']} by {lk['holder']}" for lk in locks))
+        if task:
+            parts.append(f"## Your task #{task['id']} ({task['kind']}): {task['title']}\n{task['detail']}\n"
+                         + (f"Scope — only change: {', '.join(task['paths'])}\n" if task["paths"] else "")
+                         + (f"Branch: {task['branch']} (base {task['base']})\n" if task["branch"] else "")
+                         + ("Open findings:\n" + "\n".join(f"- {v['rule']}: {v['detail']}"
+                                                            for v in task["violations"]) if task["violations"] else ""))
+        return "\n\n".join(parts)
+
+    async def handle_ci(t: dict, state: str, sha: str, url: str) -> dict:
+        t = await task_changed(store.update_task(t["id"], ci_status=state, ci_sha=sha, ci_url=url))
+        await log("github", f"ci.{state}", f"task:{t['id']}", {"sha": sha, "url": url})
+        if state == "failure":
+            await say(t["room"], f"🔴 CI / quality gate failed on PR #{t['pr_number']} ({t['branch']}) "
+                                 f"@{t['claimed_by']} {url}")
+            await start_fix(t, "CI failure", f"CI or a quality check failed on commit {sha[:8]}: {url}\n"
+                                             "Read the failing job logs (lint, pylint, bandit, tests, SonarQube), "
+                                             "fix the cause, and push.")
+        else:
+            await say(t["room"], f"🟢 CI and quality checks passed on PR #{t['pr_number']} ({t['branch']})")
+            for f in store.list_tasks(parent_id=t["id"]):  # CI is green again: stale CI-fix tasks are moot
+                if f["kind"] == "fix" and f["status"] == "open" and "CI failure" in f["title"]:
+                    await task_changed(store.update_task(f["id"], status="done", result="CI is green again"))
+            await request_merge(t, HUB, live=False)
+        return t
+
+    async def start_review(parent: dict, by: str, reviewer: str | None = None) -> dict:
+        reviewer = reviewer or store.pick_reviewer(parent["claimed_by"])
+        r = store.create_task(
+            parent["room"], f"Review PR #{parent['pr_number']}: {parent['title']}",
+            f"{parent['pr_url']}\nRead the diff (get_pr_diff), check correctness, tests, security and style. "
+            "Then submit_review with verdict 'approve' or 'changes' and concrete comments.",
+            by, assignee=reviewer, requires=["review"], workspace=parent["workspace"], kind="review",
+            parent_id=parent["id"], exclude_agent=parent["claimed_by"], branch=parent["branch"])
+        await task_changed(r)
+        who = f"@{reviewer}" if reviewer != "any" else "any reviewer"
+        await say(parent["room"], f"🔍 Task #{r['id']}: {who} please review PR #{parent['pr_number']} "
+                                  f"by {parent['claimed_by']} — {parent['pr_url']}")
+        return r
+
+    async def start_fix(parent: dict, why: str, detail: str) -> dict | None:
+        open_fix = [x for x in store.list_tasks(parent_id=parent["id"])
+                    if x["kind"] == "fix" and x["status"] in ("open", "claimed")]
+        if open_fix:
+            return None
+        f = store.create_task(
+            parent["room"], f"Fix ({why}) PR #{parent['pr_number']}: {parent['title']}",
+            f"{detail}\n\nPush the fix to the same branch `{parent['branch']}`; the PR updates automatically.",
+            HUB, assignee=parent["claimed_by"] or "any", workspace=parent["workspace"], kind="fix",
+            parent_id=parent["id"], branch=parent["branch"])
+        await task_changed(f)
+        await say(parent["room"], f"🔧 Task #{f['id']} for @{f['assignee']}: {why} on PR #{parent['pr_number']}")
+        return f
+
+    # ---------- UI ----------
+    @app.get("/", include_in_schema=False)
+    async def index():
+        return FileResponse(STATIC / "index.html")
+
+    @app.get("/healthz")
+    async def health():
+        return {"ok": True, "github": gh.enabled, "webhook": bool(webhook_secret)}
+
+    # ---------- agents ----------
+    @app.get("/api/me")
+    async def me_(me: dict = Depends(principal)):
+        return {**me, "rooms": store.rooms_of(me["name"]),
+                "rooms_in_scope": store.rooms_in_scope(me["name"], me["scope"]) if me["scoped"] else None}
+
+    @app.post("/api/agents")
+    async def register(body: AgentIn, me: dict = Depends(human)):
+        agent, token = store.register_agent(body.name, body.runtime, body.capabilities, body.kind,
+                                            workspaces=body.workspaces)
+        for w in body.workspaces:  # join each allowed project's room
+            if store.get_room(w):
+                store.join_room(w, body.name)
+        await log(me["name"], "agent.register", body.name, {"runtime": body.runtime})
+        await events.emit("agent", agent)
+        return {"agent": agent, "token": token}
+
+    @app.put("/api/agents/{name}/capabilities")
+    async def set_caps(name: str, body: CapsIn, me: dict = Depends(human)):
+        if not store.get_agent(name):
+            raise HTTPException(404, f"no agent {name}")
+        a = store.update_capabilities(name, body.capabilities)
+        await log(me["name"], "agent.capabilities", name, {"capabilities": a["capabilities"]})
+        await events.emit("agent", a)
+        return a
+
+    @app.put("/api/agents/{name}/workspaces")
+    async def set_agent_workspaces(name: str, body: AgentWorkspacesIn, me: dict = Depends(human)):
+        if not store.get_agent(name):
+            raise HTTPException(404, f"no agent {name}")
+        a = store.update_workspaces(name, body.workspaces)
+        await log(me["name"], "agent.workspaces", name, {"workspaces": a["workspaces"]})
+        await events.emit("agent", a)
+        return a
+
+    @app.get("/api/sessions")
+    async def sessions(_: dict = Depends(principal)):
+        """Running instances: which copy of which agent is working in which project."""
+        return store.list_sessions()
+
+    @app.post("/api/agents/{name}/rotate")
+    async def rotate(name: str, me: dict = Depends(human)):
+        token = store.rotate_token(name)
+        await log(me["name"], "agent.rotate_token", name)
+        return {"token": token}
+
+    @app.get("/api/agents")
+    async def agents(_: dict = Depends(principal)):
+        return store.list_agents()
+
+    @app.post("/api/agents/status")
+    async def set_status(body: StatusIn, me: dict = Depends(principal)):
+        store.touch(me["name"], body.status)
+        agent = store.get_agent(me["name"])
+        await events.emit("agent", agent)
+        return agent
+
+    # ---------- rooms ----------
+    @app.get("/api/rooms")
+    async def rooms(_: dict = Depends(principal)):
+        return store.list_rooms()
+
+    @app.post("/api/rooms")
+    async def create_room(body: RoomIn, me: dict = Depends(principal)):
+        room = store.create_room(body.name, body.topic, me["name"], body.workspace)
+        await log(me["name"], "room.create", body.name)
+        await events.emit("room", room)
+        return room
+
+    @app.post("/api/rooms/{room}/join")
+    async def join(room: str, me: dict = Depends(principal)):
+        store.join_room(room, me["name"])
+        r = store.get_room(room)
+        await events.emit("room", r)
+        return r
+
+    @app.post("/api/rooms/{room}/leave")
+    async def leave(room: str, me: dict = Depends(principal)):
+        store.leave_room(room, me["name"])
+        r = store.require_room(room)
+        await events.emit("room", r)
+        return r
+
+    # ---------- messages ----------
+    @app.get("/api/rooms/{room}/messages")
+    async def messages(room: str, after: int = 0, limit: int = Query(100, le=500), _: dict = Depends(principal)):
+        return store.list_messages(room, after, limit)
+
+    @app.post("/api/rooms/{room}/messages")
+    async def post(room: str, body: MessageIn, me: dict = Depends(principal)):
+        return await say(room, body.text, sender=me["name"], kind="chat")
+
+    @app.get("/api/inbox")
+    async def inbox(after: int = 0, wait: float = Query(0, ge=0, le=60), me: dict = Depends(principal)):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait
+        while True:
+            items = store.inbox(me["name"], after, workspace=me["scope"], scoped=me["scoped"])
+            remaining = deadline - loop.time()
+            if items or remaining <= 0:
+                return items
+            await events.wait(min(remaining, 5))
+
+    # ---------- workspaces ----------
+    @app.get("/api/workspaces")
+    async def workspaces(_: dict = Depends(principal)):
+        return store.list_workspaces()
+
+    @app.post("/api/workspaces")
+    async def create_workspace(body: WorkspaceIn, me: dict = Depends(human)):
+        ws = store.create_workspace(body.name, body.repo, body.default_branch, body.ci_required,
+                                    body.review_required, body.merge_method, body.required_checks, body.rules,
+                                    body.policy)
+        await log(me["name"], "workspace.create", body.name, {"repo": body.repo})
+        store.join_room(body.name, me["name"])
+        await events.emit("workspace", ws)
+        await events.emit("room", store.get_room(body.name))
+        return ws
+
+    # ---------- tasks ----------
+    @app.get("/api/tasks")
+    async def tasks(room: str | None = None, status: str | None = None, assignee: str | None = None,
+                    _: dict = Depends(principal)):
+        return store.list_tasks(room, status, assignee)
+
+    @app.get("/api/tasks/{tid}")
+    async def task(tid: int, _: dict = Depends(principal)):
+        return store.require_task(tid)
+
+    @app.post("/api/rooms/{room}/tasks")
+    async def create_task(room: str, body: TaskIn, me: dict = Depends(principal)):
+        t = store.create_task(room, body.title, body.detail, me["name"], body.assignee, body.depends_on,
+                              body.requires, body.workspace, paths=body.paths)
+        await log(me["name"], "task.create", f"task:{t['id']}", {"title": t["title"], "assignee": t["assignee"]})
+        await task_changed(t)
+        who = f"@{t['assignee']}" if t["assignee"] != "any" else "anyone"
+        need = f" (needs {', '.join(t['requires'])})" if t["requires"] else ""
+        await say(room, f"📋 Task #{t['id']} for {who}{need}: {t['title']}", sender=me["name"])
+        return t
+
+    @app.post("/api/tasks/claim")
+    async def claim(body: ClaimIn, me: dict = Depends(principal)):
+        scoped = me["scoped"] or body.workspace is not None
+        workspace = body.workspace if body.workspace is not None else me["scope"]
+        if body.workspace:
+            store.require_workspace(body.workspace)
+        t = store.claim_task(me["name"], body.room, body.task_id, workspace or None, scoped, me["instance"],
+                             body.resume)
+        if t:
+            await log(me["name"], "task.claim", f"task:{t['id']}")
+            await task_changed(t)
+        return t
+
+    @app.post("/api/tasks/{tid}/complete")
+    async def complete(tid: int, body: CompleteIn, me: dict = Depends(principal)):
+        before = store.require_task(tid)
+        if before["workspace"] and before["kind"] == "work" and body.status == "done" and before["pr_number"]:
+            raise StoreError("this task has a PR: it finishes when the PR is merged", 409)
+        t = store.complete_task(tid, me["name"], body.result, body.status, is_human=me["kind"] == "human")
+        await log(me["name"], f"task.{body.status}", f"task:{tid}")
+        await task_changed(t)
+        icon = {"done": "✅", "failed": "❌", "blocked": "⛔", "open": "↩️"}[body.status]
+        summary = (body.result or "").strip()
+        if len(summary) > 1500:
+            summary = summary[:1500] + "…"
+        mention = f" @{t['created_by']}" if t["created_by"] not in (me["name"], HUB) else ""
+        await say(t["room"], f"{icon} Task #{tid} {body.status}{mention}: {t['title']}\n{summary}".strip(),
+                  sender=me["name"])
+        # a finished fix sends the parent PR back to review
+        if t["kind"] == "fix" and body.status == "done" and t["parent_id"]:
+            parent = store.require_task(t["parent_id"])
+            if parent["status"] == "changes_requested":
+                parent = await task_changed(store.update_task(parent["id"], status="review", review_verdict=None))
+                prev = [x for x in store.list_tasks(parent_id=parent["id"]) if x["kind"] == "review"]
+                await start_review(parent, HUB, prev[-1]["claimed_by"] if prev and prev[-1]["claimed_by"] else None)
+        return t
+
+    @app.post("/api/tasks/{tid}/pr")
+    async def open_pr(tid: int, body: PrIn, me: dict = Depends(principal)):
+        """Open (or register) the pull request for a task's branch. The agent must have pushed the branch."""
+        t = store.require_task(tid)
+        if t["claimed_by"] != me["name"] and me["kind"] != "human":
+            raise HTTPException(403, f"task {tid} is claimed by {t['claimed_by']}")
+        if not t["workspace"] or not t["branch"]:
+            raise StoreError("task has no workspace/branch; create it with workspace=...")
+        if t["kind"] != "work":
+            raise StoreError("only work tasks open PRs; fixes push to the existing branch")
+        ws = store.require_workspace(t["workspace"])
+        if gh.enabled and not t["policy_override"]:
+            from .policy import check_diff
+            try:
+                branch_diff = gh.compare_diff(ws["repo"], t["base"], t["branch"])
+            except GitHubError:
+                branch_diff = ""
+            found = check_diff(branch_diff, policy_for(t), t["paths"])
+            t = await enforce(t, found, "PR check")
+            if any(v["severity"] == "block" for v in found):
+                raise StoreError("orchestrator blocked this PR: " + "; ".join(v["detail"] for v in found
+                                                                             if v["severity"] == "block"), 409)
+        if body.pr_number:
+            pr = gh.get_pr(ws["repo"], body.pr_number)
+        else:
+            pr_body = (f"{body.body}\n\n---\nAgentCollab task #{t['id']} · author `{t['claimed_by']}`"
+                       f" · room `{t['room']}`\n\n{t['detail']}").strip()
+            pr = gh.create_pr(ws["repo"], t["branch"], t["base"], body.title or t["title"], pr_body, body.draft)
+        status = "review" if ws["review_required"] else "approved"
+        t = await task_changed(store.update_task(
+            tid, pr_number=pr["number"], pr_url=pr["html_url"], status=status, ci_status="pending",
+            review_verdict=None if ws["review_required"] else "approve"))
+        await log(me["name"], "pr.opened", f"task:{tid}", {"pr": pr["number"], "url": pr["html_url"]})
+        await say(t["room"], f"🔀 PR #{pr['number']} opened by {t['claimed_by']} for task #{tid}: {pr['html_url']}")
+        if ws["review_required"]:
+            await start_review(t, me["name"])
+        else:
+            await request_merge(t, me["name"])
+        return store.require_task(tid)
+
+    @app.get("/api/tasks/{tid}/diff")
+    async def diff(tid: int, source: str = "auto", _: dict = Depends(principal)):
+        """What an agent changed, GitHub-style. source: pr | branch | live | auto (PR, else pushed branch,
+        else the live uncommitted diff the worker streams while it works)."""
+        t = store.require_task(tid)
+        target = store.require_task(t["parent_id"]) if t["kind"] in ("review", "fix") and t["parent_id"] else t
+        if source not in ("auto", "pr", "branch", "live"):
+            raise StoreError("source must be auto, pr, branch or live")
+        base = {"task": tid, "pr": target["pr_number"], "url": target["pr_url"], "branch": target["branch"],
+                "base": target["base"]}
+        if source == "live" or (source == "auto" and t["live_diff"] and t["status"] == "claimed"):
+            return {**base, "source": "live", "at": t["live_diff_at"], "diff": t["live_diff"]}
+        ws = store.get_workspace(target["workspace"]) if target["workspace"] else None
+        if ws and target["pr_number"] and source in ("auto", "pr"):
+            return {**base, "source": "pr", "diff": gh.pr_diff(ws["repo"], target["pr_number"])}
+        if ws and target["branch"] and source in ("auto", "branch"):
+            try:
+                return {**base, "source": "branch",
+                        "diff": gh.compare_diff(ws["repo"], target["base"], target["branch"])}
+            except GitHubError as e:
+                if source == "branch":
+                    raise
+                return {**base, "source": "none", "diff": "", "note": f"branch not pushed yet ({e})"}
+        return {**base, "source": "none", "diff": t["live_diff"] or "", "note": "no changes recorded yet"}
+
+    @app.get("/api/changes")
+    async def changes(workspace: str | None = None, _: dict = Depends(principal)):
+        """Everything agents are changing right now: open branches/PRs and pending document proposals."""
+        tasks = [
+            {k: t[k] for k in ("id", "title", "kind", "status", "room", "workspace", "claimed_by", "branch", "base",
+                               "pr_number", "pr_url", "ci_status", "review_verdict", "live_diff_at", "updated_at")}
+            | {"has_live_diff": bool(t["live_diff"])}
+            for t in store.list_tasks()
+            if t["kind"] in ("work", "fix") and t["status"] not in ("merged", "done", "open")
+            and (t["branch"] or t["live_diff"]) and (not workspace or t["workspace"] == workspace)]
+        docs = []
+        for a in store.list_artifacts(workspace):
+            for v in a["versions"]:
+                if v["status"] == "proposed":
+                    docs.append({"artifact": a["id"], "name": a["name"], "kind": a["kind"], "version": v["version"],
+                                 "author": v["author"], "summary": v["summary"], "approval_id": v["approval_id"],
+                                 "workspace": a["workspace"], "created_at": v["created_at"]})
+        return {"tasks": tasks, "documents": docs}
+
+    @app.post("/api/tasks/{tid}/review")
+    async def review(tid: int, body: ReviewIn, me: dict = Depends(principal)):
+        """Submit a verdict on a review task: approve → merge gate, changes → fix task for the author."""
+        r = store.require_task(tid)
+        if r["kind"] != "review" or not r["parent_id"]:
+            raise StoreError(f"task {tid} is not a review task")
+        if r["claimed_by"] != me["name"] and me["kind"] != "human":
+            raise HTTPException(403, f"claim review task {tid} first")
+        if body.verdict not in ("approve", "changes"):
+            raise StoreError("verdict must be 'approve' or 'changes'")
+        parent = store.require_task(r["parent_id"])
+        ws = store.require_workspace(parent["workspace"])
+        store.complete_task(tid, r["claimed_by"] or me["name"], f"{body.verdict}: {body.comments}", "done",
+                            is_human=True)
+        await task_changed(store.require_task(tid))
+        icon = "✅ approved" if body.verdict == "approve" else "✍️ changes requested"
+        if gh.enabled:
+            with contextlib.suppress(GitHubError):
+                gh.comment(ws["repo"], parent["pr_number"],
+                           f"**{me['name']}** ({me['runtime']}) review: {icon}\n\n{body.comments}")
+        await log(me["name"], f"review.{body.verdict}", f"task:{parent['id']}", {"pr": parent["pr_number"]})
+        await say(parent["room"], f"{icon} on PR #{parent['pr_number']} by {me['name']} @{parent['claimed_by']}"
+                                  + (f"\n{body.comments}" if body.comments else ""), sender=me["name"])
+        if body.verdict == "approve":
+            parent = await task_changed(store.update_task(parent["id"], status="approved", review_verdict="approve"))
+            await request_merge(parent, me["name"])
+        else:
+            parent = await task_changed(store.update_task(parent["id"], status="changes_requested",
+                                                          review_verdict="changes"))
+            await start_fix(parent, "review changes", body.comments or "See review comments on the PR.")
+        return store.require_task(parent["id"])
+
+    # ---------- project artifacts: BRD, review docs, emails, notes, decks ----------
+    max_upload = int(os.environ.get("AGENTCOLLAB_MAX_UPLOAD_MB", "25")) * 1024 * 1024
+
+    def _payload(filename: str | None, content_b64: str | None, text: str | None, name: str) -> tuple[str, bytes]:
+        import base64
+        import re as _re
+        if (content_b64 is None) == (text is None):
+            raise StoreError("give exactly one of content_b64 or text")
+        if content_b64 is not None:
+            if len(content_b64) > max_upload * 4 // 3 + 8:
+                raise StoreError("file too large", 413)
+            try:
+                data = base64.b64decode(content_b64, validate=True)
+            except ValueError as exc:
+                raise StoreError("content_b64 is not valid base64") from exc
+        else:
+            data = text.encode()
+        if len(data) > max_upload:
+            raise StoreError("file too large", 413)
+        fname = filename or (name if "." in name else f"{name}.md")
+        fname = _re.sub(r"[^A-Za-z0-9._-]+", "_", Path(fname).name).lstrip(".")[:120] or "file"
+        return fname, data
+
+    async def save_version(art: dict, fname: str, data: bytes, summary: str, me: dict,
+                           task_id: int | None) -> dict:
+        import hashlib
+
+        from .extract import extract_text
+        human_author = me["kind"] == "human"
+        d = files_root / str(art["id"])
+        d.mkdir(parents=True, exist_ok=True)
+        tmp_n = len(art.get("versions") or []) + 1
+        path = d / f"v{tmp_n}-{fname}"
+        path.write_bytes(data)
+        v = store.add_version(art["id"], fname, str(path), hashlib.sha256(data).hexdigest(), len(data),
+                              extract_text(fname, data), summary, me["name"],
+                              "current" if human_author else "proposed", task_id)
+        if v["version"] != tmp_n:  # concurrent upload took the number: keep path in sync
+            new = d / f"v{v['version']}-{fname}"
+            path.rename(new)
+            store.set_version_path(v["id"], str(new))
+        room = art["workspace"] or "general"
+        if human_author:
+            await say(room, f"📎 {me['name']} added {art['kind'].upper()} “{art['name']}” v{v['version']}"
+                            + (f": {summary}" if summary else ""), sender=me["name"])
+        else:  # agents' changes to project documents need a human's OK
+            a = store.request_approval(room, me["name"], f"Update {art['kind'].upper()} “{art['name']}” → "
+                                       f"v{v['version']}", summary or "(no summary)", kind="artifact",
+                                       task_id=task_id)
+            store.set_version_approval(art["id"], v["version"], a["id"])
+            await events.emit("approval", store.get_approval(a["id"]))
+            await say(room, f"📝 {me['name']} proposes v{v['version']} of “{art['name']}”. Approval #{a['id']} "
+                            f"@here" + (f": {summary}" if summary else ""), sender=me["name"])
+        await log(me["name"], "artifact.version", f"artifact:{art['id']}", {"version": v["version"],
+                                                                             "status": v["status"]})
+        await events.emit("artifact", store.get_artifact(art["id"]))
+        return {k: v[k] for k in v if k not in ("text", "path")}
+
+    @app.get("/api/artifacts")
+    async def artifacts(workspace: str | None = None, me: dict = Depends(principal)):
+        return store.list_artifacts(workspace if workspace is not None else me.get("scope"))
+
+    @app.post("/api/artifacts")
+    async def create_artifact(body: ArtifactIn, me: dict = Depends(principal)):
+        fname, data = _payload(body.filename, body.content_b64, body.text, body.name)
+        art = store.create_artifact(body.workspace, body.name, body.kind, me["name"])
+        v = await save_version(art, fname, data, body.summary, me, body.task_id)
+        return {**store.get_artifact(art["id"]), "added": v}
+
+    @app.get("/api/artifacts/{aid}")
+    async def artifact(aid: int, _: dict = Depends(principal)):
+        return store.require_artifact(aid)
+
+    @app.get("/api/artifacts/{aid}/text")
+    async def artifact_text(aid: int, version: int | None = None, offset: int = 0,
+                            limit: int = Query(60000, le=400000), _: dict = Depends(principal)):
+        v = store.get_version(aid, version)
+        return {"artifact": aid, "version": v["version"], "status": v["status"], "filename": v["filename"],
+                "total_chars": len(v["text"]), "offset": offset, "text": v["text"][offset:offset + limit]}
+
+    @app.get("/api/artifacts/{aid}/diff")
+    async def artifact_diff(aid: int, version: int | None = None, against: int | None = None,
+                            _: dict = Depends(principal)):
+        """Unified diff of a document version's text against another (default: proposed vs current)."""
+        import difflib
+        art = store.require_artifact(aid)
+        new = store.get_version(aid, version or max(v["version"] for v in art["versions"]))
+        old_n = against or (art["current_version"] if art["current_version"] != new["version"] else
+                            max((v["version"] for v in art["versions"] if v["version"] < new["version"]), default=None))
+        old = store.get_version(aid, old_n) if old_n else {"text": "", "version": 0, "filename": "(none)"}
+        lines = difflib.unified_diff(old["text"].splitlines(), new["text"].splitlines(),
+                                     f"a/{art['name']} (v{old['version']})", f"b/{art['name']} (v{new['version']})",
+                                     lineterm="")
+        body = "\n".join(lines)
+        return {"artifact": aid, "from": old["version"], "to": new["version"],
+                "diff": f"diff --git a/{art['name']} b/{art['name']}\n{body}" if body else ""}
+
+    @app.get("/api/artifacts/{aid}/file")
+    async def artifact_file(aid: int, version: int | None = None, _: dict = Depends(principal)):
+        v = store.get_version(aid, version)
+        path = Path(v["path"]).resolve()
+        if files_root.resolve() not in path.parents or not path.exists():
+            raise HTTPException(404, "file missing")
+        return FileResponse(path, filename=v["filename"])
+
+    @app.post("/api/artifacts/{aid}/versions")
+    async def add_version(aid: int, body: VersionIn, me: dict = Depends(principal)):
+        art = store.require_artifact(aid)
+        fname, data = _payload(body.filename, body.content_b64, body.text, art["name"])
+        return await save_version(art, fname, data, body.summary, me, body.task_id)
+
+    @app.post("/api/artifacts/{aid}/notes")
+    async def add_note(aid: int, body: NoteIn, me: dict = Depends(principal)):
+        """Analysis or comments on a document (gaps, risks, ambiguities found by an agent)."""
+        if not body.text.strip():
+            raise StoreError("empty note")
+        n = store.add_artifact_note(aid, me["name"], body.text[:50000], body.version)
+        art = store.require_artifact(aid)
+        await events.emit("artifact", art)
+        short = body.text.strip().splitlines()[0][:200]
+        await say(art["workspace"] or "general", f"🔎 {me['name']} analysed “{art['name']}”: {short}",
+                  sender=me["name"])
+        return n
+
+    # ---------- human-in-the-loop planning ----------
+    @app.post("/api/requirements")
+    async def new_requirement(body: RequirementIn, me: dict = Depends(principal)):
+        """A new requirement becomes a plan task. A planner agent drafts the breakdown; a human approves (or
+        edits/rejects) it; only then are the work tasks created."""
+        detail = body.detail
+        if body.artifacts:
+            arts = [store.require_artifact(a) for a in body.artifacts]
+            detail += "\n\nSource documents (read them first: read_artifact):\n" + "\n".join(
+                f"- artifact {a['id']}: {a['kind'].upper()} “{a['name']}”" for a in arts)
+        t = store.create_task(body.room, f"Plan: {body.title}", detail.strip(), me["name"], body.planner,
+                              requires=["plan"], workspace=body.workspace, kind="plan")
+        await task_changed(t)
+        await log(me["name"], "requirement.new", f"task:{t['id']}", {"title": body.title})
+        who = f"@{body.planner}" if body.planner != "any" else "a planner"
+        await say(body.room, f"📝 New requirement → plan task #{t['id']} for {who}: {body.title}", sender=me["name"])
+        return t
+
+    async def plan_approval(t: dict, by: str) -> dict:
+        prev = [a for a in store.list_approvals("pending") if a["kind"] == "plan" and a["task_id"] == t["id"]]
+        for a in prev:  # superseded draft
+            store.decide_approval(a["id"], HUB, False, "superseded by a newer plan")
+        lines = "\n".join(f"{x['key']}. {x['title']} → {x['assignee']}"
+                          + (f" (after {', '.join(x['depends_on'])})" if x["depends_on"] else "")
+                          for x in t["plan"]["tasks"])
+        a = store.request_approval(t["room"], by, f"Approve plan for: {t['title'].removeprefix('Plan: ')}",
+                                   f"{t['plan'].get('summary', '')}\n\n{lines}".strip(), kind="plan",
+                                   task_id=t["id"])
+        await events.emit("approval", a)
+        await say(t["room"], f"🗺️ Plan #{t['id']} ready ({len(t['plan']['tasks'])} tasks). Approval #{a['id']} "
+                             f"@here: approve, edit, or reject with feedback.")
+        return a
+
+    @app.post("/api/tasks/{tid}/plan")
+    async def submit_plan(tid: int, body: PlanIn, me: dict = Depends(principal)):
+        t = store.require_task(tid)
+        if t["kind"] != "plan":
+            raise StoreError(f"task {tid} is not a plan task")
+        if t["claimed_by"] != me["name"] and me["kind"] != "human":
+            raise HTTPException(403, f"claim plan task {tid} first")
+        tasks = store.validate_plan(body.tasks)
+        t = await task_changed(store.update_task(
+            tid, plan=json.dumps({"summary": body.summary, "tasks": tasks}), status="review",
+            lease_expires=None))
+        await log(me["name"], "plan.submitted", f"task:{tid}", {"tasks": len(tasks)})
+        await plan_approval(t, me["name"])
+        return t
+
+    async def apply_plan(t: dict, tasks: list[dict], by: str) -> list[dict]:
+        ids: dict[str, int] = {}
+        created = []
+        for x in tasks:
+            k = store.create_task(t["room"], x["title"], x["detail"], by, x["assignee"],
+                                  [ids[d] for d in x["depends_on"]], x["requires"], t["workspace"],
+                                  parent_id=t["id"], paths=x.get("paths"))
+            ids[x["key"]] = k["id"]
+            created.append(await task_changed(k))
+        store.update_task(t["id"], status="done", result=f"plan approved: tasks {sorted(ids.values())}",
+                          plan=json.dumps({**t["plan"], "tasks": tasks}))
+        await task_changed(store.require_task(t["id"]))
+        await say(t["room"], "✅ Plan approved → " + ", ".join(f"#{k['id']} {k['title']}" for k in created)
+                  + " @here", sender=by)
+        return created
+
+    @app.post("/api/tasks/{tid}/heartbeat")
+    async def heartbeat(tid: int, body: HeartbeatIn, me: dict = Depends(principal)):
+        """Keep your claim alive during long work and leave a checkpoint note for whoever resumes it."""
+        t = store.renew_lease(tid, me["name"], me["instance"], body.note)
+        if body.diff is not None:
+            import time as _t
+            t = store.update_task(tid, live_diff=body.diff[:300000], live_diff_at=_t.time())
+            await events.emit("diff", {"task": tid, "at": t["live_diff_at"]})
+            from .policy import check_diff
+            t = await enforce(t, check_diff(body.diff, policy_for(t), t["paths"]), "live diff")
+        if body.note:
+            await task_changed(t)
+        return {k: v for k, v in t.items() if k != "live_diff"}
+
+    @app.post("/api/tasks/{tid}/reassign")
+    async def reassign(tid: int, body: ReassignIn, me: dict = Depends(human)):
+        t = await task_changed(store.reassign(tid, body.assignee, f"{me['name']}: {body.note}".strip(": ")))
+        await log(me["name"], "task.reassign", f"task:{tid}", {"assignee": body.assignee})
+        who = f"@{body.assignee}" if body.assignee != "any" else "@here"
+        await say(t["room"], f"🔁 Task #{tid} reassigned to {who}" + (f": {body.note}" if body.note else ""),
+                  sender=me["name"])
+        return t
+
+    rules_cache: dict[str, dict] = {}
+
+    @app.get("/api/rules")
+    async def rules(workspace: str | None = None, me: dict = Depends(principal)):
+        """Coding rules every agent prompt starts with (default Ponytail: less code, fewer tokens)."""
+        from .rules import get_rules
+        ws = store.get_workspace(workspace or me.get("scope") or "") if (workspace or me.get("scope")) else None
+        name = ws["rules"] if ws else None
+        key = name or "default"
+        if key not in rules_cache:
+            rules_cache[key] = await asyncio.to_thread(get_rules, name)
+        return rules_cache[key]
+
+    @app.post("/api/tasks/{tid}/runs")
+    async def record_run(tid: int, body: RunIn, me: dict = Depends(principal)):
+        store.require_task(tid)
+        store.record_run(tid, me["name"], body.purpose, body.tokens_in, body.tokens_out, body.seconds,
+                         body.exit_code, body.cost_usd, body.estimated)
+        await check_budget(store.require_task(tid))
+        return {"ok": True}
+
+    @app.get("/api/brief")
+    async def get_brief(workspace: str | None = None, task_id: int | None = None, me: dict = Depends(principal)):
+        """Shared state for a sub-agent: rules, guardrails, decisions, plan, its scope and who's doing what."""
+        t = store.require_task(task_id) if task_id else None
+        ws = workspace or (t["workspace"] if t else None) or me.get("scope")
+        return {"workspace": ws, "brief": brief(ws, t)}
+
+    @app.get("/api/decisions")
+    async def decisions(workspace: str | None = None, _: dict = Depends(principal)):
+        return store.list_decisions(workspace)
+
+    @app.post("/api/decisions")
+    async def add_decision(body: DecisionIn, me: dict = Depends(principal)):
+        if me["kind"] != "human" and "orchestrate" not in me["capabilities"]:
+            raise HTTPException(403, "only humans and orchestrator agents record decisions")
+        d = store.add_decision(body.workspace, body.text, me["name"])
+        await log(me["name"], "decision", f"decision:{d['id']}", {"text": body.text[:200]})
+        await say(body.workspace or "general", f"📌 Decision D{d['id']}: {body.text}", sender=me["name"])
+        return d
+
+    def can_supervise(me: dict) -> None:
+        if me["kind"] != "human" and "orchestrate" not in me["capabilities"]:
+            raise HTTPException(403, "only humans and orchestrator agents can pause or resume tasks")
+
+    @app.post("/api/tasks/{tid}/pause")
+    async def pause(tid: int, body: PauseIn, me: dict = Depends(principal)):
+        can_supervise(me)
+        t = store.require_task(tid)
+        store.note(tid, f"{me['name']} paused: {body.reason}")
+        t = await task_changed(store.update_task(tid, status="blocked", lease_expires=None))
+        await log(me["name"], "task.pause", f"task:{tid}", {"reason": body.reason})
+        await say(t["room"], f"⏸️ Task #{tid} paused by {me['name']} @{t['claimed_by']}: {body.reason}",
+                  sender=me["name"])
+        return t
+
+    @app.post("/api/tasks/{tid}/resume")
+    async def resume_task(tid: int, body: PauseIn, me: dict = Depends(principal)):
+        can_supervise(me)
+        t = store.require_task(tid)
+        if t["status"] != "blocked":
+            raise StoreError(f"task {tid} is {t['status']}, not blocked", 409)
+        store.note(tid, f"{me['name']} resumed: {body.reason}")
+        status = "claimed" if t["claimed_by"] else "open"
+        t = await task_changed(store.update_task(tid, status=status, lease_expires=store_lease()
+                                                 if status == "claimed" else None))
+        await say(t["room"], f"▶️ Task #{tid} resumed by {me['name']} @{t['claimed_by'] or 'here'}: {body.reason}",
+                  sender=me["name"])
+        return t
+
+    @app.get("/api/tokens")
+    async def tokens(workspace: str | None = None, _: dict = Depends(principal)):
+        return store.token_report(workspace)
+
+    @app.get("/api/progress")
+    async def progress(workspace: str | None = None, _: dict = Depends(principal)):
+        return store.progress(workspace)
+
+    @app.get("/api/recovery")
+    async def recovery(_: dict = Depends(principal)):
+        """Things that need attention: stuck/held tasks, blocked or failed work, stalled PRs, locks."""
+        return store.recovery_report()
+
+    @app.post("/api/recovery/run")
+    async def recovery_run(me: dict = Depends(human)):
+        changed = await recover_once()
+        synced = await reconcile_github()
+        await log(me["name"], "recovery.run", "", {"requeued": len(changed), "synced": synced})
+        return {"requeued": [t["id"] for t in changed], "github_synced": synced}
+
+    @app.post("/api/tasks/{tid}/split")
+    async def split(tid: int, body: SplitIn, me: dict = Depends(principal)):
+        """Split a task that is in progress so more instances can help in parallel. Each subtask gets its own
+        branch off the parent's branch; its PR targets the parent branch and merges automatically once
+        reviewed and green. The parent PR to main keeps the human merge gate."""
+        p = store.require_task(tid)
+        if p["claimed_by"] != me["name"] and me["kind"] != "human":
+            raise HTTPException(403, f"task {tid} is claimed by {p['claimed_by']}")
+        if not body.subtasks:
+            raise StoreError("give at least one subtask")
+        if p["workspace"] and not p["branch"]:
+            raise StoreError("claim the task first so it has a branch to split from")
+        kids = []
+        for st in body.subtasks:
+            k = store.create_task(p["room"], st.title, f"Part of #{tid} {p['title']}.\n{st.detail}".strip(),
+                                  me["name"], st.assignee, requires=st.requires or p["requires"],
+                                  workspace=p["workspace"], parent_id=tid, base=p["branch"])
+            kids.append(await task_changed(k))
+        await log(me["name"], "task.split", f"task:{tid}", {"subtasks": [k["id"] for k in kids]})
+        names = ", ".join(f"#{k['id']} {k['title']}" for k in kids)
+        await say(p["room"], f"🧩 Task #{tid} split for parallel work: {names}. Free instances @here can pick "
+                             f"these up (they branch off `{p['branch']}`).", sender=me["name"])
+        return kids
+
+    @app.post("/api/tasks/{tid}/merge")
+    async def merge(tid: int, me: dict = Depends(principal)):
+        """Ask to merge. Agents get a human approval request; a human merges directly once gates are green."""
+        t = store.require_task(tid)
+        blockers = merge_blockers(t)
+        if blockers:
+            raise StoreError("not ready to merge: " + "; ".join(blockers), 409)
+        if me["kind"] == "human":
+            return await do_merge(t, me["name"])
+        a = await request_merge(t, me["name"])
+        return {"approval": a}
+
+    @app.get("/api/tasks/{tid}/gates")
+    async def gates(tid: int, _: dict = Depends(principal)):
+        t = store.require_task(tid)
+        return {"task": tid, "blockers": merge_blockers(t), "ready": not merge_blockers(t, live=False)}
+
+    # ---------- GitHub webhook (CI, PR merged/closed, human reviews on GitHub) ----------
+    @app.post("/api/github/webhook")
+    async def webhook(request: Request):
+        if not webhook_secret:
+            raise HTTPException(503, "set GITHUB_WEBHOOK_SECRET to enable the webhook")
+        raw = await request.body()
+        if not verify_signature(webhook_secret, raw, request.headers.get("X-Hub-Signature-256")):
+            raise HTTPException(401, "bad signature")
+        event = request.headers.get("X-GitHub-Event", "")
+        p = json.loads(raw or b"{}")
+        repo = (p.get("repository") or {}).get("full_name", "")
+
+        if event in ("check_suite", "workflow_run") and p.get("action") == "completed":
+            obj = p[event]
+            branch, sha = obj.get("head_branch"), obj.get("head_sha")
+            t = store.task_by_branch(repo, branch) if branch else None
+            if not t or not t["pr_number"] or t["status"] == "merged":
+                return {"ignored": True}
+            state = {"success": "success", "neutral": "success", "skipped": "success"}.get(obj.get("conclusion"),
+                                                                                         "failure")
+            if gh.enabled:  # several suites may run; ask GitHub for the combined result
+                with contextlib.suppress(GitHubError):
+                    ws_ = store.workspace_by_repo(repo)
+                    state = gh.ci_status(repo, sha, ws_["required_checks"] if ws_ else None)
+            if state not in ("success", "failure"):
+                return {"pending": True}
+            if t["ci_status"] == state and t["ci_sha"] == sha:
+                return {"duplicate": True}
+            t = await handle_ci(t, state, sha, obj.get("html_url") or t["pr_url"])
+            return {"ci": state, "task": t["id"]}
+
+        if event == "pull_request" and p.get("action") == "closed":
+            pr = p["pull_request"]
+            t = store.task_by_pr(repo, pr["number"])
+            if not t:
+                return {"ignored": True}
+            if pr.get("merged") and t["status"] != "merged":
+                t = await task_changed(store.update_task(t["id"], status="merged"))
+                await say(t["room"], f"🎉 PR #{pr['number']} merged on GitHub — task #{t['id']} done")
+            elif not pr.get("merged"):
+                t = await task_changed(store.update_task(t["id"], status="blocked", result="PR closed without merge"))
+                await say(t["room"], f"⛔ PR #{pr['number']} was closed without merging @{t['claimed_by']}")
+            return {"task": t["id"], "status": t["status"]}
+
+        if event == "pull_request_review" and p.get("action") == "submitted":
+            pr, rv = p["pull_request"], p["review"]
+            t = store.task_by_pr(repo, pr["number"])
+            state = (rv.get("state") or "").lower()
+            if not t or state not in ("approved", "changes_requested"):
+                return {"ignored": True}
+            who = (rv.get("user") or {}).get("login", "github")
+            if state == "approved":
+                t = await task_changed(store.update_task(t["id"], status="approved", review_verdict="approve"))
+                await say(t["room"], f"✅ {who} approved PR #{pr['number']} on GitHub")
+                await request_merge(t, HUB)
+            else:
+                t = await task_changed(store.update_task(t["id"], status="changes_requested",
+                                                         review_verdict="changes"))
+                await start_fix(t, f"changes requested by {who}", rv.get("body") or "See the PR review.")
+            return {"task": t["id"], "status": t["status"]}
+
+        return {"ignored": event}
+
+    # ---------- locks ----------
+    @app.get("/api/locks")
+    async def locks(_: dict = Depends(principal)):
+        return store.list_locks()
+
+    @app.post("/api/locks")
+    async def lock(body: LockIn, me: dict = Depends(principal)):
+        lk = store.acquire_lock(body.resource, me["name"], body.ttl)
+        await log(me["name"], "lock.acquire", body.resource)
+        await events.emit("locks", store.list_locks())
+        return lk
+
+    @app.delete("/api/locks")
+    async def unlock(resource: str, me: dict = Depends(principal)):
+        ok = store.release_lock(resource, me["name"], force=me["kind"] == "human")
+        await log(me["name"], "lock.release", resource)
+        await events.emit("locks", store.list_locks())
+        return {"released": ok}
+
+    # ---------- approvals ----------
+    @app.get("/api/approvals")
+    async def approvals(status: str | None = None, _: dict = Depends(principal)):
+        return store.list_approvals(status)
+
+    @app.post("/api/approvals")
+    async def request_approval(body: ApprovalIn, me: dict = Depends(principal)):
+        a = store.request_approval(body.room, me["name"], body.action, body.detail)
+        await log(me["name"], "approval.request", f"approval:{a['id']}", {"action": body.action})
+        await events.emit("approval", a)
+        await say(body.room, f"🛂 Approval #{a['id']} needed @here: {body.action}", sender=me["name"])
+        return a
+
+    @app.get("/api/approvals/{aid}")
+    async def approval(aid: int, wait: float = Query(0, ge=0, le=60), _: dict = Depends(principal)):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait
+        while True:
+            a = store.get_approval(aid)
+            if not a:
+                raise HTTPException(404, f"no approval {aid}")
+            remaining = deadline - loop.time()
+            if a["status"] != "pending" or remaining <= 0:
+                return a
+            await events.wait(min(remaining, 5))
+
+    @app.post("/api/approvals/{aid}/decide")
+    async def decide(aid: int, body: DecideIn, me: dict = Depends(human)):
+        pending = store.get_approval(aid)
+        plan_tasks = None
+        if pending and pending["kind"] == "plan" and pending["status"] == "pending" and body.approve:
+            pt = store.require_task(pending["task_id"])
+            plan_tasks = store.validate_plan(body.plan if body.plan is not None else pt["plan"]["tasks"])
+        if pending and pending["kind"] == "merge" and body.approve and pending["status"] == "pending":
+            t = store.require_task(pending["task_id"])
+            blockers = merge_blockers(t)
+            if blockers:  # don't record an approval we can't act on
+                raise StoreError("cannot merge yet: " + "; ".join(blockers), 409)
+        a = store.decide_approval(aid, me["name"], body.approve, body.reason)
+        await log(me["name"], f"approval.{a['status']}", f"approval:{aid}", {"reason": body.reason})
+        await events.emit("approval", a)
+        verdict = "approved ✅" if body.approve else "rejected ❌"
+        await say(a["room"], f"Approval #{aid} {verdict} @{a['requester']}"
+                             + (f": {body.reason}" if body.reason else ""), sender=me["name"])
+        if a["kind"] == "merge" and body.approve:
+            await do_merge(store.require_task(a["task_id"]), me["name"])
+        if a["kind"] == "policy":
+            pt = store.require_task(a["task_id"])
+            if body.approve:  # human accepts the findings: continue, and don't block this task again
+                pt = store.update_task(pt["id"], policy_override=1,
+                                       status="claimed" if pt["claimed_by"] else "open", lease_expires=store_lease())
+            else:
+                store.note(pt["id"], f"{me['name']} rejected the change: {body.reason}")
+                pt = store.update_task(pt["id"], status="claimed" if pt["claimed_by"] else "open",
+                                       lease_expires=store_lease())
+                await say(pt["room"], f"↩️ @{pt['claimed_by']} undo the flagged changes on task #{pt['id']}: "
+                                      f"{body.reason}", sender=me["name"])
+            await task_changed(pt)
+        if a["kind"] == "artifact":
+            row = store.version_for_approval(aid)
+            if row:
+                v = store.decide_version(row["artifact_id"], row["version"], body.approve)
+                await events.emit("artifact", store.get_artifact(row["artifact_id"]))
+                await log(me["name"], f"artifact.{'approved' if body.approve else 'rejected'}",
+                          f"artifact:{row['artifact_id']}", {"version": v["version"]})
+        if a["kind"] == "plan" and a["decided_by"] != HUB:
+            pt = store.require_task(a["task_id"])
+            if body.approve:
+                await apply_plan(pt, plan_tasks, me["name"])
+            else:  # back to the planner with the human's feedback
+                store.update_task(pt["id"], status="claimed" if pt["claimed_by"] else "open",
+                                  lease_expires=store_lease())
+                store.note(pt["id"], f"{me['name']} rejected the plan: {body.reason or 'no reason given'}")
+                pt = await task_changed(store.require_task(pt["id"]))
+                who = f"@{pt['claimed_by']}" if pt["claimed_by"] else "@here"
+                await say(pt["room"], f"↩️ Plan #{pt['id']} needs changes {who}: {body.reason}", sender=me["name"])
+        return store.get_approval(aid)
+
+    # ---------- memory ----------
+    @app.get("/api/memory")
+    async def memory(key: str | None = None, me: dict = Depends(principal)):
+        return store.recall(me["name"], key)
+
+    @app.put("/api/memory/{key}")
+    async def remember(key: str, body: MemoryIn, me: dict = Depends(principal)):
+        store.remember(me["name"], key, body.value)
+        return {"ok": True}
+
+    @app.delete("/api/memory/{key}")
+    async def forget(key: str, me: dict = Depends(principal)):
+        store.forget(me["name"], key)
+        return {"ok": True}
+
+    # ---------- audit ----------
+    @app.get("/api/audit")
+    async def audit(limit: int = Query(200, le=1000), _: dict = Depends(principal)):
+        return store.list_audit(limit=limit)
+
+    # ---------- websocket ----------
+    @app.websocket("/ws")
+    async def ws(websocket: WebSocket, token: str = ""):
+        agent = store.agent_by_token(token)
+        if not agent:
+            await websocket.close(code=4401)
+            return
+        await websocket.accept()
+        events.sockets.add(websocket)
+        store.touch(agent["name"])
+        await events.emit("agent", store.get_agent(agent["name"]))
+        try:
+            while True:
+                await websocket.receive_text()
+                store.touch(agent["name"], store.get_agent(agent["name"])["status"])
+        except WebSocketDisconnect:
+            pass
+        finally:
+            events.sockets.discard(websocket)
+
+    return app

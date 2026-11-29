@@ -1,0 +1,40 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+    strategy:
+      matrix:
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -e ".[dev]" ruff pylint bandit pip-audit pytest-cov
+      - name: lint (ruff)
+        run: ruff check agentcollab tests
+      - name: pylint
+        run: pylint agentcollab --fail-under=9.5
+      - name: bandit (security)
+        run: bandit -c pyproject.toml -r agentcollab -ll
+      - name: pip-audit (vulnerable dependencies)
+        run: pip-audit --skip-editable
+      - name: tests + coverage
+        run: pytest -q --cov=agentcollab --cov-report=xml --cov-fail-under=75
+      - name: SonarQube scan
+        if: matrix.python == '3.13' && env.SONAR_TOKEN != ''
+        uses: SonarSource/sonarqube-scan-action@v5
+        env:
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}

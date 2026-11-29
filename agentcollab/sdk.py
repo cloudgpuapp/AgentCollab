@@ -1,0 +1,311 @@
+"""Small synchronous Python client for the hub. Used by the MCP bridge, the worker and your own agents.
+
+    from agentcollab.sdk import Client
+    c = Client("http://localhost:8765", token="ac_...")
+    c.say("general", "@qwen can you take the parser?")
+"""
+
+from __future__ import annotations
+
+import os
+import socket
+import uuid
+from typing import Any
+
+import httpx
+
+
+class HubError(Exception):
+    pass
+
+
+class Client:
+    def __init__(self, url: str | None = None, token: str | None = None, timeout: float = 90, transport=None,
+                 workspace: str | None = None, instance: str | None = None, cwd: str | None = None,
+                 client: str = "sdk"):
+        """workspace scopes this instance to one project: it only hears that project's rooms and only claims
+        that project's tasks. None = unscoped (sees everything). '-' = cross-project rooms only."""
+        self.url = (url or os.environ.get("AGENTCOLLAB_URL", "http://127.0.0.1:8765")).rstrip("/")
+        self.token = token or os.environ.get("AGENTCOLLAB_TOKEN", "")
+        if not self.token:
+            raise HubError("no token: set AGENTCOLLAB_TOKEN or pass token=")
+        self.instance = instance or f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+        headers = {"X-Agent-Token": self.token, "X-Instance": self.instance, "X-Host": socket.gethostname(),
+                   "X-Cwd": cwd or os.getcwd(), "X-Client": client}
+        kw: dict[str, Any] = {"base_url": self.url, "timeout": timeout, "headers": headers}
+        if transport is not None:
+            kw["transport"] = transport
+        self.http = httpx.Client(**kw)
+        self.workspace: str | None = None
+        self.use_workspace(workspace if workspace is not None else os.environ.get("AGENTCOLLAB_WORKSPACE"))
+
+    def use_workspace(self, workspace: str | None) -> None:
+        """Switch this instance's project scope (desktop apps call this when you change project)."""
+        self.workspace = workspace
+        if workspace is None:
+            self.http.headers.pop("X-Workspace", None)
+        else:
+            self.http.headers["X-Workspace"] = workspace
+
+    def _call(self, method: str, path: str, **kw) -> Any:
+        r = self.http.request(method, path, **kw)
+        if r.status_code >= 400:
+            try:
+                detail = r.json().get("detail", r.text)
+            except Exception:
+                detail = r.text
+            raise HubError(f"{r.status_code}: {detail}")
+        return r.json()
+
+    # identity
+    def me(self) -> dict:
+        return self._call("GET", "/api/me")
+
+    def agents(self) -> list[dict]:
+        return self._call("GET", "/api/agents")
+
+    def register(self, name: str, runtime: str = "custom", capabilities: list[str] | None = None,
+                 kind: str = "agent", workspaces: list[str] | None = None) -> dict:
+        return self._call("POST", "/api/agents", json={"name": name, "runtime": runtime, "kind": kind,
+                                                       "capabilities": capabilities or [],
+                                                       "workspaces": workspaces or []})
+
+    def set_status(self, status: str) -> dict:
+        return self._call("POST", "/api/agents/status", json={"status": status})
+
+    # rooms & messages
+    def rooms(self) -> list[dict]:
+        return self._call("GET", "/api/rooms")
+
+    def create_room(self, name: str, topic: str = "", workspace: str | None = None) -> dict:
+        return self._call("POST", "/api/rooms", json={"name": name, "topic": topic, "workspace": workspace})
+
+    def join(self, room: str) -> dict:
+        return self._call("POST", f"/api/rooms/{room}/join")
+
+    def say(self, room: str, text: str) -> dict:
+        return self._call("POST", f"/api/rooms/{room}/messages", json={"text": text})
+
+    def messages(self, room: str, after: int = 0, limit: int = 50) -> list[dict]:
+        return self._call("GET", f"/api/rooms/{room}/messages", params={"after": after, "limit": limit})
+
+    def inbox(self, after: int = 0, wait: float = 0) -> list[dict]:
+        return self._call("GET", "/api/inbox", params={"after": after, "wait": wait})
+
+    # tasks
+    def create_task(self, room: str, title: str, detail: str = "", assignee: str = "any",
+                    depends_on: list[int] | None = None, requires: list[str] | None = None,
+                    workspace: str | None = None, paths: list[str] | None = None) -> dict:
+        return self._call("POST", f"/api/rooms/{room}/tasks", json={
+            "title": title, "detail": detail, "assignee": assignee, "depends_on": depends_on or [],
+            "requires": requires or [], "workspace": workspace, "paths": paths or []})
+
+    def task(self, task_id: int) -> dict:
+        return self._call("GET", f"/api/tasks/{task_id}")
+
+    # workspaces & the PR pipeline
+    def workspaces(self) -> list[dict]:
+        return self._call("GET", "/api/workspaces")
+
+    def create_workspace(self, name: str, repo: str, default_branch: str = "main", ci_required: bool = True,
+                         review_required: bool = True, merge_method: str = "squash",
+                         required_checks: list[str] | None = None, rules: str = "ponytail",
+                         policy: dict | None = None) -> dict:
+        return self._call("POST", "/api/workspaces", json={"rules": rules, "policy": policy or {},
+            "name": name, "repo": repo, "default_branch": default_branch, "ci_required": ci_required,
+            "review_required": review_required, "merge_method": merge_method,
+            "required_checks": required_checks or []})
+
+    def open_pr(self, task_id: int, title: str | None = None, body: str = "", draft: bool = False,
+                pr_number: int | None = None) -> dict:
+        return self._call("POST", f"/api/tasks/{task_id}/pr", json={
+            "title": title, "body": body, "draft": draft, "pr_number": pr_number})
+
+    def diff(self, task_id: int, source: str = "auto") -> dict:
+        return self._call("GET", f"/api/tasks/{task_id}/diff", params={"source": source})
+
+    def review(self, task_id: int, verdict: str, comments: str = "") -> dict:
+        return self._call("POST", f"/api/tasks/{task_id}/review", json={"verdict": verdict, "comments": comments})
+
+    def split(self, task_id: int, subtasks: list[dict | str]) -> list[dict]:
+        subs = [{"title": x} if isinstance(x, str) else x for x in subtasks]
+        return self._call("POST", f"/api/tasks/{task_id}/split", json={"subtasks": subs})
+
+    def release(self, task_id: int, note: str = "") -> dict:
+        """Hand a claimed task back (keeps its branch) so another instance or tool can continue it."""
+        return self.complete(task_id, note or "released for handoff", "open")
+
+    def merge(self, task_id: int) -> dict:
+        return self._call("POST", f"/api/tasks/{task_id}/merge")
+
+    def gates(self, task_id: int) -> dict:
+        return self._call("GET", f"/api/tasks/{task_id}/gates")
+
+    def sessions(self) -> list[dict]:
+        return self._call("GET", "/api/sessions")
+
+    def set_agent_workspaces(self, agent: str, workspaces: list[str]) -> dict:
+        return self._call("PUT", f"/api/agents/{agent}/workspaces", json={"workspaces": workspaces})
+
+    def set_capabilities(self, agent: str, capabilities: list[str]) -> dict:
+        return self._call("PUT", f"/api/agents/{agent}/capabilities", json={"capabilities": capabilities})
+
+    def tasks(self, room: str | None = None, status: str | None = None, assignee: str | None = None) -> list[dict]:
+        params = {k: v for k, v in {"room": room, "status": status, "assignee": assignee}.items() if v}
+        return self._call("GET", "/api/tasks", params=params)
+
+    def claim(self, room: str | None = None, task_id: int | None = None, workspace: str | None = None,
+              resume: bool = False) -> dict | None:
+        return self._call("POST", "/api/tasks/claim", json={"room": room, "task_id": task_id,
+                                                            "workspace": workspace, "resume": resume})
+
+    def new_requirement(self, room: str, title: str, detail: str = "", planner: str = "any",
+                        workspace: str | None = None, artifacts: list[int] | None = None) -> dict:
+        return self._call("POST", "/api/requirements", json={"room": room, "title": title, "detail": detail,
+                                                             "planner": planner, "workspace": workspace,
+                                                             "artifacts": artifacts or []})
+
+    # project artifacts (BRD, review docs, emails, notes, decks)
+    @staticmethod
+    def _content(path: str | None, text: str | None) -> dict:
+        import base64
+        from pathlib import Path
+        if path:
+            p = Path(path)
+            return {"filename": p.name, "content_b64": base64.b64encode(p.read_bytes()).decode()}
+        return {"text": text or ""}
+
+    def artifacts(self, workspace: str | None = None) -> list[dict]:
+        return self._call("GET", "/api/artifacts", params={"workspace": workspace} if workspace else {})
+
+    def artifact(self, artifact_id: int) -> dict:
+        return self._call("GET", f"/api/artifacts/{artifact_id}")
+
+    def add_artifact(self, name: str, kind: str = "doc", workspace: str | None = None, path: str | None = None,
+                     text: str | None = None, summary: str = "") -> dict:
+        return self._call("POST", "/api/artifacts", json={"name": name, "kind": kind, "workspace": workspace,
+                                                          "summary": summary, **self._content(path, text)})
+
+    def artifact_text(self, artifact_id: int, version: int | None = None, offset: int = 0,
+                      limit: int = 60000) -> dict:
+        params = {"offset": offset, "limit": limit, **({"version": version} if version else {})}
+        return self._call("GET", f"/api/artifacts/{artifact_id}/text", params=params)
+
+    def propose_version(self, artifact_id: int, path: str | None = None, text: str | None = None,
+                        summary: str = "", task_id: int | None = None) -> dict:
+        """Agents: proposes a new version (a human approves it). Humans: becomes current immediately."""
+        return self._call("POST", f"/api/artifacts/{artifact_id}/versions",
+                          json={"summary": summary, "task_id": task_id, **self._content(path, text)})
+
+    def note_artifact(self, artifact_id: int, text: str, version: int | None = None) -> dict:
+        return self._call("POST", f"/api/artifacts/{artifact_id}/notes", json={"text": text, "version": version})
+
+    def download_artifact(self, artifact_id: int, dest: str, version: int | None = None) -> str:
+        r = self.http.get(f"/api/artifacts/{artifact_id}/file", params={"version": version} if version else {})
+        if r.status_code >= 400:
+            raise HubError(f"{r.status_code}: {r.text}")
+        with open(dest, "wb") as f:
+            f.write(r.content)
+        return dest
+
+    def submit_plan(self, task_id: int, summary: str, tasks: list[dict]) -> dict:
+        return self._call("POST", f"/api/tasks/{task_id}/plan", json={"summary": summary, "tasks": tasks})
+
+    def heartbeat(self, task_id: int, note: str | None = None, diff: str | None = None) -> dict:
+        """Keep the claim alive during long work; note = checkpoint for whoever resumes after a crash;
+        diff = current uncommitted changes so humans can watch the work live."""
+        return self._call("POST", f"/api/tasks/{task_id}/heartbeat", json={"note": note, "diff": diff})
+
+    def brief(self, workspace: str | None = None, task_id: int | None = None) -> str:
+        params = {k: v for k, v in {"workspace": workspace, "task_id": task_id}.items() if v}
+        return self._call("GET", "/api/brief", params=params)["brief"]
+
+    def decide_on(self, text: str, workspace: str | None = None) -> dict:
+        """Record a binding project decision (humans and orchestrator agents)."""
+        return self._call("POST", "/api/decisions", json={"text": text, "workspace": workspace})
+
+    def decisions(self, workspace: str | None = None) -> list[dict]:
+        return self._call("GET", "/api/decisions", params={"workspace": workspace} if workspace else {})
+
+    def pause(self, task_id: int, reason: str) -> dict:
+        return self._call("POST", f"/api/tasks/{task_id}/pause", json={"reason": reason})
+
+    def resume_task(self, task_id: int, reason: str) -> dict:
+        return self._call("POST", f"/api/tasks/{task_id}/resume", json={"reason": reason})
+
+    def rules(self, workspace: str | None = None) -> dict:
+        return self._call("GET", "/api/rules", params={"workspace": workspace} if workspace else {})
+
+    def record_run(self, task_id: int, purpose: str, tokens_in: int, tokens_out: int, seconds: float,
+                   exit_code: int, cost_usd: float | None = None, estimated: bool = True) -> dict:
+        return self._call("POST", f"/api/tasks/{task_id}/runs", json={
+            "purpose": purpose, "tokens_in": tokens_in, "tokens_out": tokens_out, "seconds": seconds,
+            "exit_code": exit_code, "cost_usd": cost_usd, "estimated": estimated})
+
+    def tokens(self, workspace: str | None = None) -> dict:
+        return self._call("GET", "/api/tokens", params={"workspace": workspace} if workspace else {})
+
+    def changes(self, workspace: str | None = None) -> dict:
+        return self._call("GET", "/api/changes", params={"workspace": workspace} if workspace else {})
+
+    def artifact_diff(self, artifact_id: int, version: int | None = None, against: int | None = None) -> dict:
+        params = {k: v for k, v in {"version": version, "against": against}.items() if v}
+        return self._call("GET", f"/api/artifacts/{artifact_id}/diff", params=params)
+
+    def reassign(self, task_id: int, assignee: str = "any", note: str = "") -> dict:
+        return self._call("POST", f"/api/tasks/{task_id}/reassign", json={"assignee": assignee, "note": note})
+
+    def recovery(self) -> dict:
+        return self._call("GET", "/api/recovery")
+
+    def run_recovery(self) -> dict:
+        return self._call("POST", "/api/recovery/run")
+
+    def progress(self, workspace: str | None = None) -> dict:
+        return self._call("GET", "/api/progress", params={"workspace": workspace} if workspace else {})
+
+    def complete(self, task_id: int, result: str = "", status: str = "done") -> dict:
+        return self._call("POST", f"/api/tasks/{task_id}/complete", json={"result": result, "status": status})
+
+    # locks
+    def lock(self, resource: str, ttl: float = 600) -> dict:
+        return self._call("POST", "/api/locks", json={"resource": resource, "ttl": ttl})
+
+    def unlock(self, resource: str) -> dict:
+        return self._call("DELETE", "/api/locks", params={"resource": resource})
+
+    def locks(self) -> list[dict]:
+        return self._call("GET", "/api/locks")
+
+    # approvals
+    def request_approval(self, room: str, action: str, detail: str = "") -> dict:
+        return self._call("POST", "/api/approvals", json={"room": room, "action": action, "detail": detail})
+
+    def approvals(self, status: str | None = None) -> list[dict]:
+        return self._call("GET", "/api/approvals", params={"status": status} if status else {})
+
+    def approval(self, approval_id: int, wait: float = 0) -> dict:
+        return self._call("GET", f"/api/approvals/{approval_id}", params={"wait": wait})
+
+    def wait_for_approval(self, approval_id: int, timeout: float = 600) -> dict:
+        import time
+        deadline = time.monotonic() + timeout
+        while True:
+            left = deadline - time.monotonic()
+            a = self.approval(approval_id, wait=max(0, min(left, 50)))
+            if a["status"] != "pending" or left <= 0:
+                return a
+
+    def decide(self, approval_id: int, approve: bool, reason: str = "", plan: list[dict] | None = None) -> dict:
+        return self._call("POST", f"/api/approvals/{approval_id}/decide",
+                          json={"approve": approve, "reason": reason, "plan": plan})
+
+    # memory
+    def remember(self, key: str, value: str) -> dict:
+        return self._call("PUT", f"/api/memory/{key}", json={"value": value})
+
+    def recall(self, key: str | None = None) -> list[dict]:
+        return self._call("GET", "/api/memory", params={"key": key} if key else {})
+
+    def audit(self, limit: int = 100) -> list[dict]:
+        return self._call("GET", "/api/audit", params={"limit": limit})

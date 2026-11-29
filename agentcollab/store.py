@@ -1,0 +1,1123 @@
+"""SQLite-backed state for the hub: agents, rooms, messages, workspaces, tasks, locks, approvals, memory, audit."""
+
+from __future__ import annotations
+
+import json
+import re
+import secrets
+import sqlite3
+import threading
+import time
+from typing import Any
+
+# runtime -> (vendor, surface). Desktop and terminal versions of one tool are separate agents.
+RUNTIMES: dict[str, tuple[str, str]] = {
+    "claude-desktop": ("anthropic", "desktop"),
+    "claude-code": ("anthropic", "terminal"),
+    "claude-code-ide": ("anthropic", "ide"),
+    "codex-app": ("openai", "desktop"),
+    "codex-ide": ("openai", "ide"),
+    "codex-cli": ("openai", "terminal"),
+    "chatgpt-desktop": ("openai", "desktop"),
+    "qoder": ("alibaba", "ide"),
+    "qoder-cli": ("alibaba", "terminal"),
+    "qwen-code": ("alibaba", "terminal"),
+    "gemini-cli": ("google", "terminal"),
+    "cursor": ("cursor", "ide"),
+    "opencode": ("opencode", "terminal"),
+    "web": ("human", "web"),
+    "custom": ("custom", "terminal"),
+}
+
+# Statuses a task can be in. Agents set the first four; the hub sets the PR-pipeline ones.
+AGENT_STATUSES = ("done", "failed", "blocked", "open")
+TASK_STATUSES = ("open", "claimed", "review", "changes_requested", "approved", "merged", "done", "failed", "blocked")
+FINISHED = ("done", "merged")
+LEASE_SECONDS = 15 * 60
+MAX_ATTEMPTS = 3
+
+SCHEMA = """
+create table if not exists agents(
+    id integer primary key,
+    name text unique not null,
+    kind text not null default 'agent',          -- agent | human
+    runtime text not null default 'custom',
+    vendor text not null default 'custom',
+    surface text not null default 'terminal',    -- desktop | ide | terminal | web
+    capabilities text not null default '[]',
+    workspaces text not null default '[]',        -- allow-list; empty = may work in any workspace
+    token text unique not null,
+    status text not null default 'offline',
+    last_seen real,
+    created_at real not null
+);
+create table if not exists rooms(
+    id integer primary key,
+    name text unique not null,
+    topic text not null default '',
+    workspace text,                               -- project this room belongs to (null = cross-project)
+    created_by text not null,
+    created_at real not null
+);
+create table if not exists room_members(
+    room text not null,
+    agent text not null,
+    primary key(room, agent)
+);
+create table if not exists messages(
+    id integer primary key,
+    room text not null,
+    sender text not null,
+    text text not null,
+    mentions text not null default '[]',
+    kind text not null default 'chat',
+    created_at real not null
+);
+create index if not exists ix_messages_room on messages(room, id);
+create table if not exists workspaces(
+    id integer primary key,
+    name text unique not null,
+    repo text not null,                           -- owner/name on GitHub
+    default_branch text not null default 'main',
+    ci_required integer not null default 1,
+    review_required integer not null default 1,
+    merge_method text not null default 'squash',
+    required_checks text not null default '[]',   -- CI check names that must pass (e.g. pylint, bandit, sonarqube)
+    rules text not null default 'ponytail',       -- coding rules injected into agent prompts: ponytail | none
+    policy text not null default '{}',            -- orchestrator guardrail overrides (see policy.DEFAULT_POLICY)
+    created_at real not null
+);
+create table if not exists tasks(
+    id integer primary key,
+    room text not null,
+    title text not null,
+    detail text not null default '',
+    kind text not null default 'work',            -- work | review | fix
+    parent_id integer,
+    assignee text not null default 'any',
+    requires text not null default '[]',          -- capabilities the claimer must have
+    exclude_agent text,                           -- e.g. the author can't review their own PR
+    status text not null default 'open',
+    created_by text not null,
+    claimed_by text,
+    result text,
+    depends_on text not null default '[]',
+    workspace text,
+    branch text,
+    base text,
+    pr_number integer,
+    pr_url text,
+    ci_status text,                               -- pending | success | failure
+    ci_sha text,
+    ci_url text,
+    review_verdict text,                          -- approve | changes
+    claimed_instance text,                        -- which running copy holds it
+    lease_expires real,                           -- claim expires unless the holder heartbeats
+    attempts integer not null default 0,
+    progress text not null default '',            -- checkpoint notes, survive crashes and handoffs
+    plan text not null default '',                -- plan tasks: proposed breakdown (JSON) awaiting a human
+    live_diff text not null default '',           -- uncommitted changes streamed by the worker (in progress)
+    paths text not null default '[]',             -- scope: globs this task may change (drift outside = violation)
+    violations text not null default '[]',        -- current orchestrator policy findings
+    policy_override integer not null default 0,   -- a human accepted the blocking findings
+    live_diff_at real,
+    created_at real not null,
+    updated_at real not null
+);
+create index if not exists ix_tasks_branch on tasks(workspace, branch);
+create table if not exists sessions(            -- one row per running instance of an agent
+    instance text primary key,
+    agent text not null,
+    workspace text,
+    cwd text not null default '',
+    host text not null default '',
+    client text not null default '',
+    last_seen real not null
+);
+create table if not exists locks(
+    resource text primary key,
+    holder text not null,
+    expires_at real not null
+);
+create table if not exists approvals(
+    id integer primary key,
+    room text not null,
+    requester text not null,
+    action text not null,
+    detail text not null default '',
+    kind text not null default 'generic',         -- generic | merge
+    task_id integer,
+    status text not null default 'pending',
+    decided_by text,
+    reason text,
+    created_at real not null,
+    decided_at real
+);
+create table if not exists artifacts(           -- project documents: BRD, reviews, emails, notes, decks
+    id integer primary key,
+    workspace text,
+    name text not null,
+    kind text not null default 'doc',             -- brd | review | email | notes | slides | spec | doc | other
+    current_version integer,
+    created_by text not null,
+    created_at real not null,
+    unique(workspace, name)
+);
+create table if not exists artifact_versions(
+    id integer primary key,
+    artifact_id integer not null,
+    version integer not null,
+    filename text not null,
+    path text not null,
+    sha256 text not null,
+    size integer not null,
+    text text not null default '',
+    summary text not null default '',
+    author text not null,
+    status text not null default 'current',       -- current | proposed | superseded | rejected
+    approval_id integer,
+    task_id integer,
+    created_at real not null,
+    unique(artifact_id, version)
+);
+create table if not exists artifact_notes(        -- agents' analysis and humans' comments on a document
+    id integer primary key,
+    artifact_id integer not null,
+    version integer,
+    author text not null,
+    text text not null,
+    created_at real not null
+);
+create table if not exists task_runs(           -- every agent run: tokens, time, outcome (spot token waste)
+    id integer primary key,
+    task_id integer not null,
+    agent text not null,
+    purpose text not null default 'work',         -- work | fix | review | plan | checks-fix | mention
+    tokens_in integer not null default 0,
+    tokens_out integer not null default 0,
+    cost_usd real,
+    seconds real not null default 0,
+    exit_code integer not null default 0,
+    estimated integer not null default 1,         -- 1 = tokens estimated from text size
+    created_at real not null
+);
+create table if not exists decisions(           -- shared project decisions every agent must follow (ADR-lite)
+    id integer primary key,
+    workspace text,
+    text text not null,
+    author text not null,
+    created_at real not null
+);
+create table if not exists memory(
+    agent text not null,
+    key text not null,
+    value text not null,
+    updated_at real not null,
+    primary key(agent, key)
+);
+create table if not exists audit(
+    id integer primary key,
+    actor text not null,
+    action text not null,
+    target text not null default '',
+    detail text not null default '{}',
+    created_at real not null
+);
+"""
+
+MENTION_RE = re.compile(r"@([A-Za-z0-9_.\-]+)")
+NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
+REPO_RE = re.compile(r"^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$")
+
+
+class StoreError(Exception):
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _row(r: sqlite3.Row | None) -> dict[str, Any] | None:
+    if r is None:
+        return None
+    d = dict(r)
+    for k in ("capabilities", "mentions", "depends_on", "requires", "workspaces", "required_checks", "paths",
+              "violations"):
+        if k in d and isinstance(d[k], str):
+            d[k] = json.loads(d[k])
+    if d.get("plan"):
+        d["plan"] = json.loads(d["plan"])
+    if isinstance(d.get("policy"), str):
+        d["policy"] = json.loads(d["policy"])
+    for k in ("ci_required", "review_required"):
+        if k in d:
+            d[k] = bool(d[k])
+    d.pop("token", None)
+    return d
+
+
+def check_name(name: str, what: str = "name") -> str:
+    if not NAME_RE.match(name or ""):
+        raise StoreError(f"invalid {what} {name!r}: use letters, digits, '_', '-', '.' (max 64)")
+    return name
+
+
+def slug(text: str, n: int = 32) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:n].strip("-") or "task"
+
+
+class Store:
+    def __init__(self, path: str = "agentcollab.db", lease_seconds: float = LEASE_SECONDS,
+                 max_attempts: int = MAX_ATTEMPTS):
+        self._cols: set[str] | None = None
+        self.lease_seconds = lease_seconds
+        self.max_attempts = max_attempts
+        self.path = path
+        self._lock = threading.RLock()
+        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        if path != ":memory:":
+            self.db.execute("pragma journal_mode=wal")
+        self.db.executescript(SCHEMA)
+
+    # ---------- helpers ----------
+    def _q(self, sql: str, args: tuple = ()) -> list[sqlite3.Row]:
+        with self._lock:
+            return self.db.execute(sql, args).fetchall()
+
+    def _x(self, sql: str, args: tuple = ()) -> int:
+        with self._lock:
+            return self.db.execute(sql, args).lastrowid
+
+    def audit(self, actor: str, action: str, target: str = "", detail: dict | None = None) -> None:
+        self._x(
+            "insert into audit(actor, action, target, detail, created_at) values(?,?,?,?,?)",
+            (actor, action, target, json.dumps(detail or {}), _now()),
+        )
+
+    def list_audit(self, after: int = 0, limit: int = 200) -> list[dict]:
+        rows = self._q("select * from audit where id > ? order by id desc limit ?", (after, limit))
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["detail"] = json.loads(d["detail"])
+            out.append(d)
+        return out
+
+    # ---------- agents ----------
+    def register_agent(
+        self, name: str, runtime: str = "custom", capabilities: list[str] | None = None, kind: str = "agent",
+        token: str | None = None, workspaces: list[str] | None = None,
+    ) -> tuple[dict, str]:
+        check_name(name, "agent name")
+        if kind not in ("agent", "human"):
+            raise StoreError("kind must be 'agent' or 'human'")
+        vendor, surface = RUNTIMES.get(runtime, ("custom", "terminal"))
+        token = token or "ac_" + secrets.token_urlsafe(24)
+        for w in workspaces or []:
+            self.require_workspace(w)
+        try:
+            self._x(
+                "insert into agents(name, kind, runtime, vendor, surface, capabilities, workspaces, token, created_at)"
+                " values(?,?,?,?,?,?,?,?,?)",
+                (name, kind, runtime, vendor, surface, json.dumps(sorted(set(capabilities or []))),
+                 json.dumps(sorted(set(workspaces or []))), token, _now()),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise StoreError(f"agent {name!r} already exists", 409) from exc
+        return self.get_agent(name), token
+
+    def update_capabilities(self, name: str, capabilities: list[str]) -> dict:
+        self._x("update agents set capabilities=? where name=?", (json.dumps(sorted(set(capabilities))), name))
+        return self.get_agent(name)
+
+    def update_workspaces(self, name: str, workspaces: list[str]) -> dict:
+        for w in workspaces:
+            self.require_workspace(w)
+        self._x("update agents set workspaces=? where name=?", (json.dumps(sorted(set(workspaces))), name))
+        return self.get_agent(name)
+
+    # ---------- sessions (running instances) ----------
+    def heartbeat_session(self, instance: str, agent: str, workspace: str | None, cwd: str = "", host: str = "",
+                          client: str = "") -> None:
+        self._x("insert or replace into sessions(instance, agent, workspace, cwd, host, client, last_seen)"
+                " values(?,?,?,?,?,?,?)", (instance, agent, workspace, cwd, host, client, _now()))
+
+    def list_sessions(self, max_age: float = 300) -> list[dict]:
+        self._x("delete from sessions where last_seen < ?", (_now() - 86400,))
+        rows = self._q("select * from sessions where last_seen > ? order by agent, workspace", (_now() - max_age,))
+        return [_row(r) for r in rows]
+
+    def rotate_token(self, name: str) -> str:
+        if not self.get_agent(name):
+            raise StoreError(f"no agent {name!r}", 404)
+        token = "ac_" + secrets.token_urlsafe(24)
+        self._x("update agents set token=? where name=?", (token, name))
+        return token
+
+    def agent_by_token(self, token: str) -> dict | None:
+        r = self._q("select * from agents where token=?", (token,))
+        return _row(r[0]) if r else None
+
+    def get_agent(self, name: str) -> dict | None:
+        r = self._q("select * from agents where name=?", (name,))
+        return _row(r[0]) if r else None
+
+    def list_agents(self) -> list[dict]:
+        return [_row(r) for r in self._q("select * from agents order by name")]
+
+    def touch(self, name: str, status: str = "online") -> None:
+        self._x("update agents set status=?, last_seen=? where name=?", (status, _now(), name))
+
+    def mark_stale_offline(self, max_age: float = 120) -> list[str]:
+        cutoff = _now() - max_age
+        rows = self._q(
+            "select name from agents where status != 'offline' and kind='agent'"
+            " and (last_seen is null or last_seen < ?)",
+            (cutoff,),
+        )
+        names = [r["name"] for r in rows]
+        for n in names:
+            self._x("update agents set status='offline' where name=?", (n,))
+        return names
+
+    def pick_reviewer(self, author: str) -> str:
+        """Best reviewer for an author's PR: an agent with the 'review' capability, preferring a different vendor
+        (a second model family catches different mistakes) and someone online. 'any' if nobody fits."""
+        a = self.get_agent(author) or {"vendor": ""}
+        cands = [x for x in self.list_agents()
+                 if x["kind"] == "agent" and x["name"] != author and "review" in x["capabilities"]]
+        if not cands:
+            return "any"
+        rank = {"online": 0, "idle": 0, "busy": 1, "offline": 2}
+        cands.sort(key=lambda x: (x["vendor"] == a["vendor"], rank.get(x["status"], 2), x["name"]))
+        return cands[0]["name"]
+
+    # ---------- rooms ----------
+    def create_room(self, name: str, topic: str, by: str, workspace: str | None = None) -> dict:
+        check_name(name, "room name")
+        if workspace:
+            self.require_workspace(workspace)
+        try:
+            self._x(
+                "insert into rooms(name, topic, workspace, created_by, created_at) values(?,?,?,?,?)",
+                (name, topic, workspace, by, _now()),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise StoreError(f"room {name!r} already exists", 409) from exc
+        self.join_room(name, by)
+        return self.get_room(name)
+
+    def get_room(self, name: str) -> dict | None:
+        r = self._q("select * from rooms where name=?", (name,))
+        if not r:
+            return None
+        d = _row(r[0])
+        rows = self._q("select agent from room_members where room=? order by agent", (name,))
+        d["members"] = [m["agent"] for m in rows]
+        return d
+
+    def require_room(self, name: str) -> dict:
+        room = self.get_room(name)
+        if not room:
+            raise StoreError(f"no room {name!r}", 404)
+        return room
+
+    def list_rooms(self) -> list[dict]:
+        return [self.get_room(r["name"]) for r in self._q("select name from rooms order by name")]
+
+    def join_room(self, room: str, agent: str) -> None:
+        self.require_room(room)
+        self._x("insert or ignore into room_members(room, agent) values(?,?)", (room, agent))
+
+    def leave_room(self, room: str, agent: str) -> None:
+        self._x("delete from room_members where room=? and agent=?", (room, agent))
+
+    def rooms_of(self, agent: str) -> list[str]:
+        return [r["room"] for r in self._q("select room from room_members where agent=?", (agent,))]
+
+    # ---------- messages ----------
+    def post_message(self, room: str, sender: str, text: str, kind: str = "chat", join: bool = True) -> dict:
+        self.require_room(room)
+        if not text.strip():
+            raise StoreError("empty message")
+        if join:
+            self.join_room(room, sender)
+        mentions = sorted(set(MENTION_RE.findall(text)))
+        mid = self._x(
+            "insert into messages(room, sender, text, mentions, kind, created_at) values(?,?,?,?,?,?)",
+            (room, sender, text, json.dumps(mentions), kind, _now()),
+        )
+        return self.get_message(mid)
+
+    def get_message(self, mid: int) -> dict | None:
+        r = self._q("select * from messages where id=?", (mid,))
+        return _row(r[0]) if r else None
+
+    def list_messages(self, room: str, after: int = 0, limit: int = 100) -> list[dict]:
+        self.require_room(room)
+        if after:
+            rows = self._q("select * from messages where room=? and id>? order by id limit ?", (room, after, limit))
+        else:
+            rows = self._q(
+                "select * from (select * from messages where room=? order by id desc limit ?) order by id",
+                (room, limit),
+            )
+        return [_row(r) for r in rows]
+
+    def rooms_in_scope(self, agent: str, workspace: str | None) -> list[str]:
+        """Rooms an instance should listen to: its project's rooms when scoped, cross-project rooms otherwise."""
+        rooms = self.rooms_of(agent)
+        if not rooms:
+            return []
+        marks = ",".join("?" * len(rooms))
+        if workspace:
+            # marks is only "?,?,…": values are bound parameters
+            rows = self._q(f"select name from rooms where name in ({marks}) and workspace=?",  # noqa: S608 # nosec B608
+                           (*rooms, workspace))
+        else:
+            rows = self._q(f"select name from rooms where name in ({marks}) and workspace is null",  # noqa: S608 # nosec B608
+                           tuple(rooms))
+        return [r["name"] for r in rows]
+
+    def inbox(self, agent: str, after: int = 0, limit: int = 50, workspace: str | None = None,
+              scoped: bool = False) -> list[dict]:
+        """Messages that mention this agent (or @all / @here) in rooms it belongs to, excluding its own.
+        scoped=True limits it to the rooms of one workspace (or cross-project rooms if workspace is None),
+        so three instances of one agent in three projects don't all answer the same mention."""
+        rooms = self.rooms_in_scope(agent, workspace) if scoped else self.rooms_of(agent)
+        if not rooms:
+            return []
+        marks = ",".join("?" * len(rooms))
+        rows = self._q(
+            f"select * from messages where id>? and sender != ? and room in ({marks}) order by id",  # noqa: S608 # nosec B608
+            (after, agent, *rooms),
+        )
+        out = []
+        for r in rows:
+            m = _row(r)
+            if agent in m["mentions"] or "all" in m["mentions"] or "here" in m["mentions"]:
+                out.append(m)
+                if len(out) >= limit:
+                    break
+        return out
+
+    # ---------- workspaces (shared GitHub repos) ----------
+    def create_workspace(self, name: str, repo: str, default_branch: str = "main", ci_required: bool = True,
+                         review_required: bool = True, merge_method: str = "squash",
+                         required_checks: list[str] | None = None, rules: str = "ponytail",
+                         policy: dict | None = None) -> dict:
+        check_name(name, "workspace name")
+        if not REPO_RE.match(repo):
+            raise StoreError("repo must be 'owner/name'")
+        if merge_method not in ("merge", "squash", "rebase"):
+            raise StoreError("merge_method must be merge, squash or rebase")
+        try:
+            self._x(
+                "insert into workspaces(name, repo, default_branch, ci_required, review_required, merge_method,"
+                " required_checks, rules, policy, created_at) values(?,?,?,?,?,?,?,?,?,?)",
+                (name, repo, default_branch, int(ci_required), int(review_required), merge_method,
+                 json.dumps(required_checks or []), rules, json.dumps(policy or {}), _now()),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise StoreError(f"workspace {name!r} already exists", 409) from exc
+        if not self.get_room(name):
+            self.create_room(name, f"Project {repo}", "agentcollab", workspace=name)
+            self.leave_room(name, "agentcollab")
+        return self.get_workspace(name)
+
+    def get_workspace(self, name: str) -> dict | None:
+        r = self._q("select * from workspaces where name=?", (name,))
+        return _row(r[0]) if r else None
+
+    def require_workspace(self, name: str) -> dict:
+        ws = self.get_workspace(name)
+        if not ws:
+            raise StoreError(f"no workspace {name!r}", 404)
+        return ws
+
+    def workspace_by_repo(self, repo: str) -> dict | None:
+        r = self._q("select * from workspaces where lower(repo)=lower(?)", (repo,))
+        return _row(r[0]) if r else None
+
+    def list_workspaces(self) -> list[dict]:
+        return [_row(r) for r in self._q("select * from workspaces order by name")]
+
+    # ---------- tasks ----------
+    def create_task(
+        self, room: str, title: str, detail: str, by: str, assignee: str = "any", depends_on: list[int] | None = None,
+        requires: list[str] | None = None, workspace: str | None = None, kind: str = "work",
+        parent_id: int | None = None, exclude_agent: str | None = None, branch: str | None = None,
+        base: str | None = None, paths: list[str] | None = None,
+    ) -> dict:
+        self.require_room(room)
+        if not title.strip():
+            raise StoreError("task title required")
+        if kind not in ("work", "review", "fix", "plan"):
+            raise StoreError("kind must be work, review, fix or plan")
+        room_ws = self.require_room(room)["workspace"]
+        workspace = workspace or room_ws  # tasks in a project room belong to that project
+        if assignee not in ("any", "") and not self.get_agent(assignee):
+            raise StoreError(f"no agent {assignee!r}", 404)
+        if workspace:
+            base = base or self.require_workspace(workspace)["default_branch"]
+        else:
+            base = None
+        deps = [int(d) for d in (depends_on or [])]
+        for d in deps:
+            if not self.get_task(d):
+                raise StoreError(f"dependency task {d} does not exist")
+        t = _now()
+        tid = self._x(
+            "insert into tasks(room, title, detail, kind, parent_id, assignee, requires, exclude_agent, created_by,"
+            " depends_on, workspace, branch, base, paths, created_at, updated_at)"
+            " values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (room, title, detail, kind, parent_id, assignee or "any", json.dumps(sorted(set(requires or []))),
+             exclude_agent, by, json.dumps(deps), workspace, branch, base, json.dumps(paths or []), t, t),
+        )
+        return self.get_task(tid)
+
+    def get_task(self, tid: int) -> dict | None:
+        r = self._q("select * from tasks where id=?", (tid,))
+        return _row(r[0]) if r else None
+
+    def set_human_token(self, name: str, token: str) -> None:
+        self._x("update agents set token=?, kind='human' where name=?", (token, name))
+
+    def version_for_approval(self, approval_id: int) -> dict | None:
+        r = self._q("select artifact_id, version from artifact_versions where approval_id=?", (approval_id,))
+        return dict(r[0]) if r else None
+
+    def set_version_path(self, version_id: int, path: str) -> None:
+        self._x("update artifact_versions set path=? where id=?", (path, version_id))
+
+    def _task_columns(self) -> set[str]:
+        if self._cols is None:
+            self._cols = {r["name"] for r in self._q("pragma table_info(tasks)")}
+        return self._cols
+
+    def require_task(self, tid: int) -> dict:
+        t = self.get_task(tid)
+        if not t:
+            raise StoreError(f"no task {tid}", 404)
+        return t
+
+    def update_task(self, tid: int, **fields) -> dict:
+        if not fields:
+            return self.require_task(tid)
+        if "status" in fields and fields["status"] not in TASK_STATUSES:
+            raise StoreError(f"bad status {fields['status']}")
+        bad = set(fields) - self._task_columns()
+        if bad:
+            raise StoreError(f"unknown task fields {sorted(bad)}")
+        cols = ", ".join(f"{k}=?" for k in fields)  # column names checked against the schema above
+        self._x(f"update tasks set {cols}, updated_at=? where id=?",  # noqa: S608 # nosec B608
+                (*fields.values(), _now(), tid))
+        return self.require_task(tid)
+
+    def task_by_branch(self, repo: str, branch: str) -> dict | None:
+        ws = self.workspace_by_repo(repo)
+        if not ws:
+            return None
+        r = self._q("select * from tasks where workspace=? and branch=? and kind='work' order by id desc limit 1",
+                    (ws["name"], branch))
+        return _row(r[0]) if r else None
+
+    def task_by_pr(self, repo: str, number: int) -> dict | None:
+        ws = self.workspace_by_repo(repo)
+        if not ws:
+            return None
+        r = self._q("select * from tasks where workspace=? and pr_number=? and kind='work' order by id desc limit 1",
+                    (ws["name"], number))
+        return _row(r[0]) if r else None
+
+    def list_tasks(self, room: str | None = None, status: str | None = None, assignee: str | None = None,
+                   parent_id: int | None = None) -> list[dict]:
+        sql, args = "select * from tasks where 1=1", []
+        if room:
+            sql += " and room=?"
+            args.append(room)
+        if status:
+            sql += " and status=?"
+            args.append(status)
+        if assignee:
+            sql += " and (assignee=? or claimed_by=?)"
+            args += [assignee, assignee]
+        if parent_id is not None:
+            sql += " and parent_id=?"
+            args.append(parent_id)
+        return [_row(r) for r in self._q(sql + " order by id", tuple(args))]
+
+    def _deps_done(self, task: dict) -> bool:
+        for d in task["depends_on"]:
+            dt = self.get_task(d)
+            if not dt or dt["status"] not in FINISHED:
+                return False
+        return True
+
+    def _can_take(self, task: dict, agent: dict) -> str | None:
+        """Why this agent can't take the task, or None if it can."""
+        if task["assignee"] not in ("any", agent["name"]):
+            return f"assigned to {task['assignee']}"
+        if task["workspace"] and agent["workspaces"] and task["workspace"] not in agent["workspaces"]:
+            return f"is in workspace {task['workspace']}, which you are not allowed in"
+        if task["exclude_agent"] == agent["name"]:
+            return "you can't take this one (e.g. reviewing your own PR)"
+        missing = set(task["requires"]) - set(agent["capabilities"])
+        if missing and agent["kind"] != "human":
+            return f"needs capabilities {sorted(missing)}"
+        if not self._deps_done(task):
+            return "has unfinished dependencies"
+        return None
+
+    def claim_task(self, agent_name: str, room: str | None = None, task_id: int | None = None,
+                   workspace: str | None = None, scoped: bool = False, instance: str | None = None,
+                   resume: bool = False) -> dict | None:
+        """Atomically claim a specific task, or the next open one this agent is allowed to take.
+        A restarted instance first gets back the tasks it already held (resume after crash)."""
+        agent = self.get_agent(agent_name)
+        if not agent:
+            raise StoreError(f"no agent {agent_name}", 404)
+        with self._lock:
+            if resume and instance and task_id is None:
+                held = self._q("select id from tasks where status='claimed' and claimed_by=? and claimed_instance=?"
+                               " order by id limit 1", (agent_name, instance))
+                if held:
+                    return self.renew_lease(held[0]["id"], agent_name, instance, "resumed after restart")
+            if task_id is not None:
+                t = self.require_task(task_id)
+                if t["status"] != "open":
+                    raise StoreError(f"task {task_id} is {t['status']}", 409)
+                why = self._can_take(t, agent)
+                if why:
+                    raise StoreError(f"task {task_id} {why}", 403)
+                candidates = [t]
+            else:
+                sql = "select * from tasks where status='open' and assignee in (?, 'any')"
+                args: list[Any] = [agent_name]
+                if room:
+                    sql += " and room=?"
+                    args.append(room)
+                else:
+                    rooms = self.rooms_of(agent_name)
+                    if not rooms:
+                        return None
+                    sql += f" and room in ({','.join('?' * len(rooms))})"
+                    args += rooms
+                if scoped:  # an instance only takes work for the project it is running in
+                    if workspace:
+                        sql += " and (workspace=? or (workspace is null and room in"
+                        sql += " (select name from rooms where workspace=?)))"
+                        args += [workspace, workspace]
+                    else:
+                        sql += " and workspace is null and room in (select name from rooms where workspace is null)"
+
+                # direct assignments first, then fixes and reviews (they unblock others), then oldest
+                sql += (" order by case when assignee=? then 0 else 1 end,"
+                        " case kind when 'fix' then 0 when 'review' then 1 else 2 end, id")
+                args.append(agent_name)
+                candidates = [_row(r) for r in self._q(sql, tuple(args))]
+            for t in candidates:
+                if self._can_take(t, agent) is None:
+                    fields: dict[str, Any] = {"status": "claimed", "claimed_by": agent_name,
+                                              "claimed_instance": instance, "attempts": t["attempts"] + 1,
+                                              "lease_expires": _now() + self.lease_seconds}
+                    if t["workspace"] and not t["branch"]:
+                        fields["branch"] = f"agent/{agent_name}/t{t['id']}-{slug(t['title'])}"
+                    cols = ", ".join(f"{k}=?" for k in fields)  # fixed internal column names
+                    self._x(f"update tasks set {cols}, updated_at=? where id=? and status='open'",  # noqa: S608 # nosec B608
+                            (*fields.values(), _now(), t["id"]))
+                    return self.get_task(t["id"])
+            return None
+
+    def complete_task(self, tid: int, agent: str, result: str, status: str = "done", is_human: bool = False) -> dict:
+        if status not in AGENT_STATUSES:
+            raise StoreError("status must be done, failed, blocked or open")
+        t = self.require_task(tid)
+        if t["claimed_by"] != agent and not is_human:
+            raise StoreError(f"task {tid} is claimed by {t['claimed_by']}, not {agent}", 403)
+        claimed_by = None if status == "open" else t["claimed_by"]
+        if status == "open" and t["attempts"] >= self.max_attempts:
+            status = "blocked"  # stop retrying forever; a human decides
+            result = f"{result}\n(blocked after {t['attempts']} attempts)".strip()
+        if status == "open" and result:
+            self.note(tid, f"{agent}: {result[:500]}")
+        return self.update_task(tid, status=status, result=result, claimed_by=claimed_by,
+                                claimed_instance=None, lease_expires=None)
+
+    # ---------- leases, checkpoints, recovery ----------
+    def note(self, tid: int, note: str) -> None:
+        """Append a timestamped line to a task's progress log."""
+        stamp = time.strftime("%Y-%m-%d %H:%M", time.gmtime())
+        t = self.require_task(tid)
+        log = (t["progress"] + f"\n[{stamp}Z] {note}").strip()
+        self._x("update tasks set progress=? where id=?", (log[-8000:], tid))
+
+    def renew_lease(self, tid: int, agent: str, instance: str | None = None, note: str | None = None) -> dict:
+        t = self.require_task(tid)
+        if t["claimed_by"] != agent:
+            raise StoreError(f"task {tid} is held by {t['claimed_by']}, not {agent}", 409)
+        fields: dict[str, Any] = {}
+        if t["status"] == "claimed":
+            fields["lease_expires"] = _now() + self.lease_seconds
+            if instance:
+                fields["claimed_instance"] = instance
+        if note:
+            self.note(tid, f"{agent}: {note}")
+        return self.update_task(tid, **fields) if fields else self.require_task(tid)
+
+    def renew_instance_leases(self, agent: str, instance: str) -> None:
+        """Any request from an instance proves it is alive: extend the leases of the tasks it holds."""
+        self._x("update tasks set lease_expires=? where status='claimed' and claimed_by=? and claimed_instance=?",
+                (_now() + self.lease_seconds, agent, instance))
+
+    def expire_leases(self) -> list[dict]:
+        """Tasks whose holder crashed or got stuck: back to open (branch and notes kept), or blocked after
+        max attempts. Returns the changed tasks."""
+        rows = self._q("select * from tasks where status='claimed' and lease_expires is not null"
+                       " and lease_expires < ?", (_now(),))
+        out = []
+        for r in rows:
+            t = _row(r)
+            self.note(t["id"], f"hub: lease of {t['claimed_by']} ({t['claimed_instance'] or '?'}) expired")
+            if t["attempts"] >= self.max_attempts:
+                out.append(self.update_task(t["id"], status="blocked", claimed_instance=None, lease_expires=None,
+                                            result=f"blocked: {t['attempts']} attempts timed out"))
+            else:
+                out.append(self.update_task(t["id"], status="open", claimed_by=None, claimed_instance=None,
+                                            lease_expires=None))
+        return out
+
+    def reassign(self, tid: int, assignee: str, note: str = "") -> dict:
+        t = self.require_task(tid)
+        if t["status"] in FINISHED:
+            raise StoreError(f"task {tid} is already {t['status']}", 409)
+        if assignee != "any" and not self.get_agent(assignee):
+            raise StoreError(f"no agent {assignee!r}", 404)
+        if note:
+            self.note(tid, note)
+        status = t["status"] if t["status"] in ("review", "changes_requested", "approved") else "open"
+        return self.update_task(tid, status=status, assignee=assignee, attempts=0,
+                                claimed_by=t["claimed_by"] if status != "open" else None,
+                                claimed_instance=None, lease_expires=None)
+
+    def add_decision(self, workspace: str | None, text: str, author: str) -> dict:
+        did = self._x("insert into decisions(workspace, text, author, created_at) values(?,?,?,?)",
+                      (workspace, text.strip(), author, _now()))
+        return dict(self._q("select * from decisions where id=?", (did,))[0])
+
+    def list_decisions(self, workspace: str | None = None) -> list[dict]:
+        rows = self._q("select * from decisions where workspace is null or workspace=? order by id", (workspace,))
+        return [dict(r) for r in rows]
+
+    def task_tokens(self, tid: int) -> int:
+        return self._q("select coalesce(sum(tokens_in + tokens_out), 0) as n from task_runs where task_id=?",
+                       (tid,))[0]["n"]
+
+    def record_run(self, task_id: int, agent: str, purpose: str, tokens_in: int, tokens_out: int,
+                   seconds: float, exit_code: int, cost_usd: float | None = None, estimated: bool = True) -> None:
+        self._x("insert into task_runs(task_id, agent, purpose, tokens_in, tokens_out, cost_usd, seconds,"
+                " exit_code, estimated, created_at) values(?,?,?,?,?,?,?,?,?,?)",
+                (task_id, agent, purpose, max(0, tokens_in), max(0, tokens_out), cost_usd, seconds, exit_code,
+                 int(estimated), _now()))
+
+    def token_report(self, workspace: str | None = None) -> dict:
+        """Token spend per agent and where it was wasted: failed runs, retries, review rework, CI fixes."""
+        sql = "select r.*, t.workspace, t.title from task_runs r join tasks t on t.id = r.task_id"
+        rows = self._q(sql + " where t.workspace=?", (workspace,)) if workspace else self._q(sql)
+        agents: dict[str, dict] = {}
+        waste = {"failed_runs": 0, "rework_fixes": 0, "check_fix_loops": 0}
+        per_task: dict[int, dict] = {}
+        for r in rows:
+            tok = r["tokens_in"] + r["tokens_out"]
+            a = agents.setdefault(r["agent"], {"runs": 0, "tokens": 0, "cost_usd": 0.0, "wasted_tokens": 0})
+            a["runs"] += 1
+            a["tokens"] += tok
+            a["cost_usd"] += r["cost_usd"] or 0
+            wasted = r["exit_code"] != 0 or r["purpose"] in ("fix", "checks-fix")
+            if wasted:
+                a["wasted_tokens"] += tok
+            waste["failed_runs"] += tok if r["exit_code"] != 0 else 0
+            waste["rework_fixes"] += tok if r["purpose"] == "fix" else 0
+            waste["check_fix_loops"] += tok if r["purpose"] == "checks-fix" else 0
+            pt = per_task.setdefault(r["task_id"], {"task": r["task_id"], "title": r["title"], "tokens": 0, "runs": 0})
+            pt["tokens"] += tok
+            pt["runs"] += 1
+        total = sum(a["tokens"] for a in agents.values())
+        for a in agents.values():
+            a["waste_pct"] = round(100 * a["wasted_tokens"] / a["tokens"]) if a["tokens"] else 0
+            a["cost_usd"] = round(a["cost_usd"], 4)
+        return {"total_tokens": total, "wasted_tokens": sum(waste.values()),
+                "waste_pct": round(100 * sum(waste.values()) / total) if total else 0, "waste_breakdown": waste,
+                "agents": agents, "top_tasks": sorted(per_task.values(), key=lambda x: -x["tokens"])[:10],
+                "estimated": any(r["estimated"] for r in rows)}
+
+    def progress(self, workspace: str | None = None) -> dict:
+        """Delivery metrics for monitoring: status counts, throughput, cycle time, per-agent load, at-risk work."""
+        now = _now()
+        tasks = [t for t in self.list_tasks() if not workspace or t["workspace"] == workspace]
+        work = [t for t in tasks if t["kind"] == "work"]
+        by_status: dict[str, int] = {}
+        for t in work:
+            by_status[t["status"]] = by_status.get(t["status"], 0) + 1
+        finished = [t for t in work if t["status"] in FINISHED]
+        week = [t for t in finished if now - t["updated_at"] < 7 * 86400]
+        cycle = sorted((t["updated_at"] - t["created_at"]) / 3600 for t in finished)
+        agents: dict[str, dict] = {}
+        for t in tasks:
+            if t["claimed_by"]:
+                a = agents.setdefault(t["claimed_by"], {"active": 0, "finished": 0, "reviews": 0, "fixes": 0})
+                if t["status"] == "claimed":
+                    a["active"] += 1
+                if t["status"] in FINISHED and t["kind"] == "work":
+                    a["finished"] += 1
+                if t["kind"] == "review" and t["status"] == "done":
+                    a["reviews"] += 1
+                if t["kind"] == "fix":
+                    a["fixes"] += 1
+        quality = {"ci_failures": sum(1 for t in tasks if t["kind"] == "fix" and "CI failure" in t["title"]),
+                   "review_rework": sum(1 for t in tasks if t["kind"] == "fix" and "review" in t["title"]),
+                   "first_time_right": sum(1 for t in finished if not any(
+                       x["kind"] == "fix" for x in tasks if x["parent_id"] == t["id"]))}
+        recent = sorted((t for t in tasks if t["progress"]), key=lambda t: t["updated_at"], reverse=True)[:10]
+        return {
+            "workspace": workspace, "total": len(work), "by_status": by_status,
+            "percent_done": round(100 * len(finished) / len(work)) if work else 0,
+            "finished_last_7d": len(week),
+            "cycle_time_hours": {"median": round(cycle[len(cycle) // 2], 1) if cycle else None,
+                                 "p90": round(cycle[int(len(cycle) * 0.9)], 1) if cycle else None},
+            "agents": agents, "quality": quality,
+            "at_risk": [{"id": t["id"], "title": t["title"], "status": t["status"], "holder": t["claimed_by"],
+                         "idle_hours": round((now - t["updated_at"]) / 3600, 1)}
+                        for t in tasks if t["status"] in ("blocked", "failed", "changes_requested")
+                        or (t["status"] == "claimed" and now - t["updated_at"] > 4 * 3600)],
+            "recent_checkpoints": [{"id": t["id"], "title": t["title"], "last": t["progress"].splitlines()[-1]}
+                                   for t in recent],
+            "tokens": self.token_report(workspace),
+        }
+
+    def validate_plan(self, tasks: list[dict]) -> list[dict]:
+        """Check a proposed breakdown: titles, known assignees, depends_on only on earlier keys (no cycles)."""
+        if not tasks:
+            raise StoreError("plan has no tasks")
+        if len(tasks) > 50:
+            raise StoreError("plan too large (max 50 tasks); split the requirement")
+        seen: set[str] = set()
+        out = []
+        for i, t in enumerate(tasks, 1):
+            key = str(t.get("key") or f"t{i}")
+            title = str(t.get("title") or "").strip()
+            if not title:
+                raise StoreError(f"plan task {key}: title required")
+            if key in seen:
+                raise StoreError(f"plan task key {key} is duplicated")
+            assignee = t.get("assignee") or "any"
+            if assignee != "any" and not self.get_agent(assignee):
+                raise StoreError(f"plan task {key}: no agent {assignee!r}")
+            deps = [str(d) for d in t.get("depends_on") or []]
+            bad = [d for d in deps if d not in seen]
+            if bad:
+                raise StoreError(f"plan task {key}: depends_on {bad} must refer to earlier tasks")
+            seen.add(key)
+            out.append({"key": key, "title": title, "detail": str(t.get("detail") or ""), "assignee": assignee,
+                        "requires": [str(r) for r in t.get("requires") or []], "depends_on": deps,
+                        "paths": [str(x) for x in t.get("paths") or []]})
+        return out
+
+    # ---------- artifacts ----------
+    ARTIFACT_KINDS = ("brd", "review", "email", "notes", "slides", "spec", "doc", "other")
+
+    def create_artifact(self, workspace: str | None, name: str, kind: str, by: str) -> dict:
+        if workspace:
+            self.require_workspace(workspace)
+        name = name.strip()
+        if not name or len(name) > 200 or "/" in name or "\\" in name or name.startswith("."):
+            raise StoreError("artifact name: 1-200 chars, no slashes, not starting with '.'")
+        if kind not in self.ARTIFACT_KINDS:
+            raise StoreError(f"kind must be one of {', '.join(self.ARTIFACT_KINDS)}")
+        try:
+            aid = self._x("insert into artifacts(workspace, name, kind, created_by, created_at) values(?,?,?,?,?)",
+                          (workspace, name, kind, by, _now()))
+        except sqlite3.IntegrityError as exc:
+            raise StoreError(f"artifact {name!r} already exists in this project; add a version instead", 409) from exc
+        return self.get_artifact(aid)
+
+    def get_artifact(self, aid: int, with_versions: bool = True) -> dict | None:
+        r = self._q("select * from artifacts where id=?", (aid,))
+        if not r:
+            return None
+        a = dict(r[0])
+        if with_versions:
+            a["versions"] = [dict(v) for v in self._q(
+                "select id, version, filename, sha256, size, summary, author, status, approval_id, task_id,"
+                " created_at from artifact_versions where artifact_id=? order by version", (aid,))]
+            a["notes"] = [dict(n) for n in self._q(
+                "select * from artifact_notes where artifact_id=? order by id", (aid,))]
+        return a
+
+    def require_artifact(self, aid: int) -> dict:
+        a = self.get_artifact(aid)
+        if not a:
+            raise StoreError(f"no artifact {aid}", 404)
+        return a
+
+    def list_artifacts(self, workspace: str | None = None) -> list[dict]:
+        if workspace:
+            rows = self._q("select id from artifacts where workspace=? order by kind, name", (workspace,))
+        else:
+            rows = self._q("select id from artifacts order by workspace, kind, name")
+        out = []
+        for r in rows:
+            a = self.get_artifact(r["id"])
+            a["pending"] = sum(1 for v in a["versions"] if v["status"] == "proposed")
+            a.pop("notes")
+            out.append(a)
+        return out
+
+    def add_version(self, aid: int, filename: str, path: str, sha: str, size: int, text: str, summary: str,
+                    author: str, status: str, task_id: int | None = None) -> dict:
+        with self._lock:
+            n = self._q("select coalesce(max(version), 0) + 1 as n from artifact_versions where artifact_id=?",
+                        (aid,))[0]["n"]
+            self._x("insert into artifact_versions(artifact_id, version, filename, path, sha256, size, text,"
+                    " summary, author, status, task_id, created_at) values(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (aid, n, filename, path, sha, size, text, summary, author, status, task_id, _now()))
+            if status == "current":
+                self._make_current(aid, n)
+        return self.get_version(aid, n)
+
+    def _make_current(self, aid: int, version: int) -> None:
+        self._x("update artifact_versions set status='superseded' where artifact_id=? and status='current'"
+                " and version != ?", (aid, version))
+        self._x("update artifact_versions set status='current' where artifact_id=? and version=?", (aid, version))
+        self._x("update artifacts set current_version=? where id=?", (version, aid))
+
+    def get_version(self, aid: int, version: int | None = None) -> dict:
+        a = self.require_artifact(aid)
+        v = version or a["current_version"]
+        if v is None:  # nothing approved yet: show the latest proposal
+            v = max((x["version"] for x in a["versions"]), default=None)
+        r = self._q("select * from artifact_versions where artifact_id=? and version=?", (aid, v))
+        if not r:
+            raise StoreError(f"artifact {aid} has no version {v}", 404)
+        return dict(r[0])
+
+    def set_version_approval(self, aid: int, version: int, approval_id: int) -> None:
+        self._x("update artifact_versions set approval_id=? where artifact_id=? and version=?",
+                (approval_id, aid, version))
+
+    def decide_version(self, aid: int, version: int, approve: bool) -> dict:
+        v = self.get_version(aid, version)
+        if v["status"] != "proposed":
+            raise StoreError(f"version {version} is {v['status']}, not proposed", 409)
+        if approve:
+            self._make_current(aid, version)
+        else:
+            self._x("update artifact_versions set status='rejected' where artifact_id=? and version=?",
+                    (aid, version))
+        return self.get_version(aid, version)
+
+    def add_artifact_note(self, aid: int, author: str, text: str, version: int | None = None) -> dict:
+        self.require_artifact(aid)
+        nid = self._x("insert into artifact_notes(artifact_id, version, author, text, created_at)"
+                      " values(?,?,?,?,?)", (aid, version, author, text, _now()))
+        return dict(self._q("select * from artifact_notes where id=?", (nid,))[0])
+
+    def recovery_report(self) -> dict:
+        now = _now()
+        agents = {a["name"]: a for a in self.list_agents()}
+        held = self.list_tasks(status="claimed")
+        return {
+            "held_by_offline_agents": [t for t in held if agents.get(t["claimed_by"], {}).get("status") == "offline"],
+            "lease_expiring_soon": [t for t in held if t["lease_expires"] and t["lease_expires"] - now < 120],
+            "blocked": self.list_tasks(status="blocked"),
+            "failed": self.list_tasks(status="failed"),
+            "stalled_prs": [t for t in self.list_tasks()
+                            if t["status"] in ("review", "changes_requested", "approved")
+                            and now - t["updated_at"] > 3600],
+            "pending_approvals": self.list_approvals("pending"),
+            "locks": self.list_locks(),
+        }
+
+    # ---------- locks ----------
+    def acquire_lock(self, resource: str, holder: str, ttl: float = 600) -> dict:
+        with self._lock:
+            now = _now()
+            self._x("delete from locks where expires_at < ?", (now,))
+            r = self._q("select * from locks where resource=?", (resource,))
+            if r and r[0]["holder"] != holder:
+                raise StoreError(f"{resource!r} is locked by {r[0]['holder']}", 409)
+            self._x(
+                "insert or replace into locks(resource, holder, expires_at) values(?,?,?)",
+                (resource, holder, now + ttl),
+            )
+            return {"resource": resource, "holder": holder, "expires_at": now + ttl}
+
+    def release_lock(self, resource: str, holder: str, force: bool = False) -> bool:
+        r = self._q("select * from locks where resource=?", (resource,))
+        if not r:
+            return False
+        if r[0]["holder"] != holder and not force:
+            raise StoreError(f"{resource!r} is locked by {r[0]['holder']}", 403)
+        self._x("delete from locks where resource=?", (resource,))
+        return True
+
+    def list_locks(self) -> list[dict]:
+        self._x("delete from locks where expires_at < ?", (_now(),))
+        return [_row(r) for r in self._q("select * from locks order by resource")]
+
+    # ---------- approvals ----------
+    def request_approval(self, room: str, requester: str, action: str, detail: str = "", kind: str = "generic",
+                         task_id: int | None = None) -> dict:
+        self.require_room(room)
+        aid = self._x(
+            "insert into approvals(room, requester, action, detail, kind, task_id, created_at) values(?,?,?,?,?,?,?)",
+            (room, requester, action, detail, kind, task_id, _now()),
+        )
+        return self.get_approval(aid)
+
+    def pending_merge_approval(self, task_id: int) -> dict | None:
+        r = self._q("select * from approvals where kind='merge' and task_id=? and status='pending'", (task_id,))
+        return _row(r[0]) if r else None
+
+    def get_approval(self, aid: int) -> dict | None:
+        r = self._q("select * from approvals where id=?", (aid,))
+        return _row(r[0]) if r else None
+
+    def list_approvals(self, status: str | None = None) -> list[dict]:
+        if status:
+            rows = self._q("select * from approvals where status=? order by id desc", (status,))
+        else:
+            rows = self._q("select * from approvals order by id desc limit 200")
+        return [_row(r) for r in rows]
+
+    def decide_approval(self, aid: int, by: str, approve: bool, reason: str = "") -> dict:
+        a = self.get_approval(aid)
+        if not a:
+            raise StoreError(f"no approval {aid}", 404)
+        if a["status"] != "pending":
+            raise StoreError(f"approval {aid} already {a['status']}", 409)
+        self._x(
+            "update approvals set status=?, decided_by=?, reason=?, decided_at=? where id=?",
+            ("approved" if approve else "rejected", by, reason, _now(), aid),
+        )
+        return self.get_approval(aid)
+
+    # ---------- memory ----------
+    def remember(self, agent: str, key: str, value: str) -> None:
+        self._x(
+            "insert or replace into memory(agent, key, value, updated_at) values(?,?,?,?)", (agent, key, value, _now())
+        )
+
+    def recall(self, agent: str, key: str | None = None) -> list[dict]:
+        if key:
+            rows = self._q("select * from memory where agent=? and key=?", (agent, key))
+        else:
+            rows = self._q("select * from memory where agent=? order by key", (agent,))
+        return [_row(r) for r in rows]
+
+    def forget(self, agent: str, key: str) -> None:
+        self._x("delete from memory where agent=? and key=?", (agent, key))

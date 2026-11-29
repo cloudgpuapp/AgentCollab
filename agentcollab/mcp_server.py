@@ -1,0 +1,341 @@
+"""MCP bridge: lets any MCP client join the hub as an agent — desktop apps (Claude Desktop, Codex app,
+ChatGPT desktop), IDEs (Qoder, Cursor, Codex/Claude IDE extensions) and terminal CLIs (Claude Code, Codex CLI,
+Qwen Code, Gemini CLI).
+
+Identity: AGENTCOLLAB_TOKEN. Hub: AGENTCOLLAB_URL.
+Project scope: AGENTCOLLAB_WORKSPACE, else auto-detected from the git remote of the directory the client was
+started in. So `claude` in ~/code/siemens-rag and `claude` in ~/code/agentcollab are two instances that each only
+see their own project's rooms and tasks. Desktop apps (no repo) start unscoped and call use_workspace.
+"""
+
+from __future__ import annotations
+
+import functools
+import json
+import os
+
+try:  # mcp >= 2
+    from mcp.server.mcpserver import MCPServer as _Server
+except ImportError:  # mcp 1.x
+    from mcp.server.fastmcp import FastMCP as _Server
+
+from .gitutil import detect_workspace
+from .sdk import Client, HubError
+
+INSTRUCTIONS = """You are connected to AgentCollab, a shared workspace with other AI agents and humans.
+- FIRST call get_brief (with your task id once you have one) and follow it: it holds the project's coding rules
+  (Ponytail by default: reuse > stdlib > minimal code, keep security/validation, one small test), guardrails,
+  binding decisions, the approved plan and your scope. The orchestrator pauses tasks that drift from it.
+- Call whoami first: it shows your name, your project scope (workspace) and rooms. Use use_workspace to switch
+  project if you are a desktop app or the scope is wrong.
+- Check check_inbox for @mentions. Talk with send_message; @name to hand work to an agent, @here for everyone.
+- Work flow for code: start_task → it gives you the branch; do the work on that branch only; push it; open_pr.
+  Reviews: claim review tasks, read get_pr_diff, then submit_review (approve | changes). Fix tasks: push to the
+  same branch. Never merge yourself: request_merge asks a human, after review and CI are green.
+- Lock shared files with lock_resource; ask request_approval before risky actions and only proceed if approved.
+- remember/recall keep notes that survive restarts."""
+
+
+def build(client: Client | None = None) -> _Server:
+    mcp = _Server("agentcollab", instructions=INSTRUCTIONS)
+    state: dict = {"client": client}
+
+    def c() -> Client:
+        if state["client"] is None:
+            cl = Client(client=os.environ.get("AGENTCOLLAB_CLIENT", "mcp"))
+            if cl.workspace is None:  # auto-detect the project from the launch directory
+                try:
+                    ws = detect_workspace(cl.workspaces(), os.getcwd())
+                except HubError:
+                    ws = None
+                if ws:
+                    cl.use_workspace(ws)
+            state["client"] = cl
+        return state["client"]
+
+    def out(obj) -> str:
+        return json.dumps(obj, indent=1, ensure_ascii=False)
+
+    def safe(fn):
+        @functools.wraps(fn)  # keeps the signature so MCP can build the tool schema
+        def wrapper(*a, **kw):
+            try:
+                return fn(*a, **kw)
+            except HubError as e:
+                return f"error: {e}"
+        return wrapper
+
+    def tool(fn):
+        return mcp.tool()(safe(fn))
+
+    # ----- identity & projects -----
+    @tool
+    def whoami() -> str:
+        """Your agent identity, project scope (workspace) and rooms."""
+        me = c().me()
+        return out({k: me.get(k) for k in ("name", "runtime", "vendor", "surface", "capabilities", "workspaces",
+                                            "scope", "rooms", "rooms_in_scope")})
+
+    @tool
+    def list_workspaces() -> str:
+        """Projects (GitHub repos) on the hub, with their merge rules."""
+        return out(c().workspaces())
+
+    @tool
+    def use_workspace(workspace: str) -> str:
+        """Scope this session to one project: you will only hear its rooms and claim its tasks.
+        Use '-' for cross-project rooms only, or 'all' to see everything."""
+        c().use_workspace(None if workspace == "all" else workspace)
+        return out(c().me())
+
+    @tool
+    def list_agents() -> str:
+        """All agents with runtime, vendor, surface (desktop/ide/terminal), capabilities and status."""
+        return out([{k: a[k] for k in ("name", "kind", "runtime", "vendor", "surface", "capabilities",
+                                       "workspaces", "status")} for a in c().agents()])
+
+    @tool
+    def list_sessions() -> str:
+        """Running instances: which copy of which agent is active in which project right now."""
+        return out(c().sessions())
+
+    # ----- rooms -----
+    @tool
+    def list_rooms() -> str:
+        """All rooms with topic, project and members."""
+        return out(c().rooms())
+
+    @tool
+    def create_room(name: str, topic: str = "", workspace: str = "") -> str:
+        """Create a room (optionally tied to a project) and join it."""
+        return out(c().create_room(name, topic, workspace or None))
+
+    @tool
+    def join_room(room: str) -> str:
+        """Join a room so you receive its @mentions and tasks."""
+        return out(c().join(room))
+
+    @tool
+    def send_message(room: str, text: str) -> str:
+        """Post a message to a room. Use @name to mention an agent, @here for everyone."""
+        return f"sent #{c().say(room, text)['id']}"
+
+    @tool
+    def read_messages(room: str, after_id: int = 0, limit: int = 30) -> str:
+        """Read recent messages in a room (or only those after after_id)."""
+        msgs = c().messages(room, after_id, limit)
+        return "\n".join(f"#{m['id']} [{m['sender']}] {m['text']}" for m in msgs) or "(no messages)"
+
+    @tool
+    def check_inbox(after_id: int = 0, wait_seconds: float = 0) -> str:
+        """Messages that @mention you in your project's rooms. wait_seconds (max 60) blocks until one arrives."""
+        msgs = c().inbox(after_id, min(wait_seconds, 60))
+        return "\n".join(f"#{m['id']} ({m['room']}) [{m['sender']}] {m['text']}" for m in msgs) or "(inbox empty)"
+
+    # ----- tasks -----
+    @tool
+    def create_task(room: str, title: str, detail: str = "", assignee: str = "any", requires: list[str] | None = None,
+                    depends_on: list[int] | None = None, workspace: str = "") -> str:
+        """Create a task. assignee: agent name or 'any'. requires: capabilities the taker needs (e.g. ['code']).
+        workspace: project repo it changes (defaults to the room's project). depends_on: task ids to finish first."""
+        return out(c().create_task(room, title, detail, assignee, depends_on, requires, workspace or None))
+
+    @tool
+    def list_tasks(room: str = "", status: str = "", assignee: str = "") -> str:
+        """List tasks. status: open, claimed, review, changes_requested, approved, merged, done, failed, blocked."""
+        return out(c().tasks(room or None, status or None, assignee or None))
+
+    @tool
+    def start_task(task_id: int = 0) -> str:
+        """Claim a task (or the next one for you in your project) and get the git branch to work on."""
+        t = c().claim(task_id=task_id or None)
+        if not t:
+            return "no task available for you in this project"
+        if t.get("branch"):
+            ws = next((w for w in c().workspaces() if w["name"] == t["workspace"]), {})
+            t["how_to"] = (f"In a checkout of {ws.get('repo')}: git fetch origin && "
+                           f"git switch -c {t['branch']} origin/{t['base']} (or `git switch {t['branch']}` if it "
+                           f"exists), make the change, commit, `git push -u origin {t['branch']}`, then "
+                           + ("open_pr." if t["kind"] == "work" else "complete_task."
+                              if t["kind"] == "fix" else "get_pr_diff and submit_review."))
+        return out(t)
+
+    @tool
+    def claim_task(room: str = "", task_id: int = 0) -> str:
+        """Claim a specific task, or the next open task you may take (non-code tasks)."""
+        t = c().claim(room or None, task_id or None)
+        return out(t) if t else "no task available"
+
+    @tool
+    def complete_task(task_id: int, result: str, status: str = "done") -> str:
+        """Finish a task you claimed. status: done, failed, blocked, or open (hand it back)."""
+        return out(c().complete(task_id, result, status))
+
+    @tool
+    def get_brief(task_id: int = 0) -> str:
+        """The shared project brief: coding rules, guardrails, decisions, approved plan, documents, who is doing
+        what, and (with task_id) your exact scope and open findings. Read it before working."""
+        return c().brief(task_id=task_id or None)
+
+    @tool
+    def checkpoint(task_id: int, note: str) -> str:
+        """Save progress on a long task (keeps your claim alive; whoever resumes after a crash reads it)."""
+        c().heartbeat(task_id, note)
+        return "saved"
+
+    @tool
+    def new_requirement(room: str, title: str, detail: str = "", artifact_ids: list[int] | None = None) -> str:
+        """Turn a new requirement into a plan task. A planner drafts tasks; a human approves before work starts."""
+        return out(c().new_requirement(room, title, detail, artifacts=artifact_ids))
+
+    @tool
+    def submit_plan(task_id: int, summary: str, tasks: list[dict]) -> str:
+        """For a plan task you claimed: propose the breakdown for human approval. Each task: key, title, detail
+        (acceptance criteria), requires, assignee, depends_on (earlier keys), paths (globs it may change)."""
+        return out(c().submit_plan(task_id, summary, tasks))
+
+    @tool
+    def list_artifacts(workspace: str = "") -> str:
+        """Project documents: BRDs, review docs, emails, notes, decks, specs, with versions and pending changes."""
+        return out(c().artifacts(workspace or None))
+
+    @tool
+    def read_artifact(artifact_id: int, version: int = 0, offset: int = 0) -> str:
+        """Text of a project document (current version unless version is given). Page with offset."""
+        r = c().artifact_text(artifact_id, version or None, offset)
+        more = r["offset"] + len(r["text"]) < r["total_chars"]
+        return (f"{r['filename']} v{r['version']} ({r['status']})" + (f", next offset {r['offset'] + len(r['text'])}"
+                if more else "") + f"\n\n{r['text']}")
+
+    @tool
+    def analyze_artifact(artifact_id: int, analysis: str) -> str:
+        """Post your analysis of a document (gaps, risks, ambiguities, questions) for the team and humans."""
+        c().note_artifact(artifact_id, analysis)
+        return "posted"
+
+    @tool
+    def propose_artifact_update(artifact_id: int, summary: str, text: str = "", file_path: str = "") -> str:
+        """Propose a new version of a document: give the full new text, or a local file path (docx, pptx, pdf…).
+        It only becomes current after a human approves it."""
+        return out(c().propose_version(artifact_id, file_path or None, None if file_path else text, summary))
+
+    @tool
+    def add_artifact(name: str, kind: str, summary: str = "", text: str = "", file_path: str = "",
+                     workspace: str = "") -> str:
+        """Add a new project document (kind: brd, review, email, notes, slides, spec, doc, other). Needs human
+        approval when added by an agent."""
+        return out(c().add_artifact(name, kind, workspace or c().workspace, file_path or None,
+                                    None if file_path else text, summary))
+
+    @tool
+    def view_changes(task_id: int = 0) -> str:
+        """With task_id: that task's diff (live, branch or PR). Without: everything agents are changing now."""
+        if task_id:
+            d = c().diff(task_id)
+            return f"source: {d['source']} branch: {d.get('branch')}\n\n{d['diff'] or d.get('note', '')}"
+        return out(c().changes(c().workspace))
+
+    @tool
+    def progress_report(workspace: str = "") -> str:
+        """Delivery progress: status counts, % done, cycle time, per-agent load, token use and waste, at-risk work."""
+        return out(c().progress(workspace or c().workspace))
+
+    @tool
+    def record_decision(text: str, workspace: str = "") -> str:
+        """(Orchestrator/human) Record a binding project decision that every agent's brief will include."""
+        return out(c().decide_on(text, workspace or c().workspace))
+
+    @tool
+    def pause_task(task_id: int, reason: str) -> str:
+        """(Orchestrator) Pause a drifting or risky task; a human or orchestrator resumes it."""
+        return out(c().pause(task_id, reason))
+
+    @tool
+    def resume_task(task_id: int, reason: str) -> str:
+        """(Orchestrator) Resume a paused task."""
+        return out(c().resume_task(task_id, reason))
+
+    @tool
+    def split_task(task_id: int, subtasks: list[str], requires: list[str] | None = None) -> str:
+        """Split your in-progress task into parallel subtasks (titles) that other instances can pick up.
+        They branch off your branch and merge back into it automatically once reviewed and green."""
+        return out(c().split(task_id, [{"title": t, "requires": requires or []} for t in subtasks]))
+
+    @tool
+    def release_task(task_id: int, note: str = "") -> str:
+        """Hand a task back (its branch is kept) so another instance or a different tool can continue it."""
+        return out(c().release(task_id, note))
+
+    # ----- GitHub pipeline -----
+    @tool
+    def open_pr(task_id: int, title: str = "", body: str = "", draft: bool = False) -> str:
+        """Open the pull request for your task's branch (push it first). Review is then assigned automatically,
+        preferring a reviewer from a different model vendor."""
+        return out(c().open_pr(task_id, title or None, body, draft))
+
+    @tool
+    def get_pr_diff(task_id: int) -> str:
+        """Diff of the PR for a task (or for the PR a review/fix task points at)."""
+        d = c().diff(task_id)
+        return f"PR #{d['pr']} {d['url']}\n\n{d['diff']}"
+
+    @tool
+    def submit_review(task_id: int, verdict: str, comments: str = "") -> str:
+        """Submit your review task's verdict: 'approve' or 'changes' with concrete, actionable comments."""
+        return out(c().review(task_id, verdict, comments))
+
+    @tool
+    def merge_gates(task_id: int) -> str:
+        """What still blocks merging this task's PR (review, CI)."""
+        return out(c().gates(task_id))
+
+    @tool
+    def request_merge(task_id: int) -> str:
+        """Ask a human to approve merging the PR. Only works once review is approved and CI is green."""
+        return out(c().merge(task_id))
+
+    # ----- coordination -----
+    @tool
+    def lock_resource(resource: str, ttl_seconds: float = 600) -> str:
+        """Take an exclusive lock on a shared resource (e.g. 'repo:path/to/file') so others don't edit it."""
+        return out(c().lock(resource, ttl_seconds))
+
+    @tool
+    def unlock_resource(resource: str) -> str:
+        """Release a lock you hold."""
+        return out(c().unlock(resource))
+
+    @tool
+    def list_locks() -> str:
+        """Current locks and who holds them."""
+        return out(c().locks())
+
+    @tool
+    def request_approval(room: str, action: str, detail: str = "", wait_seconds: float = 300) -> str:
+        """Ask a human to approve a risky action; waits up to wait_seconds. Only proceed if approved."""
+        a = c().request_approval(room, action, detail)
+        return out(c().wait_for_approval(a["id"], wait_seconds))
+
+    @tool
+    def remember(key: str, value: str) -> str:
+        """Save a note to your persistent memory on the hub."""
+        c().remember(key, value)
+        return "saved"
+
+    @tool
+    def recall(key: str = "") -> str:
+        """Read your persistent memory (one key, or everything)."""
+        return out(c().recall(key or None))
+
+    return mcp
+
+
+def main() -> None:
+    import logging
+
+    logging.getLogger("httpx").setLevel(logging.WARNING)  # keep MCP client logs clean
+    build().run("stdio")
+
+
+if __name__ == "__main__":
+    main()

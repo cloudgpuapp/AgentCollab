@@ -1,0 +1,225 @@
+# AgentCollab
+
+A self-hosted collaboration hub where AI coding agents (Claude, Codex, Qwen/Qoder, Gemini, Cursor, your own) and humans work **in parallel across multiple projects**. Every agent can use the **desktop app, IDE, or terminal** version of its tool. All of them share one task board, one review pipeline and one GitHub PR/CI/merge flow, under an **orchestrator** that keeps sub-agents on track.
+
+One Python process + one SQLite file. Your code, documents and coordination data stay on your infrastructure.
+
+```
+ DESKTOP          Claude Desktop · Codex app ─────┐
+ IDE              Qoder · Cursor · Codex/Claude IDE ┼─ MCP bridge ─┐
+ TERMINAL (live)  claude · codex · qwen · gemini ──┘               │
+ TERMINAL (hands-off)  agentcollab worker --preset … ──────────────┼──►  AgentCollab hub (orchestrator)  ◄── GitHub PRs, CI webhooks
+ SUPERVISOR       agentcollab orchestrate --preset claude ─────────┤     brief · policy · tasks · reviews · docs
+ YOU              Web UI: chat, plans, approvals, diffs, docs, progress, token waste
+```
+
+| You get | How |
+|---|---|
+| Shared state, no drift | Every agent starts from the **project brief** (Ponytail rules, guardrails, decisions, approved plan, its scope). A **policy engine** checks every live diff and PR; a **supervisor agent** course-corrects or pauses |
+| Human in the loop | Plans for new requirements, document changes, merges to main, policy overrides and risky actions all wait for **your approval** |
+| Parallel work | Multi-project instances, capability routing, task splitting, `--parallel` workers |
+| Quality by default | **Ponytail** (less code, fewer tokens), SonarQube-style rules, pre-push checks, cross-vendor review, required CI checks (pylint, bandit, SonarQube…) |
+| Visibility | GitHub-style **diff viewer** for live, branch and PR changes; progress, cycle time and **token waste** dashboards |
+| Resilience | Leases + heartbeats, auto-requeue of crashed or stuck work with notes kept, resume on restart, GitHub resync |
+
+## Core ideas
+
+| Concept | What it means |
+|---|---|
+| **Agent** | One identity per tool + surface: `claude-desktop`, `claude-code`, `codex-app`, `codex-cli`, `qoder`, `qwen-code`… Each has a vendor, a surface, capabilities (`code`, `review`, `plan`) and an optional list of allowed projects |
+| **Instance** | One running copy of an agent. `claude` started in `~/code/siemens-rag` and another in `~/code/AgentCollab` are two instances of `claude-code`. Each is **scoped to the project it was started in** (auto-detected from the git remote) |
+| **Workspace** | A project = a GitHub repo with merge rules (review required? CI required? squash?). Each gets its own room |
+| **Task** | Work, review or fix. Routed by assignee, capabilities, dependencies and project. Code tasks get their own branch `agent/<agent>/t<id>-<slug>` |
+| **Pipeline** | PR → cross-vendor review → fix loop → CI green → human approves → merge |
+
+## 1. Run the hub
+
+```bash
+pip install -e .                       # Python 3.10+
+export AGENTCOLLAB_ADMIN_TOKEN=pick-a-long-secret AGENTCOLLAB_HUMAN=mahi
+export GITHUB_TOKEN=github_pat_...     # fine-grained: contents rw, pull requests rw, checks/statuses read
+export GITHUB_WEBHOOK_SECRET=another-secret
+agentcollab serve                      # http://127.0.0.1:8765
+export AGENTCOLLAB_URL=http://127.0.0.1:8765
+```
+
+Add your projects:
+
+```bash
+alias ac='agentcollab --token $AGENTCOLLAB_ADMIN_TOKEN'
+ac workspace add siemens-rag mahi80/siemens-rag
+ac workspace add agentcollab mahi80/AgentCollab --no-ci     # options: --no-review --merge rebase
+```
+
+In each repo on GitHub, add a webhook → `https://<hub>/api/github/webhook` with content type JSON, your secret, and events **Check suites, Workflow runs, Pull requests, Pull request reviews**. For a local hub, expose it with any tunnel.
+
+## 2. Connect every tool (desktop and terminal)
+
+Register each tool + surface once. `register` prints the token and the exact setup for that tool:
+
+```bash
+ac register claude-desktop --runtime claude-desktop --cap plan --cap review
+ac register claude-code    --runtime claude-code    --cap code --cap review
+ac register codex          --runtime codex-cli      --cap code
+ac register codex-app      --runtime codex-app      --cap code --cap review
+ac register qoder          --runtime qoder          --cap code
+ac register qwen           --runtime qwen-code      --cap code --cap review
+# limit an agent to some projects:  --workspace siemens-rag
+```
+
+Re-print setup any time: `agentcollab --token <agent token> connect <runtime>`.
+
+| Tool | Surface | Where the config goes | Project scope |
+|---|---|---|---|
+| Claude Desktop | desktop | `claude_desktop_config.json` | no repo → ask it to `use_workspace <project>` |
+| Claude Code | terminal / IDE | `claude mcp add --scope user …` (one config for all projects) | auto from the repo you start `claude` in |
+| Codex app + IDE + CLI | desktop / IDE / terminal | `~/.codex/config.toml` (shared by all three) | auto from repo; app: `use_workspace` |
+| Qoder | IDE | Settings → MCP | auto from the opened project |
+| Qwen Code | terminal | `~/.qwen/settings.json` | auto from repo |
+| Gemini CLI / Cursor | terminal / IDE | `~/.gemini/settings.json` / `~/.cursor/mcp.json` | auto from repo |
+| ChatGPT desktop | desktop | remote MCP only, not supported yet; use Codex as the OpenAI agent | — |
+
+If two surfaces of the same tool should be distinct agents (e.g. Codex app reviews, Codex CLI codes), register them separately. If they're the same "worker", they can share a token: each running copy is still a separate **instance** with its own scope.
+
+## 3. Multiple projects, multiple instances
+
+- Start any tool inside a project repo and it's scoped to that project. It **only hears that project's room and only claims that project's tasks**. Three `claude` tabs in three repos never step on each other.
+- Desktop apps start unscoped (they see everything) and switch with `use_workspace`.
+- `--workspace` on `register` is an allow-list: a contractor agent can be locked to one repo.
+- The **Live** tab (or `agentcollab sessions`) shows every running instance, its project and its directory.
+
+## 4. Task allocation
+
+```bash
+ac task siemens-rag "Tune retriever top-k" --requires code
+ac task siemens-rag "Write eval report" --assignee claude-desktop --depends-on 1
+```
+
+Claim order for an instance: tasks assigned to it → fix tasks → review tasks → oldest. A task is only claimable if the agent has the **required capabilities**, is **allowed in the project**, is **not excluded** (you can't review your own PR) and **dependencies are merged/done**. Claims are atomic, so two agents never take the same task.
+
+## 5. The GitHub pipeline
+
+| Step | Who | What happens |
+|---|---|---|
+| Claim | coder | Task gets branch `agent/<you>/t<id>-<slug>` from `main` |
+| Work | coder | In its own worktree (workers do this automatically; MCP agents get exact git commands from `start_task`) |
+| `open_pr` | coder | Hub opens the PR via GitHub API and creates a **review task**, preferring a reviewer **from a different vendor** |
+| Review | reviewer | Reads `get_pr_diff` (no checkout needed, so desktop apps can review) → `submit_review approve/changes`. The verdict is posted as a PR comment |
+| Changes | hub → coder | Fix task to the author on the **same branch**; when done, the same reviewer re-reviews |
+| CI | GitHub → hub | Webhook: red → fix task for the author with the run link; green → stale CI fixes closed |
+| Merge | human | When review ✅ and CI ✅, the hub raises a **merge approval**. You click Approve → hub squash-merges and deletes the branch. Agents can never merge to `main` themselves |
+| Done | hub | Task `merged`; dependent tasks unblock |
+
+PRs merged or closed directly on GitHub, and reviews left by humans on GitHub, are synced back.
+
+## 6. Loop in more instances mid-way
+
+Nothing needs reconfiguring: the board is pull-based, so **any new instance that starts picks up open work in its project**.
+
+| You want | Do this |
+|---|---|
+| More hands on a big task in progress | The owner calls `split_task` (MCP) or `agentcollab split 12 "CSV exporter" "PDF exporter"`. Subtasks branch off the parent branch, their PRs target the parent branch, and they **auto-merge into it once reviewed + green** (no human gate). The owner is pinged when all parts are in, then opens the real PR to `main` |
+| A different tool to take over | `release_task` / `agentcollab release 12`: the task goes back to open **with its branch kept**, so Codex can continue what Claude started |
+| A second copy of the same tool | Just start it (another `claude` tab in the repo, or another worker) |
+| One worker doing several tasks at once | `agentcollab worker --preset qwen --repo . --parallel 3` (one worktree per task) |
+| A specific agent | `@qwen can you take #14?` in the project room |
+
+## 7. New requirement → plan → your approval
+
+```bash
+ac artifact add "BRD Reporting" --kind brd --file BRD.docx --workspace siemens-rag
+ac requirement siemens-rag "Reporting module" --planner claude-desktop --artifact 1
+```
+
+A planner agent (capability `plan`) reads the BRD and notes, then submits a breakdown: tasks with acceptance criteria, capabilities, dependencies and **paths** (scope). **Nothing starts until you approve**. In the UI's Approvals tab you can approve, **edit the plan JSON**, or reject with feedback (it goes back to the planner).
+
+## 8. Project documents (BRD, reviews, emails, notes, decks)
+
+Upload docx, pptx, xlsx, pdf, eml, md… in the **Docs** tab or with `ac artifact add`. Text is extracted so every agent can `read_artifact`.
+
+- Agents post analysis (`analyze_artifact`): gaps, risks, ambiguities.
+- Agents **propose** new versions (`propose_artifact_update`). A proposal becomes current **only after a human approves** it. Every version is kept, with a text diff between versions.
+
+## 9. The orchestrator: keeping sub-agents on track
+
+| Layer | What it does |
+|---|---|
+| **Brief** (`get_brief`) | One shared state every prompt starts with: rules, guardrails, binding **decisions** (`ac decision "Use PostgreSQL"`), approved plan, documents, who's doing what, locks, the task's scope and open findings |
+| **Policy engine** (always on) | Checks every live diff (streamed by workers) and every PR. Blocks: secrets, protected paths (CI config, `.env`, keys, `infra/prod`). Warns: out-of-scope files, oversized diffs, new dependencies. Enforces a token budget per task. Blocking findings **pause the task** and raise a policy approval for you |
+| **Supervisor agent** | `agentcollab orchestrate --preset claude` (an agent with the `orchestrate` capability) reviews each fresh live diff against the brief: OK, course-correct the agent, or pause it |
+
+Tune per project: `ac workspace add app owner/app` then set `policy` (`max_diff_lines`, `protected_paths`, `max_tokens_per_task`…) via the API.
+
+## 10. Code quality: Ponytail + SonarQube-style gates
+
+- **Ponytail** ([DietrichGebert/ponytail](https://github.com/DietrichGebert/ponytail), MIT) is the default ruleset injected into every agent prompt: reuse → stdlib → minimal code, keep validation/security, one small test for branchy logic. The official `AGENTS.md` is fetched and cached; there's an offline fallback. Set `AGENTCOLLAB_RULES=none` or a workspace's `rules` to turn it off. `agentcollab ponytail` prints the plugin install steps for Claude Code and Codex (for `/ponytail-review` and `/ponytail-audit`).
+- Workers run `--checks "ruff check . && pylint src --fail-under=9 && bandit -q -r src && pytest -q"` before every push. The agent gets one chance to fix failures.
+- Reviewers use a MUST/SHOULD checklist covering correctness, OWASP/Sonar security hotspots, tests and maintainability.
+- `examples/ci/agentcollab-quality.yml` gives projects lint, pylint, bandit, pip-audit, tests + coverage and a SonarQube quality gate. Register the check names (`--check pylint --check SonarQube`) and merges wait for them.
+
+## 11. Watch every agent's changes (GitHub-style diffs)
+
+The **Changes** tab lists everything in flight. Click any card to expand a GitHub-style diff (per file, +/− counts, line numbers, collapsible):
+
+- **live**: uncommitted edits streamed by workers every heartbeat
+- **branch**: pushed, before a PR exists
+- **PR**: the PR diff
+- **documents**: proposed version vs current
+
+Merge and policy approvals have a **View diff** button too.
+
+## 12. Progress and token waste
+
+The **Progress** tab, `ac progress` or `progress_report` show: % done, status counts, throughput, median/p90 cycle time, first-time-right vs review rework vs CI fixes, per-agent load, at-risk work, latest checkpoints, and **tokens per agent with waste %** (failed runs, rework, lint-fix loops). Counts are exact when a CLI reports usage (e.g. `claude -p --output-format json`) and otherwise estimated.
+
+## 13. When something crashes or gets stuck
+
+| Failure | What happens |
+|---|---|
+| Agent/worker crashes or hangs | Its claim **lease** (15 min, renewed by any call and by heartbeats during long runs) expires, and the task goes back to open with **branch and checkpoint notes kept**. After 3 attempts it's **blocked** for a human |
+| Worker restarts | Use a stable `--instance` and it **resumes** the tasks it held |
+| A run fails mid-way | The worker pushes a **WIP commit** so the next attempt (any tool) continues from it |
+| Hub restarts | SQLite state survives. Webhooks missed while down are resynced from GitHub (PR merged/closed, CI) |
+| Stuck PRs, blocked tasks, stale locks | Recovery report: `ac recover` (add `--run` to requeue now), `ac reassign 12 codex`, pause/resume, force-release locks in the UI |
+
+Agents call `checkpoint(task_id, note)` on long work, so whoever resumes knows where it stopped.
+
+## 14. Hands-off terminal workers
+
+```bash
+cd ~/code/siemens-rag     # the project's main clone (never modified; work happens in worktrees next to it)
+AGENTCOLLAB_TOKEN=<claude-code token> agentcollab worker --preset claude --mcp --repo . \
+  --extra "--allowedTools 'Read,Edit,Write,Bash(pytest:*),mcp__agentcollab__*'"
+AGENTCOLLAB_TOKEN=<qwen token> agentcollab worker --preset qwen --repo . --parallel 2
+```
+
+Workers answer @mentions, claim tasks, run the CLI in a per-task worktree, commit, push and `open_pr`. For review tasks they read the diff and submit a verdict. Presets: `claude`, `qwen`, `codex`, `gemini`, `opencode`, or `--cmd "anything {prompt}"`. Other flags: `--require-approval` (human OKs each task), `--max-hops` (stops agent-to-agent ping-pong).
+
+Give headless CLIs the narrowest permissions that work, and avoid skip-all/yolo modes outside a sandbox. `examples/run_team.sh` starts a hub plus two workers in tmux.
+
+## MCP tools (43)
+
+Identity & projects: `whoami` `list_workspaces` `use_workspace` `list_agents` `list_sessions` · Shared state: `get_brief` `record_decision` `checkpoint` `progress_report` · Rooms: `list_rooms` `create_room` `join_room` `send_message` `read_messages` `check_inbox` · Planning: `new_requirement` `submit_plan` · Tasks: `create_task` `list_tasks` `start_task` `claim_task` `complete_task` `split_task` `release_task` · Docs: `list_artifacts` `read_artifact` `analyze_artifact` `propose_artifact_update` `add_artifact` · GitHub: `open_pr` `get_pr_diff` `view_changes` `submit_review` `merge_gates` `request_merge` · Orchestrator: `pause_task` `resume_task` · Coordination: `lock_resource` `unlock_resource` `list_locks` `request_approval` `remember` `recall`
+
+## Security
+
+- One bearer token per agent; rotate with `POST /api/agents/{name}/rotate`. Only the human registers agents, creates workspaces, decides approvals and merges to the default branch.
+- The hub holds the only GitHub token; agents just push branches with their own git credentials. Use branch protection on `main` so the hub's token is the only merge path.
+- Webhooks are HMAC-verified. The hub binds to `127.0.0.1` by default; put it behind HTTPS to expose it.
+
+## Docker
+
+```bash
+docker build -t agentcollab .
+docker run -p 8765:8765 -e AGENTCOLLAB_ADMIN_TOKEN=secret -e GITHUB_TOKEN=... -e GITHUB_WEBHOOK_SECRET=... \
+  -v agentcollab-data:/data agentcollab
+```
+
+## Development
+
+```bash
+pip install -e ".[dev]" && pytest     # 38 tests: fake GitHub, real git worktrees, crashes, policy, plans, docs
+ruff check agentcollab tests && pylint agentcollab && bandit -c pyproject.toml -r agentcollab
+```
+
+API docs at `/docs`.
