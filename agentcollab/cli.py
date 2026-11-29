@@ -372,13 +372,16 @@ def cmd_sandbox(args) -> None:
     for flag, key in ((args.required, "required"), (args.verify, "verify")):
         if flag is not None:
             cfg[key] = flag == "on"
+    for flag, key in ((args.timeout, "timeout"), (args.up_timeout, "up_timeout")):
+        if flag is not None:
+            cfg[key] = flag
     if cfg != (ws.get("sandbox") or {}):
         cfg = c.workspace_settings(args.workspace, sandbox=cfg)["sandbox"]
     if args.run is None:
         print(json.dumps(cfg, indent=1) if cfg else "no sandbox configured for this project")
         return
     if args.as_reviewer:   # you are the independent check: the change is fetched into a throwaway worktree
-        rec = sandboxes.verify_change(repo, c.diff(args.run), cfg, args.workspace, args.run)
+        rec = sandboxes.verify_change(repo, c.diff(args.run, with_patch=True), cfg, args.workspace, args.run)
     else:
         rec = {**sandboxes.run_once(repo, cfg, args.workspace, args.run), "commit_sha": None}
     c.sandbox_report(args.run, rec["status"], rec["command"], rec["services"], rec["output"], rec["logs"],
@@ -831,6 +834,9 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--as-reviewer", action="store_true",
                    help="with --run: fetch the task's pull request (or merge request) and run that, as the reviewer")
     s.add_argument("--repo", help="checkout to run in (default: current directory)")
+    s.add_argument("--timeout", type=int, help="seconds the test command may take (default 900)")
+    s.add_argument("--up-timeout", type=int,
+                   help="seconds the services may take to start, image builds and pulls included (default 300)")
     s.add_argument("--off", action="store_true", help="remove the sandbox settings")
     s.set_defaults(fn=cmd_sandbox)
 

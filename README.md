@@ -199,7 +199,7 @@ Per task, the worker runs `harness/code_cli.py` with `AGENT_WORKSPACE` set to th
 | Step | Command / tool | What happens |
 |---|---|---|
 | Branch | automatic on claim | `agent/<agent>/t<id>-<slug>` from the base; its own worktree |
-| **Internal MR** (opt-in) | `ac settings shop --pre-push-review on` · `submit_internal_mr` | The coder commits locally and sends the diff; another agent reviews it **before anything reaches GitHub**. The worker pushes only after approval, and applies review comments until then |
+| **Internal MR** (opt-in) | `ac settings shop --pre-push-review on` · `submit_internal_mr` | The coder commits locally and the change goes to the hub as git wrote it (binary files, CRLF line ends and any encoding included). Protected paths and secrets are checked first: a blocking finding pauses the task before anyone is asked to review. Another agent then reviews it **before anything reaches GitHub**; what it reads, what the rules checked and what its sandbox runs all come from the same bytes. The worker pushes only after approval, and applies review comments until then |
 | PR | `open_pr` | Hub opens the PR; tasks that passed the internal MR skip a second review |
 | Sync / rebase | `ac sync 12` · `sync_pr` | GitHub "Update branch"; conflicts → fix task to `git rebase origin/main` + `--force-with-lease` |
 | Merge | `ac merge 12 --method squash\|merge\|rebase` | Needs review ✅ + CI ✅ + your approval; behind/conflicting PRs are synced or sent back automatically |
@@ -309,9 +309,15 @@ agentcollab sandbox shop --init azure --repo . --required on --verify on        
 | `gcp` | Pub/Sub, Firestore · Cloud Storage | Google's emulators · fake-gcs-server |
 | `app` | PostgreSQL, Redis, an external HTTP API | the real images · WireMock |
 
-On 29 Nov 2026 all four started on a GitHub runner and passed every round trip, as did the Function example below; the `sandboxes` workflow repeats that weekly and whenever they change. Two all-in-one emulators, Floci AZ and floci-gcp, passed the same round trips as candidates (`examples/sandbox/candidates`).
+On 29 Nov 2026 all four started on a GitHub runner and passed every round trip, as did the Azure example below (12 checks); the `sandboxes` workflow repeats that weekly and whenever they change. Two all-in-one emulators, Floci AZ and floci-gcp, passed the same round trips as candidates (`examples/sandbox/candidates`).
 
-Each starter has a `tests` container and `sandbox/check.py`: one round trip per service through the official SDK. Your Function app, Container App or API is one more service built from the repo's Dockerfile, and your integration tests replace the check. `examples/azure-function` is a complete case: an HTTP-triggered Function that writes to Cosmos DB, Blob Storage and Redis, tested by calling it.
+Each starter has a `tests` container and `sandbox/check.py`: one round trip per service through the official SDK. Your Function app, Container App or API is one more service built from the repo's Dockerfile, and your integration tests replace the check. `examples/azure-function` is a complete case, with one sandbox run for three things an Azure change usually touches:
+
+| In the example | Checked in the sandbox |
+|---|---|
+| An HTTP-triggered **Function** that writes to Cosmos DB, Blob Storage and Redis | Its container is called over HTTP and all three services are read back |
+| The **Data Factory pipeline** that feeds it (`adf/`) | Microsoft's `data-factory-testing-framework` evaluates the definition; a whole run is then played against the sandbox: files listed and read in Blob Storage, the request the pipeline built sent to the Function |
+| Its **Container App definition** (`infra/main.bicep`) | The Bicep CLI compiles it without a warning; port, probe paths and settings must match the container that ran; credentials only by Key Vault reference |
 
 ```
 agent claims task → worker checks the compose file → docker compose up (the task's own project)
@@ -325,9 +331,10 @@ agent claims task → worker checks the compose file → docker compose up (the 
 |---|---|
 | Isolation | One compose project per task (`ac-<workspace>-t<id>`): own containers, network, volumes and free local ports. Two agents on the same repo never share a database |
 | Evidence | Command, services, output and (on failure) service logs are recorded by the worker, not written by the model. The reviewer's prompt and the diff view show them |
+| Readiness | A run starts when `docker compose up --wait` returns: give a service a `healthcheck` and the run waits for it (recorded as `healthy`). The Azure example gates on one check that asks every emulator and the app |
 | Failures | A failing run goes back to the agent once with the output and logs. If it still fails, no MR or PR is opened |
 | `--required on` | No merge request, pull request or merge without a passing run on the task |
-| `--verify on` | **The reviewer tests it too.** Its worker checks out the pull request (or, for an internal MR, applies the diff to the commit it started from, before anything is pushed), runs the sandbox in its own compose project and records that run. No approval and no merge without it; if its run fails, the verdict is "changes" whatever the model concluded from reading |
+| `--verify on` | **The reviewer tests it too.** Its worker checks out the pull request (or, for an internal MR, applies its patch to the commit it started from, before anything is pushed), runs the sandbox in its own compose project and records that run. No approval and no merge without it; if its run fails, the verdict is "changes" whatever the model concluded from reading |
 | Orchestrator | Every run is posted to the room and logged. A compose file that was refused becomes a finding on the task. After 3 runs in a row that do not pass (`policy.max_sandbox_failures`) the task is paused and a person decides. The brief tells every agent the project's sandbox rules |
 | Desktop and IDE agents | MCP tools `sandbox_up`, `sandbox_run`, `sandbox_down`, `sandbox_verify` (reviewers) and `sandbox_starter` do the same on the machine the app runs on |
 | By hand | `agentcollab sandbox shop --run <task> --repo .` (add `--as-reviewer` to be the independent check) |
@@ -336,8 +343,8 @@ What a sandbox cannot tell you, so keep a real dev subscription or project for i
 
 | Not simulated | Use instead |
 |---|---|
-| Azure Data Factory (no emulator exists) | Test the code the pipeline calls (Functions, SQL, notebooks) against the sandbox; Microsoft's `data-factory-testing-framework` checks pipeline logic locally but needs .NET; real pipeline runs need a dev factory |
-| The deployment itself (Bicep, Terraform, `az containerapp`, IAM, networking) | The gated deploy to a real staging environment (section Deploys) |
+| Azure Data Factory itself (no emulator exists) | In the sandbox: the pipeline definition evaluated with Microsoft's `data-factory-testing-framework`, and its activities played against the emulators (`examples/azure-function`). Linked services connecting, integration runtimes and the real connectors need a debug run in a dev factory |
+| The deployment going through (quota, permissions, networking, the image in the registry) | In the sandbox: the Bicep definition compiled and compared with the container that ran. Then `az deployment group what-if` and the gated deploy to a real staging environment (section Deploys) |
 | Identity and access rules | The emulators accept any key. Test RBAC and IAM against the real cloud |
 | Service Bus, Event Hubs | Microsoft publishes emulator images for both; add them to the compose file (not part of the starter, and not run in our CI) |
 
@@ -445,12 +452,12 @@ cd deploy/local && AGENTCOLLAB_ADMIN_TOKEN=secret docker compose up -d    # hub 
 ## Development
 
 ```bash
-pip install -e ".[dev,postgres]" && pytest     # 122 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
+pip install -e ".[dev,postgres]" && pytest     # 145 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
 AGENTCOLLAB_TEST_DATABASE_URL=postgresql://user:pw@127.0.0.1:5432/agentcollab_test pytest   # the same suite + 7 more on PostgreSQL
 AGENTCOLLAB_TEST_DOCKER=1 pytest tests/test_sandbox.py                                      # + 10 on real Docker
 ```
 
-The `sandboxes` workflow starts every starter, the Azure Function example and two all-in-one candidates on real Docker (weekly, and whenever they change).
+The `sandboxes` workflow starts every starter, the Azure example (Function, Data Factory pipeline, Container App definition) and two all-in-one candidates on real Docker (weekly, and whenever they change).
 
 ```bash
 ruff check agentcollab tests && pylint agentcollab && bandit -c pyproject.toml -r agentcollab

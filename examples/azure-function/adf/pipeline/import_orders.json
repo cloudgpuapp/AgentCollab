@@ -1,0 +1,88 @@
+{
+  "name": "import_orders",
+  "properties": {
+    "description": "Every order file dropped in the landing container for a day becomes an order in the order API.",
+    "parameters": {
+      "day": {"type": "string"}
+    },
+    "variables": {
+      "folder": {"type": "String"}
+    },
+    "activities": [
+      {
+        "name": "Set folder",
+        "type": "SetVariable",
+        "dependsOn": [],
+        "typeProperties": {
+          "variableName": "folder",
+          "value": {
+            "value": "@concat('orders/', formatDateTime(pipeline().parameters.day, 'yyyy/MM/dd'))",
+            "type": "Expression"
+          }
+        }
+      },
+      {
+        "name": "List order files",
+        "type": "GetMetadata",
+        "dependsOn": [{"activity": "Set folder", "dependencyConditions": ["Succeeded"]}],
+        "typeProperties": {
+          "dataset": {
+            "referenceName": "landing_folder",
+            "type": "DatasetReference",
+            "parameters": {"folder": {"value": "@variables('folder')", "type": "Expression"}}
+          },
+          "fieldList": ["childItems"],
+          "storeSettings": {"type": "AzureBlobStorageReadSettings", "recursive": false},
+          "formatSettings": {"type": "JsonReadSettings"}
+        }
+      },
+      {
+        "name": "For each order file",
+        "type": "ForEach",
+        "dependsOn": [{"activity": "List order files", "dependencyConditions": ["Succeeded"]}],
+        "typeProperties": {
+          "items": {"value": "@activity('List order files').output.childItems", "type": "Expression"},
+          "isSequential": false,
+          "batchCount": 4,
+          "activities": [
+            {
+              "name": "Read order",
+              "type": "Lookup",
+              "dependsOn": [],
+              "typeProperties": {
+                "source": {"type": "JsonSource", "storeSettings": {"type": "AzureBlobStorageReadSettings"}},
+                "dataset": {
+                  "referenceName": "landing_file",
+                  "type": "DatasetReference",
+                  "parameters": {
+                    "folder": {"value": "@variables('folder')", "type": "Expression"},
+                    "file": {"value": "@item().name", "type": "Expression"}
+                  }
+                },
+                "firstRowOnly": true
+              }
+            },
+            {
+              "name": "Store order",
+              "type": "WebActivity",
+              "dependsOn": [{"activity": "Read order", "dependencyConditions": ["Succeeded"]}],
+              "policy": {"timeout": "0.00:02:00", "retry": 2, "retryIntervalInSeconds": 30},
+              "typeProperties": {
+                "method": "POST",
+                "url": {
+                  "value": "@concat(pipeline().globalParameters.order_api_url, '/api/orders')",
+                  "type": "Expression"
+                },
+                "headers": {"Content-Type": "application/json"},
+                "body": {
+                  "value": "@json(concat('{\"id\":\"', activity('Read order').output.firstRow.order_id, '\",\"customer\":\"', toLower(activity('Read order').output.firstRow.customer_code), '\",\"total\":', string(float(activity('Read order').output.firstRow.amount)), '}'))",
+                  "type": "Expression"
+                }
+              }
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

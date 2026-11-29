@@ -125,6 +125,11 @@ def test_a_run_starts_tests_records_and_removes(tmp_path, docker):
     assert sandbox.run_once(wt, {}, "app", 10)["output"].startswith("(no test command")    # healthy start is the test
     assert sandbox.run_once(wt, {"test": ["no-such-tool-here"]}, "app", 11)["status"] == "failed"
 
+    gated = checkout(tmp_path, {"services": {"db": {"image": "postgres:17"}, "tests": {
+        "image": "python:3.12", "healthcheck": {"test": ["CMD", "python", "ready.py"]}}}})
+    # a service with a healthcheck is recorded by its health: the run began after it reported healthy
+    assert sandbox.run_once(gated, {}, "app", 12)["services"] == ["db (running)", "tests (healthy)"]
+
 
 def test_what_cannot_start_is_reported_and_cleaned_up(tmp_path, docker, monkeypatch):
     refused = checkout(tmp_path, {"services": {"db": {"image": "postgres:17", "privileged": True,
@@ -424,6 +429,147 @@ def test_the_reviewer_tests_an_internal_merge_request_before_anything_is_pushed(
     assert docker()["projects"] == {}
 
 
+PICTURE = bytes(range(256)) * 8
+DIGEST = [sys.executable, "-c", "import hashlib\nfor n in ('logo.png', 'notes.txt', 'app.py'):\n"
+          "    print(n, hashlib.sha256(open(n, 'rb').read()).hexdigest()[:16])"]
+
+
+def digests(files: dict) -> str:
+    import hashlib
+    return "".join(f"{n} {hashlib.sha256(files[n]).hexdigest()[:16]}\n" for n in ("logo.png", "notes.txt", "app.py"))
+
+
+def test_the_reviewer_runs_exactly_the_authors_files_picture_and_crlf_included(tmp_path, monkeypatch, admin, agent,
+                                                                              docker):
+    """As text (v0.7) this change never reached the reviewer's sandbox: a picture, CRLF line ends, text that is not
+    UTF-8 and a hunk whose last line is blank each made `git apply` refuse it."""
+    import threading
+    import time
+    main = git_project(tmp_path, monkeypatch, {"compose.sandbox.yml": json.dumps(COMPOSE), "app.py": "a\nb\nc\n\n"})
+    admin.create_workspace("app", "mahi80/app", ci_required=False)
+    admin.workspace_settings("app", pre_push_review=True, sandbox={"test": DIGEST, "required": True, "verify": True})
+    coder = agent("qwen", "qwen-code", ["code"], workspaces=["app"])
+    reviewer = agent("claude-code", "claude-code", ["review"], workspaces=["app"])
+    after = {"logo.png": PICTURE, "notes.txt": b"caf\xe9\r\nau lait\r\n", "app.py": b"a\nb\nC\n\n"}
+    write = [sys.executable, "-c", f"for n, c in {after!r}.items(): open(n, 'wb').write(c)\nprint('done')", "{prompt}"]
+    t = admin.create_task("app", "Add the logo", requires=["code"])
+    author = Worker(client=coder, command=write, repo=str(main), workspace="app", poll_wait=0, mr_poll=0.2,
+                    log=lambda *_: None)
+    cmd, prompt = approving_reviewer(tmp_path)
+
+    def review_when_raised():
+        for _ in range(400):
+            if admin.task(t["id"])["status"] == "mr_review":
+                break
+            time.sleep(0.05)
+        Worker(client=reviewer, command=cmd, repo=str(main), workspace="app", poll_wait=0, log=lambda *_: None).step(0)
+
+    th = threading.Thread(target=review_when_raised)
+    th.start()
+    author.step(0)
+    th.join(30)
+    theirs, mine = [next(r for r in admin.sandbox_runs(t["id"]) if r["purpose"] == p) for p in ("work", "review")]
+    assert (mine["status"], mine["agent"]) == ("passed", "claude-code"), mine["output"]
+    assert mine["output"] == theirs["output"] == digests(after)            # the same bytes on both sides
+    read = prompt.read_text()
+    assert "Binary file (contents not shown)" in read and "literal " not in read and "+C" in read
+    done = admin.task(t["id"])
+    assert done["status"] == "approved" and done["pr_number"] == 1
+    assert admin.diff(t["id"], source="mr")["has_patch"] is False          # pushed: the branch is the change now
+    assert docker()["projects"] == {}
+
+
+def test_a_change_git_cannot_read_ends_the_task_with_the_reason(tmp_path, monkeypatch, admin, agent):
+    from agentcollab import gitutil
+    main = git_project(tmp_path, monkeypatch, {"app.py": "a\n"})
+    admin.create_workspace("app", "mahi80/app", ci_required=False)
+    admin.workspace_settings("app", pre_push_review=True)
+    coder = agent("qwen", "qwen-code", ["code"], workspaces=["app"])
+    t = admin.create_task("app", "Add export", requires=["code"])
+
+    def broken(wt, base):
+        raise RuntimeError("git diff: fatal: bad revision 'origin/main...HEAD'")
+    monkeypatch.setattr(gitutil, "branch_patch", broken)
+    Worker(client=coder, command=WRITE, repo=str(main), workspace="app", poll_wait=0, log=lambda *_: None).step(0)
+    done = admin.task(t["id"])
+    assert done["status"] == "failed" and "could not read the change for a merge request" in done["result"]
+    assert "bad revision" in done["result"] and not [x for x in admin.tasks() if x["kind"] == "review"]
+
+
+def test_a_merge_request_that_came_as_text_says_why_it_cannot_be_run(tmp_path, monkeypatch, admin, agent, docker):
+    main = git_project(tmp_path, monkeypatch, {"compose.sandbox.yml": json.dumps(COMPOSE), "app.py": "a\n"})
+    base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=main, capture_output=True, text=True, check=True).stdout
+    admin.create_workspace("app", "mahi80/app", ci_required=False)
+    admin.workspace_settings("app", sandbox={"test": WHERE, "verify": True})
+    coder = agent("qwen", "qwen-code", ["code"], workspaces=["app"])
+    reviewer = agent("claude-code", "claude-code", ["review"], workspaces=["app"])
+    t = admin.create_task("app", "Add the logo", requires=["code"])
+    coder.claim(task_id=t["id"])
+    as_text = ("diff --git a/logo.png b/logo.png\nnew file mode 100644\nindex 0000000..1111111\n"
+               "Binary files /dev/null and b/logo.png differ\n")
+    coder.mr(t["id"], as_text, "a logo, pasted as text", base.strip())
+    cmd, _ = approving_reviewer(tmp_path)
+    Worker(client=reviewer, command=cmd, repo=str(main), workspace="app", poll_wait=0, log=lambda *_: None).step(0)
+    mine = admin.sandbox_runs(t["id"])[0]
+    assert mine["status"] == "error" and "came as text only" in mine["output"] and "binary files" in mine["output"]
+    assert admin.task(t["id"])["status"] == "claimed" and not admin.task(t["id"])["mr_approved"]   # sent back
+    assert docker()["calls"] == []                                          # nothing was started for it
+
+    # the same kind of change as plain text still runs: an older worker keeps working with a newer hub
+    coder.mr(t["id"], "diff --git a/export.py b/export.py\nnew file mode 100644\n--- /dev/null\n+++ b/export.py\n"
+                      "@@ -0,0 +1 @@\n+x = 1\n", "text that applies", base.strip())
+    Worker(client=reviewer, command=cmd, repo=str(main), workspace="app", poll_wait=0, log=lambda *_: None).step(0)
+    assert admin.sandbox_runs(t["id"])[0]["status"] == "passed" and admin.task(t["id"])["mr_approved"]
+
+
+def test_a_desktop_app_raises_a_merge_request_from_its_checkout_and_another_runs_it(tmp_path, monkeypatch, admin,
+                                                                                   agent, docker):
+    main = git_project(tmp_path, monkeypatch, {"compose.sandbox.yml": json.dumps(COMPOSE), "app.py": "a\nb\nc\n\n"})
+    admin.create_workspace("app", "mahi80/app", ci_required=False)
+    admin.workspace_settings("app", sandbox={"test": DIGEST, "verify": True})
+    coder = agent("cursor", "cursor", ["code"], workspaces=["app"])
+    reviewer = agent("claude", "claude-desktop", ["review"], workspaces=["app"])
+    t = admin.create_task("app", "Add the logo", requires=["code"])
+    coder.claim(task_id=t["id"])
+    after = {"logo.png": PICTURE, "notes.txt": b"one\r\ntwo\r\n", "app.py": b"a\nb\nC\n\n"}
+
+    async def call(server, name, **args):
+        res = await server.call_tool(name, args)
+        if isinstance(res, tuple):
+            res = res[0]
+        return getattr(res, "content", res)[0].text
+
+    async def run():
+        theirs, mine = build(coder), build(reviewer)
+        nothing = await call(theirs, "submit_internal_mr", task_id=t["id"], summary="logo", path=str(main))
+        assert "empty diff" in nothing                                      # nothing committed on the branch yet
+        elsewhere = await call(theirs, "submit_internal_mr", task_id=t["id"], summary="logo", path=str(tmp_path))
+        assert "could not read the change from" in elsewhere
+        subprocess.run(["git", "checkout", "-q", "-b", "logo"], cwd=main, check=True)
+        for name, content in after.items():
+            (main / name).write_bytes(content)
+        subprocess.run(["git", "add", "-A"], cwd=main, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "logo"], cwd=main, check=True)
+        raised = await call(theirs, "submit_internal_mr", task_id=t["id"], summary="logo", path=str(main))
+        assert '"status": "mr_review"' in raised
+        with pytest.raises(SystemExit) as by_hand:                         # a person at a terminal runs it as well
+            cli.main(["--url", coder.url, "--token", ADMIN, "sandbox", "app", "--run", str(t["id"]),
+                      "--as-reviewer", "--repo", str(main)])
+        person = admin.sandbox_runs(t["id"])[0]
+        assert by_hand.value.code == 0 and (person["agent"], person["output"]) == ("mahi", digests(after))
+        review = [x for x in admin.tasks() if x["kind"] == "review"][0]
+        reviewer.claim(task_id=review["id"])
+        read = await call(mine, "get_pr_diff", task_id=review["id"])
+        assert "Binary file (contents not shown)" in read and "+C" in read and "literal " not in read
+        ran = await call(mine, "sandbox_verify", review_task_id=review["id"], path=str(main))
+        assert "your sandbox run passed" in ran and digests(after) in ran
+        await call(mine, "submit_review", task_id=review["id"], verdict="approve", comments="ran it myself")
+    asyncio.run(run())
+    assert admin.task(t["id"])["mr_approved"]
+    assert subprocess.run(["git", "status", "--porcelain"], cwd=main, capture_output=True, text=True,
+                          check=True).stdout == ""                          # the author's checkout was not touched
+
+
 # ---------------------------------------------------------------- the orchestrator watches the runs
 def test_the_orchestrator_pauses_a_task_whose_sandbox_keeps_failing(admin, agent):
     admin.create_workspace("app", "mahi80/app", ci_required=False)
@@ -519,6 +665,10 @@ def test_mcp_sandbox_tools_and_cli(tmp_path, hub, admin, agent, docker, capsys):
     with pytest.raises(SystemExit) as done:
         cli.main(["--url", hub, "--token", ADMIN, "sandbox", "app", "--run", str(t["id"]), "--repo", wt])
     assert done.value.code == 0 and "sandbox run passed" in capsys.readouterr().out
+    cli.main(["--url", hub, "--token", ADMIN, "sandbox", "app", "--up-timeout", "900", "--timeout", "1200"])
+    slow = json.loads(capsys.readouterr().out)
+    assert (slow["up_timeout"], slow["timeout"]) == (900, 1200) == tuple(
+        admin.workspaces()[0]["sandbox"][k] for k in ("up_timeout", "timeout"))
     cli.main(["--url", hub, "--token", ADMIN, "sandbox", "app", "--off"])
     assert "no sandbox configured" in capsys.readouterr().out
     cli.main(["--url", hub, "--token", ADMIN, "twin", "app"])
@@ -632,7 +782,7 @@ def test_real_docker_run_and_cleanup(tmp_path):
     wt = checkout(tmp_path, {"services": {"cache": REDIS}})
     rec = sandbox.run_once(wt, {"test": PING}, "ci", 1)
     assert rec["status"] == "passed", rec
-    assert rec["services"] == ["cache (running)"] and "redis says b'+PONG" in rec["output"]
+    assert rec["services"] == ["cache (healthy)"] and "redis says b'+PONG" in rec["output"]   # up waited for its check
     assert containers("ac-ci-t1") == []                         # nothing left behind
 
     rec = sandbox.run_once(wt, {"test": ["redis-cli", "ping"], "service": "cache"}, "ci", 2)

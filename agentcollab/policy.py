@@ -44,8 +44,9 @@ def parse_diff(diff: str) -> dict:
     """Files touched and added lines per file from a unified diff."""
     files: dict[str, dict] = {}
     cur = None
-    for line in diff.splitlines():
+    for line in diff.split("\n"):
         if line.startswith("diff --git "):
+            line = line.rstrip("\r")      # a diff pasted with CRLF line ends still names its files
             m = re.match(r"diff --git a/(.+?) b/(.+)$", line)
             cur = m.group(2) if m else line[11:]
             files[cur] = {"added": [], "changed": 0}

@@ -80,7 +80,7 @@ sequenceDiagram
     Hub->>Hub: policy check (secrets, scope, size, tokens)
   end
   opt pre_push_review (internal MR)
-    A->>Hub: MR with unpushed diff
+    A->>Hub: MR with the unpushed change (a patch git applies)
     R->>Hub: approve / changes
   end
   A->>G: git push branch
@@ -166,7 +166,7 @@ sequenceDiagram
   Hub->>Hub: findings · 3 failed runs in a row → pause the task, ask a person
   W->>D: compose down -v
   Hub->>R: review task: the diff and the author's recorded run
-  R->>D: throwaway worktree (PR head, or the MR's diff on its base) · own compose project · same tests
+  R->>D: throwaway worktree (PR head, or the MR's patch on its base) · own compose project · same tests
   R->>Hub: its own outcome
   alt the reviewer's run failed
     Hub->>W: changes requested, with the failing output
@@ -256,11 +256,12 @@ health · token required · session cookie flags · UI served · CSRF refusal ·
 | Public compose stack: the same behind Caddy with HTTPS | CI on every push: smoke test through Caddy (its own certificate for `localhost`), HTTP→HTTPS redirect, HSTS |
 | Let's Encrypt certificate for a real domain | not covered: needs your domain and open ports 80/443 |
 | Sandboxes on real Docker (start, test, logs, cleanup, isolation, refusals, every shipped compose file parsed) | CI on every push |
-| The reviewer's own run (pull request head, internal MR diff), orchestrator pause | CI on every push, with a stand-in `docker` and real git |
+| The reviewer's own run (pull request head, internal MR patch), orchestrator pause | CI on every push, with a stand-in `docker` and real git |
+| An internal MR reaching the reviewer byte for byte: binary files, CRLF, text that is not UTF-8, renames, mode changes, a hunk ending in a blank line | CI on every push, with real git; the author's git settings do not shape the patch |
 | Starters on real Docker: `azure` (Blob, Queue, Table, Cosmos DB, Redis), `aws` (S3, SQS, DynamoDB, Secrets Manager), `gcp` (Cloud Storage, Pub/Sub, Firestore), `app` (PostgreSQL, Redis, WireMock) | `sandboxes` workflow, weekly and on change: every round trip passed on 29 Nov 2026 |
-| Azure Function container with Cosmos DB, Blob Storage and Redis (`examples/azure-function`) | same workflow: both integration tests passed |
+| Azure example (`examples/azure-function`): the Function's container with Cosmos DB, Blob Storage and Redis; its Data Factory pipeline evaluated by Microsoft's `data-factory-testing-framework` (on the .NET 10 runtime) and played against the sandbox; its Container App definition compiled by the Bicep CLI (v0.49.2) and compared with the running container | same workflow: all 12 checks passed on 29 Nov 2026 |
 | All-in-one candidates Floci AZ and floci-gcp | same workflow: passed the starters' round trips on that date; not part of the starters |
-| Azure Data Factory, Service Bus, Event Hubs, deployments, identity rules | not covered by any sandbox here |
+| A pipeline run in a real Data Factory (linked services, integration runtime, connectors), a real deployment (quota, permissions, network), Service Bus, Event Hubs, identity rules | not covered by any sandbox here |
 | Jira and Confluence (Cloud and Data Center) | in-memory stand-ins on SQLite and PostgreSQL; not yet a real Atlassian site |
 
 ```bash

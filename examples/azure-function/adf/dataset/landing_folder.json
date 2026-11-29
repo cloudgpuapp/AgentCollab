@@ -1,0 +1,17 @@
+{
+  "name": "landing_folder",
+  "properties": {
+    "linkedServiceName": {"referenceName": "landing_storage", "type": "LinkedServiceReference"},
+    "parameters": {
+      "folder": {"type": "string"}
+    },
+    "type": "Json",
+    "typeProperties": {
+      "location": {
+        "type": "AzureBlobStorageLocation",
+        "container": "landing",
+        "folderPath": {"value": "@dataset().folder", "type": "Expression"}
+      }
+    }
+  }
+}

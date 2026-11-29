@@ -121,8 +121,13 @@ class Client:
         return self._call("POST", f"/api/tasks/{task_id}/pr", json={
             "title": title, "body": body, "draft": draft, "pr_number": pr_number})
 
-    def diff(self, task_id: int, source: str = "auto") -> dict:
-        return self._call("GET", f"/api/tasks/{task_id}/diff", params={"source": source})
+    def diff(self, task_id: int, source: str = "auto", with_patch: bool = False) -> dict:
+        """What a task changed, as text. with_patch adds an internal merge request's patch (the bytes a sandbox
+        applies) under "patch" when the hub has one."""
+        found = self._call("GET", f"/api/tasks/{task_id}/diff", params={"source": source})
+        if with_patch and found.get("has_patch"):
+            found["patch"] = self._call("GET", f"/api/tasks/{task_id}/patch")["patch"]
+        return found
 
     def review(self, task_id: int, verdict: str, comments: str = "") -> dict:
         return self._call("POST", f"/api/tasks/{task_id}/review", json={"verdict": verdict, "comments": comments})
@@ -138,10 +143,13 @@ class Client:
     def merge(self, task_id: int, method: str | None = None) -> dict:
         return self._call("POST", f"/api/tasks/{task_id}/merge", json={"method": method})
 
-    def mr(self, task_id: int, diff: str, summary: str = "", base_sha: str | None = None) -> dict:
-        """Internal merge request: another agent reviews the unpushed diff before it goes to GitHub."""
+    def mr(self, task_id: int, diff: str = "", summary: str = "", base_sha: str | None = None,
+           patch: str | None = None) -> dict:
+        """Internal merge request: another agent reviews the unpushed change before it goes to GitHub. Send it as
+        `patch` (gitutil.encode_patch of gitutil.branch_patch) and the hub derives the text to read from it; `diff`
+        alone still works for a change that only exists as text."""
         return self._call("POST", f"/api/tasks/{task_id}/mr", json={"diff": diff, "summary": summary,
-                                                                    "base_sha": base_sha})
+                                                                    "base_sha": base_sha, "patch": patch})
 
     def sync(self, task_id: int) -> dict:
         return self._call("POST", f"/api/tasks/{task_id}/sync")

@@ -1,4 +1,6 @@
 pytest
+pyyaml>=6
 azure-cosmos>=4.7
 azure-storage-blob>=12.19
 redis>=5
+data-factory-testing-framework>=1.4.4,<2

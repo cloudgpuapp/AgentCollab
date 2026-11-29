@@ -1,0 +1,11 @@
+{
+  "name": "orders-factory",
+  "properties": {
+    "globalParameters": {
+      "order_api_url": {
+        "type": "string",
+        "value": "https://orders.internal.example"
+      }
+    }
+  }
+}

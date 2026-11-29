@@ -75,8 +75,9 @@ def main() -> int:
                 for p in svc.get("ports") or []:
                     state["next_port"] += 1
                     ports.append([p["target"], int(p.get("published") or state["next_port"])])
-                bad = bool(svc.get("x-unhealthy"))
-                services[name] = {"State": "running", "Health": "unhealthy" if bad else "healthy", "ports": ports}
+                bad = bool(svc.get("x-unhealthy"))   # like compose: Health is empty for a service without a check
+                health = "unhealthy" if bad else "healthy" if svc.get("healthcheck") else ""
+                services[name] = {"State": "running", "Health": health, "ports": ports}
             state["projects"][project] = services
             sick = [n for n, s in services.items() if s["Health"] == "unhealthy"]
             if sick:

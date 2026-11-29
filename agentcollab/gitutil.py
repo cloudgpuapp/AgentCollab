@@ -2,20 +2,38 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import re
 import shutil
 import subprocess  # nosec B404
+import zlib
 from pathlib import Path
 
 _REMOTE_RE = re.compile(r"github\.com[:/]+([^/]+)/([^/]+?)(?:\.git)?/?$")
+PATCH_LIMIT = 8_000_000          # characters of an encoded patch one merge request may carry
+PATCH_UNPACKED_LIMIT = 64_000_000   # bytes it may unpack to (a small upload must not turn into a huge one)
+# A patch must apply on any machine, so nothing in the author's git settings may shape it.
+_PATCH_FORMAT = ("--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative",
+                 "--submodule=short", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/")
 
 
 def git(*args: str, cwd: str | None = None, check: bool = True) -> str:
-    # git from PATH with list args (no shell); args come from the worker, not from model output
-    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False)  # noqa: S603, S607 # nosec B603 B607
+    # git from PATH with list args (no shell); args come from the worker, not from model output.
+    # Output is for reading: bytes that are not UTF-8 show as U+FFFD instead of stopping the worker.
+    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8",  # noqa: S603, S607 # nosec B603 B607
+                       errors="replace", check=False)
     if check and p.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)}: {p.stderr.strip() or p.stdout.strip()}")
     return p.stdout.strip()
+
+
+def git_bytes(*args: str, cwd: str | None = None) -> bytes:
+    """Output exactly as git wrote it. A patch that lost a trailing blank line, a CR or a byte no longer applies."""
+    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, check=False)  # noqa: S603, S607 # nosec B603 B607
+    if p.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)}: {p.stderr.decode('utf-8', 'replace').strip()}")
+    return p.stdout
 
 
 def repo_slug(path: str | None) -> str | None:
@@ -80,20 +98,67 @@ def remove_worktree(repo: str, wt: str) -> None:
 
 
 def apply_diff(wt: str, diff: str) -> None:
-    """Apply a diff (as `git diff` printed it) to a worktree."""
+    """Apply a diff that only exists as text (an older worker, or a model pasted it). Text is lossy: binary files,
+    CRLF line ends and other encodings do not survive it, which is why merge requests carry a patch as well."""
     p = subprocess.run(["git", "apply", "--whitespace=nowarn", "-"], cwd=wt, input=diff + "\n",  # noqa: S603, S607 # nosec B603 B607
                        capture_output=True, text=True, check=False)
     if p.returncode != 0:
         raise RuntimeError(f"the diff does not apply: {(p.stderr or p.stdout).strip()[:400]}")
 
 
-def branch_diff(wt: str, base: str, message: str = "work in progress") -> str:
-    """Commit locally (nothing is pushed) and return everything on this branch since it left origin/base:
-    the diff another agent reviews in an internal MR."""
+def apply_patch(wt: str, patch: bytes) -> None:
+    """Apply a patch from branch_patch() to a worktree: every file comes out byte for byte as the author had it."""
+    p = subprocess.run(["git", "apply", "--binary", "--whitespace=nowarn", "-"], cwd=wt, input=patch,  # noqa: S603, S607 # nosec B603 B607
+                       capture_output=True, check=False)
+    if p.returncode != 0:
+        why = (p.stderr or p.stdout).decode("utf-8", "replace").strip()[:400]
+        raise RuntimeError(f"the patch does not apply: {why}")
+
+
+def commit_all(wt: str, message: str = "work in progress") -> None:
+    """Commit everything in the worktree locally. Nothing is pushed."""
     git("add", "-A", cwd=wt, check=False)
     if git("status", "--porcelain", cwd=wt, check=False):
         git("commit", "-m", message, cwd=wt, check=False)
-    return git("diff", "--no-color", f"origin/{base}...HEAD", cwd=wt, check=False)
+
+
+def branch_patch(wt: str, base: str) -> bytes:
+    """Everything committed on this branch since it left origin/base, as bytes `git apply` takes on any machine:
+    binary files included, line ends and encodings untouched."""
+    return git_bytes("-c", "core.quotePath=false", "diff", *_PATCH_FORMAT, f"origin/{base}...HEAD", cwd=wt)
+
+
+def readable(patch: bytes) -> str:
+    """A patch as a person or a model reads it: the same lines, minus the encoded contents of binary files.
+    Lines of a file always start with a space, + or -, so no file content can pass for a header here."""
+    out: list[str] = []
+    hidden = False
+    for line in patch.decode("utf-8", "replace").split("\n"):
+        if line.startswith("diff --git "):
+            hidden = False
+        if line == "GIT binary patch":
+            hidden = True
+            out.append("Binary file (contents not shown)")
+        elif not hidden:
+            out.append(line)
+    return "\n".join(out)
+
+
+def encode_patch(patch: bytes) -> str:
+    """A patch as text that travels in JSON and sits in a database column."""
+    return base64.b64encode(zlib.compress(patch, 6)).decode("ascii")
+
+
+def decode_patch(text: str) -> bytes:
+    """The bytes back from encode_patch(). ValueError for anything else, or for more than PATCH_UNPACKED_LIMIT."""
+    try:
+        unpacker = zlib.decompressobj()
+        patch = unpacker.decompress(base64.b64decode(text, validate=True), PATCH_UNPACKED_LIMIT)
+        if unpacker.unconsumed_tail or not unpacker.eof:
+            raise ValueError("it is cut short or unpacks to more than a merge request may carry")
+    except (binascii.Error, zlib.error, ValueError) as exc:
+        raise ValueError(f"this is not a patch the hub can read: {exc}") from exc
+    return patch
 
 
 def cherry_pick(wt: str, sha: str) -> tuple[bool, str]:

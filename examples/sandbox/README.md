@@ -17,7 +17,8 @@ agentcollab sandbox <workspace> --init azure --repo . --required on --verify on 
 Each brings a `compose.sandbox.yml`, and `sandbox/check.py` with one round trip per service through the official
 SDK. Add your own service to the compose file (`app: {build: .}`) and replace the check with your integration
 tests. `examples/azure-function` is a complete example: a Function app tested against Cosmos DB, Blob Storage
-and Redis.
+and Redis, its Data Factory pipeline evaluated and played against the same sandbox, and its Container App
+definition (Bicep) compiled and compared with the container that ran.
 
 `candidates/` holds all-in-one emulators that are being evaluated under the same checks (see the `sandboxes`
 workflow); they are not part of the starters.

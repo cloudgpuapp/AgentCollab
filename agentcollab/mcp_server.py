@@ -19,6 +19,7 @@ try:  # mcp >= 2
 except ImportError:  # mcp 1.x
     from mcp.server.fastmcp import FastMCP as _Server
 
+from . import gitutil
 from . import sandbox as sandboxes
 from .gitutil import detect_workspace
 from .sdk import Client, HubError
@@ -284,13 +285,13 @@ def build(client: Client | None = None) -> _Server:
     @tool
     def sandbox_verify(review_task_id: int, path: str = "") -> str:
         """Reviewers: run the change you are reviewing in your own fresh sandbox and record the outcome. It checks
-        out the pull request (or applies the internal merge request's diff) in a throwaway worktree of the repo at
+        out the pull request (or applies the internal merge request's patch) in a throwaway worktree of the repo at
         `path` (default: current directory). Projects can require this before submit_review approves."""
         t = c().task(review_task_id)
         target = t.get("parent_id") or review_task_id
         ws = next((w for w in c().workspaces() if w["name"] == t.get("workspace")), None) or {}
-        rec = sandboxes.verify_change(path or os.getcwd(), c().diff(review_task_id), ws.get("sandbox") or {},
-                                      t.get("workspace") or "local", target)
+        rec = sandboxes.verify_change(path or os.getcwd(), c().diff(review_task_id, with_patch=True),
+                                      ws.get("sandbox") or {}, t.get("workspace") or "local", target)
         c().sandbox_report(target, rec["status"], rec["command"], rec["services"], rec["output"], rec["logs"],
                            rec["commit_sha"], rec["duration"], "review")
         return (f"your sandbox run {rec['status']} ({rec['command'] or 'start only'}), recorded on task #{target}\n"
@@ -390,10 +391,23 @@ def build(client: Client | None = None) -> _Server:
         return out(c().review(task_id, verdict, comments))
 
     @tool
-    def submit_internal_mr(task_id: int, diff: str, summary: str = "") -> str:
-        """Internal merge request: send your committed-but-unpushed diff (git diff origin/<base>...HEAD) for review
-        by another agent. Push and open_pr only after it's approved."""
-        return out(c().mr(task_id, diff, summary))
+    def submit_internal_mr(task_id: int, summary: str = "", path: str = "", diff: str = "") -> str:
+        """Internal merge request: your committed-but-unpushed work goes to another agent for review. Commit first,
+        then call this with the task and a summary: the change is read from the git checkout at `path` (default:
+        current directory), exactly as committed, binary files included, so a reviewer can also run it. Pass `diff`
+        only when there is no checkout here. Push and open_pr only after it's approved."""
+        if diff.strip():
+            return out(c().mr(task_id, diff, summary))
+        wt = path or os.getcwd()
+        base = c().task(task_id).get("base") or "main"
+        try:
+            patch = gitutil.encode_patch(gitutil.branch_patch(wt, base))
+        except (RuntimeError, OSError) as e:
+            return f"could not read the change from {wt}: {e}"
+        if len(patch) > gitutil.PATCH_LIMIT:
+            return ("this change is too large for a merge request "
+                    f"(more than {gitutil.PATCH_LIMIT // 10**6} MB encoded): split the task, or push the branch")
+        return out(c().mr(task_id, "", summary, gitutil.merge_base(wt, base), patch))
 
     @tool
     def sync_pr(task_id: int) -> str:

@@ -15,7 +15,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Web
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from . import __version__
+from . import __version__, gitutil
 from . import sandbox as sandboxes
 from .atlassian import Confluence, Jira
 from .db import DatabaseUnavailable, is_postgres
@@ -188,8 +188,9 @@ class SandboxRunIn(BaseModel):
 
 
 class MrIn(BaseModel):
-    base_sha: str | None = None       # the commit the diff applies to (lets a reviewer run the change itself)
-    diff: str
+    base_sha: str | None = None       # the commit the change applies to (lets a reviewer run the change itself)
+    diff: str = ""                    # the change as text; ignored when a patch comes with it
+    patch: str | None = None          # the same change as bytes git applies (gitutil.encode_patch): binary files too
     summary: str = ""
 
 
@@ -986,6 +987,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         t = await task_changed(store.update_task(
             tid, pr_number=pr["number"], pr_url=pr["html_url"], status=status, ci_status="pending",
             review_verdict="approve" if reviewed else None))
+        store.set_patch(tid, None)   # the pushed branch is the change now
         await log(me["name"], "pr.opened", f"task:{tid}", {"pr": pr["number"], "url": pr["html_url"]})
         await say(t["room"], f"🔀 PR #{pr['number']} opened by {t['claimed_by']} for task #{tid}: {pr['html_url']}")
         if not reviewed:
@@ -1001,18 +1003,29 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         t = store.require_task(tid)
         if t["claimed_by"] != me["name"] and me["kind"] != "human":
             raise HTTPException(403, f"task {tid} is claimed by {t['claimed_by']}")
-        if not body.diff.strip():
+        diff = body.diff
+        if body.patch:   # what is read, what the rules check and what a reviewer runs all come from these bytes
+            if len(body.patch) > gitutil.PATCH_LIMIT:
+                raise StoreError(f"the patch is larger than a merge request carries ({gitutil.PATCH_LIMIT // 10**6} MB"
+                                 " encoded): send the diff as text, or push the branch for review", 413)
+            try:
+                diff = gitutil.readable(gitutil.decode_patch(body.patch))
+            except ValueError as exc:
+                raise StoreError(str(exc)) from exc
+        if not diff.strip():
             raise StoreError("empty diff")
         if sandbox_blocker(t):
             raise StoreError("this project needs sandbox evidence before a merge request: " + sandbox_blocker(t), 409)
         import time as _t
 
         from .policy import check_diff
-        t = store.update_task(tid, live_diff=body.diff[:300000], live_diff_at=_t.time(), status="mr_review",
-                              mr_approved=0, lease_expires=None, mr_base=body.base_sha)
-        t = await enforce(t, check_diff(body.diff, policy_for(t), t["paths"]), "internal MR")
+        store.set_patch(tid, body.patch, body.base_sha)   # each round replaces the last; no patch removes the old one
+        t = store.update_task(tid, live_diff=diff[:300000], live_diff_at=_t.time(), mr_approved=0,
+                              mr_base=body.base_sha)
+        t = await enforce(t, check_diff(diff, policy_for(t), t["paths"]), "internal MR")   # pauses a claimed task
         if t["status"] == "blocked":
             return t
+        t = store.update_task(tid, status="mr_review", lease_expires=None)
         reviewer = store.pick_reviewer(t["claimed_by"])
         r = store.create_task(t["room"], f"Review internal MR #{tid}: {t['title']}",
                               f"Pre-push review (nothing is on GitHub yet). {body.summary}\nRead it with get_pr_diff "
@@ -1166,7 +1179,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         if source == "mr" or (source == "auto" and target["status"] == "mr_review" and target["live_diff"]):
             return {"task": tid, "pr": None, "url": None, "branch": target["branch"], "base": target["base"],
                     "source": "mr", "at": target["live_diff_at"], "diff": target["live_diff"],
-                    "base_sha": target["mr_base"]}
+                    "base_sha": target["mr_base"], "has_patch": store.has_patch(target["id"])}
         base = {"task": tid, "pr": target["pr_number"], "url": target["pr_url"], "branch": target["branch"],
                 "base": target["base"]}
         if source == "live" or (source == "auto" and t["live_diff"] and t["status"] == "claimed"):
@@ -1183,6 +1196,17 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                     raise
                 return {**base, "source": "none", "diff": "", "note": f"branch not pushed yet ({e})"}
         return {**base, "source": "none", "diff": t["live_diff"] or "", "note": "no changes recorded yet"}
+
+    @app.get("/api/tasks/{tid}/patch")
+    async def mr_patch(tid: int, _: dict = Depends(principal)):
+        """The internal merge request of a task (or of the task a review points at) as a patch git applies:
+        what a reviewer's sandbox runs. Kept apart from the diff because nobody reads it."""
+        t = store.require_task(tid)
+        target = store.require_task(t["parent_id"]) if t["kind"] in ("review", "fix") and t["parent_id"] else t
+        found = store.get_patch(target["id"])
+        if not found:
+            raise HTTPException(404, f"task {target['id']} has no merge request patch")
+        return {"task": target["id"], "base_sha": found["base_sha"], "patch": found["patch"], "at": found["created_at"]}
 
     @app.get("/api/changes")
     async def changes(workspace: str | None = None, _: dict = Depends(principal)):

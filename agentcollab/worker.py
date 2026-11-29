@@ -454,8 +454,18 @@ class Worker:
         """Commit locally, ask another agent to review the diff, and only push once it's approved.
         On 'changes', apply the comments and resubmit (up to `rounds` times)."""
         for _ in range(rounds):
-            diff = gitutil.branch_diff(wt, t["base"] or "main", f"{t['title']} (AgentCollab #{t['id']})")
-            self.client.mr(t["id"], diff, out[:2000], gitutil.merge_base(wt, t["base"] or "main"))
+            base = t["base"] or "main"
+            try:
+                gitutil.commit_all(wt, f"{t['title']} (AgentCollab #{t['id']})")
+                change = gitutil.branch_patch(wt, base)
+            except RuntimeError as e:
+                self.client.complete(t["id"], f"could not read the change for a merge request: {e}", "failed")
+                return 1, str(e)
+            patch = gitutil.encode_patch(change)
+            if len(patch) <= gitutil.PATCH_LIMIT:    # the hub derives the text to read from the same bytes
+                self.client.mr(t["id"], "", out[:2000], gitutil.merge_base(wt, base), patch)
+            else:                                    # too large to send whole: it can be read, not run by a reviewer
+                self.client.mr(t["id"], gitutil.readable(change), out[:2000], gitutil.merge_base(wt, base))
             deadline = time.monotonic() + wait
             cur = self.client.task(t["id"])
             while cur["status"] == "mr_review" and time.monotonic() < deadline:
@@ -605,7 +615,7 @@ class Worker:
 
     def do_review(self, t: dict) -> None:
         """Review task: read the PR diff from the hub (no checkout needed), ask the CLI for a verdict."""
-        d = self.client.diff(t["id"])
+        d = self.client.diff(t["id"], with_patch=bool(self._sandbox_cfg(t).get("verify")))
         run = d.get("sandbox")
         evidence = ""
         if run:   # recorded by the author's worker when it ran the change in the project's Docker sandbox

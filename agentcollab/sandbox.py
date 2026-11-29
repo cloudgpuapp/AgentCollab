@@ -274,7 +274,8 @@ class Sandbox:
         """Run the test command and return what the hub records. The sandbox must be up."""
         t0 = time.monotonic()
         code, output, command = self.test()
-        services = [f"{s['service']} ({s['state']})" for s in self.services()]
+        # a service with a healthcheck is recorded by its health: `up --wait` returned after it reported healthy
+        services = [f"{s['service']} ({s['health'] or s['state']})" for s in self.services()]
         return {"status": "passed" if code == 0 else "failed", "command": command, "services": services,
                 "output": output, "logs": "" if code == 0 else self.logs(),
                 "duration": round(time.monotonic() - (started_at or t0), 1)}
@@ -288,8 +289,9 @@ def open_sandbox(worktree: str, cfg: dict, workspace: str, task_id: int, tag: st
 
 def verify_change(repo: str, change: dict, cfg: dict, workspace: str, task_id: int) -> dict:
     """Run somebody else's change in a fresh sandbox, from a throwaway worktree of `repo`: the pull request's
-    head as pushed, or (internal merge request, nothing pushed yet) its diff applied to the commit it started
-    from. `change` is what the hub's diff endpoint returns. Always returns a record for the hub."""
+    head as pushed, or (internal merge request, nothing pushed yet) its patch applied to the commit it started
+    from. `change` is what the hub's diff endpoint returns, with the patch (sdk: diff(..., with_patch=True)).
+    Always returns a record for the hub."""
     def error(why: str) -> dict:
         return {"status": "error", "command": "", "services": [], "logs": "", "duration": 0, "output": why,
                 "commit_sha": None}
@@ -299,14 +301,23 @@ def verify_change(repo: str, change: dict, cfg: dict, workspace: str, task_id: i
             if not change.get("base_sha"):
                 return error("the merge request does not say which commit it starts from")
             wt = gitutil.checkout_detached(repo, change["base_sha"], f"verify-t{task_id}")
-            gitutil.apply_diff(wt, change.get("diff") or "")
+            if change.get("patch"):
+                gitutil.apply_patch(wt, gitutil.decode_patch(change["patch"]))
+            else:   # only text reached the hub: it applies unless the change has what text cannot carry
+                try:
+                    gitutil.apply_diff(wt, change.get("diff") or "")
+                except RuntimeError as exc:
+                    return error(f"{exc}\nThis merge request came as text only (an older worker, a pasted diff, or a "
+                                 "change too large to send whole), and text does not carry binary files, CRLF line "
+                                 "ends or other encodings. Raise it again from an up-to-date worker, or push the "
+                                 "branch and review the pull request.")
         elif change.get("branch") and change.get("source") in ("pr", "branch"):
             wt = gitutil.checkout_detached(repo, f"origin/{change['branch']}", f"verify-t{task_id}")
             sha = gitutil.git("rev-parse", "HEAD", cwd=wt)
         else:
             return error("there is no pushed branch or merge request to check out yet")
         return {**run_once(wt, cfg, workspace, task_id, tag="review"), "commit_sha": sha}
-    except (RuntimeError, OSError) as exc:
+    except (RuntimeError, OSError, ValueError) as exc:
         return error(f"could not get the change into a worktree: {exc}")
     finally:
         if wt:

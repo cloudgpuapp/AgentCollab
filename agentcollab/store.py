@@ -266,6 +266,13 @@ create table if not exists sandbox_runs(        -- evidence: what a worker ran i
     created_at real not null
 );
 create index if not exists ix_sandbox_task on sandbox_runs(task_id);
+create table if not exists patches(             -- internal MR: the change as bytes git applies (encoded), one per task
+    task_id integer not null,
+    base_sha text,
+    patch text not null,
+    created_at real not null
+);
+create unique index if not exists ux_patches_task on patches(task_id);
 create table if not exists decisions(           -- shared project decisions every agent must follow (ADR-lite)
     id integer primary key,
     workspace text,
@@ -1252,6 +1259,21 @@ class Store:
             out[r["status"]] += 1
             out["by_reviewers"] += r["purpose"] == "review"
         return out
+
+    # ---------- internal merge request patches ----------
+    def set_patch(self, task_id: int, patch: str | None, base_sha: str | None = None) -> None:
+        """Keep the patch of a task's current merge request; None removes it (an older one must not be run)."""
+        self._x("delete from patches where task_id=?", (task_id,))
+        if patch:
+            self._x("insert into patches(task_id, base_sha, patch, created_at) values(?,?,?,?)",
+                    (task_id, base_sha, patch, _now()))
+
+    def get_patch(self, task_id: int) -> dict | None:
+        rows = self._q("select * from patches where task_id=?", (task_id,))
+        return dict(rows[0]) if rows else None
+
+    def has_patch(self, task_id: int) -> bool:
+        return bool(self._q("select task_id from patches where task_id=?", (task_id,)))
 
     def recovery_report(self) -> dict:
         now = _now()

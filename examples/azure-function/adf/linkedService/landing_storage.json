@@ -1,0 +1,11 @@
+{
+  "name": "landing_storage",
+  "properties": {
+    "description": "The storage account upstream systems drop files into. Signed in with the factory's managed identity.",
+    "type": "AzureBlobStorage",
+    "typeProperties": {
+      "serviceEndpoint": "https://stlandingorders.blob.core.windows.net/",
+      "accountKind": "StorageV2"
+    }
+  }
+}

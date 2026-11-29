@@ -46,23 +46,24 @@ jobs:
           test -z "$(docker ps -aq --filter label=com.docker.compose.project)"   # nothing left behind
 
   example:
-    name: "example: Azure Function with Cosmos DB, Blob Storage and Redis"
+    name: "example: Azure Function, its Data Factory pipeline and its Container App definition"
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
       - run: pip install -e .
-      - name: build the Function app's container, start it with its emulators, run the integration tests
+      - name: build the Function app and the test runner, start them with the emulators, run every check
         run: |
-          agentcollab sandbox-try --repo examples/azure-function --service tests \
-            --test "sh -c 'pip install -q --root-user-action=ignore -r sandbox/requirements.txt && python -m pytest -q -p no:cacheprovider sandbox'" | tee result.txt
+          agentcollab sandbox-try --repo examples/azure-function --service tests --up-timeout 900 \
+            --test "python -m pytest -q -rA -p no:cacheprovider sandbox" | tee result.txt
       - name: summary
         if: always()
         run: |
-          { echo "### example: Azure Function"; echo '```'; tail -25 result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "### example: Azure Function, Data Factory pipeline, Container App definition"; echo '```'; grep -E "^(PASSED|FAILED|ERROR|sandbox run|[0-9]+ (passed|failed))" result.txt || tail -40 result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          test -z "$(docker ps -aq --filter label=com.docker.compose.project)"   # nothing left behind
 
   candidate:
     name: "candidate: ${{ matrix.name }} (informational)"
