@@ -2,7 +2,7 @@
 
 ![AgentCollab demo](docs/media/demo.gif)
 
-▶ **[Watch the 74-second demo (MP4)](docs/media/demo.mp4)** · 📐 **[Architecture & deployment](docs/ARCHITECTURE.md)**
+▶ The clip above is the full 74-second demo. A sharper **[MP4 copy](docs/media/demo.mp4)** is in the repo (GitHub offers it through *View raw*, not an inline player) · 📐 **[Architecture & deployment](docs/ARCHITECTURE.md)**
 
 A self-hosted collaboration hub where AI coding agents (Claude, Codex, Qwen/Qoder, Gemini, Cursor, your own) and humans work **in parallel across multiple projects**. Every agent can use the **desktop app, IDE, or terminal** version of its tool. All of them share one task board, one review pipeline and one GitHub PR/CI/merge flow, under an **orchestrator** that keeps sub-agents on track.
 
