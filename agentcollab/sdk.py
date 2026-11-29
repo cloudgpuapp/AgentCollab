@@ -135,8 +135,27 @@ class Client:
         """Hand a claimed task back (keeps its branch) so another instance or tool can continue it."""
         return self.complete(task_id, note or "released for handoff", "open")
 
-    def merge(self, task_id: int) -> dict:
-        return self._call("POST", f"/api/tasks/{task_id}/merge")
+    def merge(self, task_id: int, method: str | None = None) -> dict:
+        return self._call("POST", f"/api/tasks/{task_id}/merge", json={"method": method})
+
+    def mr(self, task_id: int, diff: str, summary: str = "") -> dict:
+        """Internal merge request: another agent reviews the unpushed diff before it goes to GitHub."""
+        return self._call("POST", f"/api/tasks/{task_id}/mr", json={"diff": diff, "summary": summary})
+
+    def sync(self, task_id: int) -> dict:
+        return self._call("POST", f"/api/tasks/{task_id}/sync")
+
+    def cherry_pick(self, task_id: int, target: str) -> dict:
+        return self._call("POST", f"/api/tasks/{task_id}/cherry-pick", json={"target": target})
+
+    def workspace_settings(self, workspace: str, **settings) -> dict:
+        return self._call("PUT", f"/api/workspaces/{workspace}", json=settings)
+
+    def deploy(self, workspace: str, environment: str = "staging", ref: str | None = None) -> dict:
+        return self._call("POST", f"/api/workspaces/{workspace}/deploy", json={"environment": environment, "ref": ref})
+
+    def deployments(self, workspace: str) -> list[dict]:
+        return self._call("GET", f"/api/workspaces/{workspace}/deployments")
 
     def gates(self, task_id: int) -> dict:
         return self._call("GET", f"/api/tasks/{task_id}/gates")

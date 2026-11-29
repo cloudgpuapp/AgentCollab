@@ -14,6 +14,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Web
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from . import __version__
 from .github import GitHub, GitHubError, verify_signature
 from .store import Store, StoreError
 
@@ -147,6 +148,35 @@ class PlanIn(BaseModel):
     tasks: list[dict]
 
 
+class WorkspaceSettingsIn(BaseModel):
+    pre_push_review: bool | None = None   # internal MR: another agent approves before anything is pushed
+    merge_method: str | None = None
+    ci_required: bool | None = None
+    review_required: bool | None = None
+    deploy: dict | None = None            # {"mode": "github", "workflow": "deploy.yml", "ref": "main"} or
+                                          # {"mode": "command", "commands": {"staging": [...argv], ...}, "cwd": "..."}
+    policy: dict | None = None
+    required_checks: list[str] | None = None
+
+
+class MrIn(BaseModel):
+    diff: str
+    summary: str = ""
+
+
+class MergeIn(BaseModel):
+    method: str | None = None             # merge | squash | rebase (overrides the project default)
+
+
+class CherryPickIn(BaseModel):
+    target: str                           # branch to apply the merged change to, e.g. release/1.2
+
+
+class DeployIn(BaseModel):
+    environment: str = "staging"
+    ref: str | None = None
+
+
 class StartIn(BaseModel):
     requirement: str
     artifacts: list[int] = Field(default_factory=list)
@@ -207,6 +237,7 @@ class StatusIn(BaseModel):
 class Events:
     def __init__(self) -> None:
         self.sockets: set[WebSocket] = set()
+        self.queues: set[asyncio.Queue] = set()  # HTMX UI server-sent-event clients
         self.changed = asyncio.Condition()
 
     async def emit(self, type_: str, data: Any) -> None:
@@ -219,6 +250,9 @@ class Events:
                 dead.append(ws)
         for ws in dead:
             self.sockets.discard(ws)
+        for q in list(self.queues):
+            with contextlib.suppress(asyncio.QueueFull):
+                q.put_nowait((type_, data))
         async with self.changed:
             self.changed.notify_all()
 
@@ -336,7 +370,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         yield
         task.cancel()
 
-    app = FastAPI(title="AgentCollab", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="AgentCollab", version=__version__, lifespan=lifespan)
     app.state.store = store
     app.state.events = events
     app.state.github = gh
@@ -422,8 +456,8 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         """Open a merge approval for a human if every other gate is green. Returns the approval or None."""
         if merge_blockers(t, live):
             return None
-        ws = store.require_workspace(t["workspace"])
-        if t["base"] and t["base"] != ws["default_branch"]:
+        parent = store.get_task(t["parent_id"]) if t["parent_id"] else None
+        if parent and t["kind"] == "work" and parent["branch"] and t["base"] == parent["branch"]:
             # a subtask PR into its parent's feature branch: no human gate here, the parent PR has one
             await do_merge(t, requester)
             return None
@@ -443,9 +477,21 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         blockers = merge_blockers(t)
         if blockers:
             raise StoreError("cannot merge: " + "; ".join(blockers), 409)
-        gh.merge(ws["repo"], t["pr_number"], ws["merge_method"], f"{t['title']} (#{t['pr_number']})")
+        pr = gh.get_pr(ws["repo"], t["pr_number"])
+        state = pr.get("mergeable_state")
+        if state == "dirty":
+            await start_fix(t, "merge conflict", f"`{t['branch']}` conflicts with `{t['base']}`. Rebase: git fetch "
+                            f"origin && git rebase origin/{t['base']}, resolve, test, git push --force-with-lease.")
+            raise StoreError("PR has merge conflicts; a fix task was created", 409)
+        if state == "behind":
+            with contextlib.suppress(GitHubError):
+                gh.update_branch(ws["repo"], t["pr_number"])
+            await say(t["room"], f"🔄 PR #{t['pr_number']} was behind {t['base']}; updated it — merge after CI")
+            raise StoreError("branch was behind its base and has been updated; merge again after CI", 409)
+        res = gh.merge(ws["repo"], t["pr_number"], t["merge_method"] or ws["merge_method"],
+                       f"{t['title']} (#{t['pr_number']})")
         gh.delete_branch(ws["repo"], t["branch"])
-        t = store.update_task(t["id"], status="merged")
+        t = store.update_task(t["id"], status="merged", merge_sha=res.get("sha"))
         await task_changed(t)
         await log(by, "pr.merged", f"task:{t['id']}", {"pr": t["pr_number"]})
         await say(t["room"], f"🎉 PR #{t['pr_number']} merged into {t['base']} — task #{t['id']} {t['title']}"
@@ -602,9 +648,11 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         return f
 
     # ---------- UI ----------
-    @app.get("/", include_in_schema=False)
-    async def index():
-        return FileResponse(STATIC / "index.html")
+    from fastapi.staticfiles import StaticFiles
+
+    from .ui import mount_ui
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+    mount_ui(app, store, events)
 
     @app.get("/healthz")
     async def health():
@@ -795,8 +843,8 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
             raise HTTPException(403, f"task {tid} is claimed by {t['claimed_by']}")
         if not t["workspace"] or not t["branch"]:
             raise StoreError("task has no workspace/branch; create it with workspace=...")
-        if t["kind"] != "work":
-            raise StoreError("only work tasks open PRs; fixes push to the existing branch")
+        if t["kind"] not in ("work", "cherry-pick"):
+            raise StoreError("only work and cherry-pick tasks open PRs; fixes push to the existing branch")
         ws = store.require_workspace(t["workspace"])
         if gh.enabled and not t["policy_override"]:
             from .policy import check_diff
@@ -815,17 +863,161 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
             pr_body = (f"{body.body}\n\n---\nAgentCollab task #{t['id']} · author `{t['claimed_by']}`"
                        f" · room `{t['room']}`\n\n{t['detail']}").strip()
             pr = gh.create_pr(ws["repo"], t["branch"], t["base"], body.title or t["title"], pr_body, body.draft)
-        status = "review" if ws["review_required"] else "approved"
+        reviewed = not ws["review_required"] or bool(t["mr_approved"])  # internal MR already reviewed it
+        status = "approved" if reviewed else "review"
         t = await task_changed(store.update_task(
             tid, pr_number=pr["number"], pr_url=pr["html_url"], status=status, ci_status="pending",
-            review_verdict=None if ws["review_required"] else "approve"))
+            review_verdict="approve" if reviewed else None))
         await log(me["name"], "pr.opened", f"task:{tid}", {"pr": pr["number"], "url": pr["html_url"]})
         await say(t["room"], f"🔀 PR #{pr['number']} opened by {t['claimed_by']} for task #{tid}: {pr['html_url']}")
-        if ws["review_required"]:
+        if not reviewed:
             await start_review(t, me["name"])
         else:
             await request_merge(t, me["name"])
         return store.require_task(tid)
+
+    @app.post("/api/tasks/{tid}/mr")
+    async def internal_mr(tid: int, body: MrIn, me: dict = Depends(principal)):
+        """Internal merge request: the author's committed-but-unpushed diff goes to another agent for review.
+        Only after approval does the author push and open the GitHub PR."""
+        t = store.require_task(tid)
+        if t["claimed_by"] != me["name"] and me["kind"] != "human":
+            raise HTTPException(403, f"task {tid} is claimed by {t['claimed_by']}")
+        if not body.diff.strip():
+            raise StoreError("empty diff")
+        import time as _t
+
+        from .policy import check_diff
+        t = store.update_task(tid, live_diff=body.diff[:300000], live_diff_at=_t.time(), status="mr_review",
+                              mr_approved=0, lease_expires=None)
+        t = await enforce(t, check_diff(body.diff, policy_for(t), t["paths"]), "internal MR")
+        if t["status"] == "blocked":
+            return t
+        reviewer = store.pick_reviewer(t["claimed_by"])
+        r = store.create_task(t["room"], f"Review internal MR #{tid}: {t['title']}",
+                              f"Pre-push review (nothing is on GitHub yet). {body.summary}\nRead it with get_pr_diff "
+                              f"/ view_changes({tid}), then submit_review approve|changes.", me["name"],
+                              assignee=reviewer, requires=["review"], workspace=t["workspace"], kind="review",
+                              parent_id=tid, exclude_agent=t["claimed_by"])
+        await task_changed(r)
+        await task_changed(t)
+        await log(me["name"], "mr.opened", f"task:{tid}")
+        await say(t["room"], f"🔀 Internal MR for #{tid} by {t['claimed_by']} → review task #{r['id']} "
+                             f"@{reviewer if reviewer != 'any' else 'here'}", sender=me["name"])
+        return t
+
+    @app.post("/api/tasks/{tid}/sync")
+    async def sync_branch(tid: int, me: dict = Depends(principal)):
+        """Bring a PR branch up to date with its base (GitHub "Update branch"); conflicts → fix task."""
+        t = store.require_task(tid)
+        ws = store.require_workspace(t["workspace"])
+        if not t["pr_number"]:
+            raise StoreError("no PR to sync")
+        try:
+            gh.update_branch(ws["repo"], t["pr_number"])
+        except GitHubError as e:
+            await start_fix(t, "merge conflict", f"`{t['branch']}` conflicts with `{t['base']}` ({e}). Rebase: "
+                            f"git fetch origin && git rebase origin/{t['base']}, resolve, run tests, then "
+                            "git push --force-with-lease.")
+            return {"synced": False, "conflict": True}
+        await log(me["name"], "pr.synced", f"task:{tid}")
+        await say(t["room"], f"🔄 PR #{t['pr_number']} updated with {t['base']}; waiting for CI")
+        return {"synced": True}
+
+    @app.post("/api/tasks/{tid}/cherry-pick")
+    async def cherry_pick(tid: int, body: CherryPickIn, me: dict = Depends(principal)):
+        """Apply a merged change to another branch (hotfix → release/x): a cherry-pick task + PR to that branch."""
+        if me["kind"] != "human" and "role:devops" not in me["capabilities"]:
+            raise HTTPException(403, "humans and devops agents cherry-pick")
+        src = store.require_task(tid)
+        if src["status"] != "merged" or not src["merge_sha"]:
+            raise StoreError(f"task {tid} has no merged commit to cherry-pick", 409)
+        k = store.create_task(src["room"], f"Cherry-pick #{tid} onto {body.target}",
+                              f"Apply {src['merge_sha'][:12]} ({src['title']}) to `{body.target}` with "
+                              "git cherry-pick -x; resolve conflicts; open a PR to that branch.", me["name"],
+                              requires=["code"], workspace=src["workspace"], kind="cherry-pick", base=body.target,
+                              parent_id=tid)
+        k = await task_changed(store.update_task(k["id"], source_sha=src["merge_sha"]))
+        await say(src["room"], f"🍒 Task #{k['id']}: cherry-pick #{tid} onto `{body.target}` @here", sender=me["name"])
+        return k
+
+    @app.put("/api/workspaces/{name}")
+    async def workspace_settings(name: str, body: WorkspaceSettingsIn, me: dict = Depends(human)):
+        fields = {k: v for k, v in body.model_dump().items() if v is not None}
+        if "merge_method" in fields and fields["merge_method"] not in ("merge", "squash", "rebase"):
+            raise StoreError("merge_method must be merge, squash or rebase")
+        if "deploy" in fields:
+            mode = fields["deploy"].get("mode")
+            if mode not in ("github", "command"):
+                raise StoreError("deploy.mode must be github or command")
+        ws = store.update_workspace(name, **fields)
+        await log(me["name"], "workspace.settings", name, {"changed": sorted(fields)})
+        return ws
+
+    # ---------- deployments (gated, automated) ----------
+    async def run_deploy(ws_name: str, env_name: str, by: str, ref: str | None = None) -> dict:
+        ws = store.require_workspace(ws_name)
+        cfg = ws["deploy"] or {}
+        if not cfg.get("mode"):
+            raise StoreError(f"no deploy config for {ws_name}: PUT /api/workspaces/{ws_name} with deploy", 409)
+        d = store.add_deployment(ws_name, env_name, cfg["mode"], by)
+        await log(by, "deploy.requested", ws_name, {"environment": env_name, "deployment": d["id"]})
+        await say(ws_name, f"🚀 Deploying {ws_name} to **{env_name}** (#{d['id']}, {cfg['mode']})")
+        if cfg["mode"] == "github":
+            try:
+                gh.dispatch(ws["repo"], cfg.get("workflow", "deploy.yml"), ref or cfg.get("ref") or
+                            ws["default_branch"], {"environment": env_name})
+                d = store.update_deployment(d["id"], status="running",
+                                            url=f"https://github.com/{ws['repo']}/actions")
+            except GitHubError as e:
+                d = await deploy_finished(d, "failure", str(e))
+        else:
+            argv = (cfg.get("commands") or {}).get(env_name)
+            if not argv:
+                return await deploy_finished(d, "failure", f"no command for {env_name}")
+            d = store.update_deployment(d["id"], status="running")
+
+            async def run_cmd(dep: dict) -> None:
+                import subprocess  # nosec B404
+                try:  # operator-configured argv (human-only setting), no shell
+                    p = await asyncio.to_thread(
+                        subprocess.run, argv, cwd=cfg.get("cwd"), capture_output=True,  # noqa: S603 # nosec B603
+                        text=True, timeout=float(cfg.get("timeout", 1800)), check=False)
+                    out = ((p.stdout or "") + (p.stderr or ""))[-4000:]
+                    await deploy_finished(dep, "success" if p.returncode == 0 else "failure", out)
+                except Exception as e:  # timeout, missing binary…
+                    await deploy_finished(dep, "failure", repr(e))
+            asyncio.get_running_loop().create_task(run_cmd(d))
+        await events.emit("deploy", d)
+        return d
+
+    async def deploy_finished(d: dict, status: str, detail: str = "", url: str | None = None) -> dict:
+        d = store.update_deployment(d["id"], status=status, detail=detail[-4000:],
+                                    **({"url": url} if url else {}))
+        await events.emit("deploy", d)
+        await log("deploy", f"deploy.{status}", d["workspace"], {"environment": d["environment"], "id": d["id"]})
+        if status == "success":
+            await say(d["workspace"], f"✅ {d['environment']} deploy #{d['id']} succeeded" + (f" {url}" if url else ""))
+        else:
+            await say(d["workspace"], f"🔴 {d['environment']} deploy #{d['id']} failed @here")
+            f = store.create_task(d["workspace"], f"Fix failed {d['environment']} deploy #{d['id']}",
+                                  f"Deployment failed:\n{detail[-3000:]}", HUB, requires=["role:devops"],
+                                  workspace=d["workspace"])
+            await task_changed(f)
+        return d
+
+    @app.get("/api/workspaces/{name}/deployments")
+    async def deployments(name: str, _: dict = Depends(principal)):
+        return store.list_deployments(name)
+
+    @app.post("/api/workspaces/{name}/deploy")
+    async def deploy(name: str, body: DeployIn, me: dict = Depends(principal)):
+        """Preview/staging: humans and devops agents. Production: humans only (or the go-live gate)."""
+        if body.environment == "production" and me["kind"] != "human":
+            raise HTTPException(403, "production deploys need the human (approve the go-live gate)")
+        if me["kind"] != "human" and "role:devops" not in me["capabilities"]:
+            raise HTTPException(403, "humans and devops agents deploy")
+        return await run_deploy(name, body.environment, me["name"], body.ref)
 
     @app.get("/api/tasks/{tid}/diff")
     async def diff(tid: int, source: str = "auto", _: dict = Depends(principal)):
@@ -833,8 +1025,11 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         else the live uncommitted diff the worker streams while it works)."""
         t = store.require_task(tid)
         target = store.require_task(t["parent_id"]) if t["kind"] in ("review", "fix") and t["parent_id"] else t
-        if source not in ("auto", "pr", "branch", "live"):
-            raise StoreError("source must be auto, pr, branch or live")
+        if source not in ("auto", "pr", "branch", "live", "mr"):
+            raise StoreError("source must be auto, pr, branch, live or mr")
+        if source == "mr" or (source == "auto" and target["status"] == "mr_review" and target["live_diff"]):
+            return {"task": tid, "pr": None, "url": None, "branch": target["branch"], "base": target["base"],
+                    "source": "mr", "at": target["live_diff_at"], "diff": target["live_diff"]}
         base = {"task": tid, "pr": target["pr_number"], "url": target["pr_url"], "branch": target["branch"],
                 "base": target["base"]}
         if source == "live" or (source == "auto" and t["live_diff"] and t["status"] == "claimed"):
@@ -886,6 +1081,18 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         store.complete_task(tid, r["claimed_by"] or me["name"], f"{body.verdict}: {body.comments}", "done",
                             is_human=True)
         await task_changed(store.require_task(tid))
+        if parent["status"] == "mr_review":  # internal MR: nothing is on GitHub yet
+            ok = body.verdict == "approve"
+            store.note(parent["id"], f"{me['name']} {'approved' if ok else 'requested changes on'} the internal MR: "
+                                     f"{body.comments}")
+            parent = await task_changed(store.update_task(parent["id"], status="claimed", mr_approved=int(ok),
+                                                          lease_expires=store_lease()))
+            await log(me["name"], f"mr.{body.verdict}", f"task:{parent['id']}")
+            await say(parent["room"], (f"✅ Internal MR for #{parent['id']} approved by {me['name']} — "
+                                       f"@{parent['claimed_by']} push and open the PR" if ok else
+                                       f"✍️ Internal MR for #{parent['id']}: changes requested by {me['name']} "
+                                       f"@{parent['claimed_by']}\n{body.comments}"), sender=me["name"])
+            return parent
         icon = "✅ approved" if body.verdict == "approve" else "✍️ changes requested"
         if gh.enabled:
             with contextlib.suppress(GitHubError):
@@ -1356,9 +1563,13 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         return kids
 
     @app.post("/api/tasks/{tid}/merge")
-    async def merge(tid: int, me: dict = Depends(principal)):
+    async def merge(tid: int, body: MergeIn | None = None, me: dict = Depends(principal)):
         """Ask to merge. Agents get a human approval request; a human merges directly once gates are green."""
         t = store.require_task(tid)
+        if body and body.method:
+            if body.method not in ("merge", "squash", "rebase"):
+                raise StoreError("method must be merge, squash or rebase")
+            t = store.update_task(tid, merge_method=body.method)
         blockers = merge_blockers(t)
         if blockers:
             raise StoreError("not ready to merge: " + "; ".join(blockers), 409)
@@ -1383,6 +1594,18 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         event = request.headers.get("X-GitHub-Event", "")
         p = json.loads(raw or b"{}")
         repo = (p.get("repository") or {}).get("full_name", "")
+
+        if event == "workflow_run" and p.get("action") == "completed":
+            run = p["workflow_run"]
+            ws_ = store.workspace_by_repo(repo)
+            wf = ((ws_ or {}).get("deploy") or {}).get("workflow", "deploy.yml")
+            if ws_ and run.get("path", "").endswith(wf):
+                running = [d for d in store.list_deployments(ws_["name"]) if d["status"] in ("pending", "running")]
+                if running:
+                    ok = run.get("conclusion") == "success"
+                    await deploy_finished(running[-1], "success" if ok else "failure",
+                                          f"workflow {run.get('name')} {run.get('conclusion')}", run.get("html_url"))
+                    return {"deployment": running[-1]["id"], "status": "success" if ok else "failure"}
 
         if event in ("check_suite", "workflow_run") and p.get("action") == "completed":
             obj = p[event]
@@ -1507,6 +1730,11 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                 await log(me["name"], "sdlc.advance", a["ref"], {"to": st["next"]})
                 await open_stage(a["ref"], st["next"], me["name"])
                 await events.emit("workspace", store.get_workspace(a["ref"]))
+                if (store.require_workspace(a["ref"])["deploy"] or {}).get("mode"):
+                    if st["next"] == "verify":       # QA/perf/DAST need a running staging
+                        await run_deploy(a["ref"], "staging", me["name"])
+                    elif st["next"] == "operate":    # the go-live gate is the production approval
+                        await run_deploy(a["ref"], "production", me["name"])
         if a["kind"] == "policy":
             pt = store.require_task(a["task_id"])
             if body.approve:  # human accepts the findings: continue, and don't block this task again

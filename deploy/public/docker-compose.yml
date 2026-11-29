@@ -1,0 +1,36 @@
+# Public server: Caddy terminates HTTPS (automatic Let's Encrypt) and proxies to the hub on a private network.
+#   cp .env.example .env  # fill in DOMAIN, tokens
+#   docker compose up -d
+services:
+  hub:
+    build: ../..
+    image: agentcollab:latest
+    restart: unless-stopped
+    environment:
+      AGENTCOLLAB_ADMIN_TOKEN: ${AGENTCOLLAB_ADMIN_TOKEN:?set AGENTCOLLAB_ADMIN_TOKEN}
+      AGENTCOLLAB_HUMAN: ${AGENTCOLLAB_HUMAN:-human}
+      AGENTCOLLAB_TRUSTED_PROXIES: "*"   # only Caddy can reach the hub (no published ports)
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:?set GITHUB_WEBHOOK_SECRET}
+    volumes:
+      - agentcollab-data:/data
+    networks: [internal]
+    expose: ["8765"]
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [hub]
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN, e.g. agents.example.com}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    networks: [internal]
+networks:
+  internal: {}
+volumes:
+  agentcollab-data:
+  caddy-data:

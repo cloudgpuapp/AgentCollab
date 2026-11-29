@@ -1,0 +1,5 @@
+<h3 style="margin-top:0">{{ a.name }} history</h3>
+{% for v in a.versions %}<div class="card">v{{ v.version }} <span class="pill {{ 'done' if v.status == 'current' else ('pending' if v.status == 'proposed' else '') }}">{{ v.status }}</span>
+  <span class="sub">{{ v.author }} · {{ v.filename }} · {{ v.created_at|ago }} {{ v.summary }}</span>
+  {% if v.version > 1 %}<div class="row"><button hx-get="/ui/diff/artifact/{{ a.id }}?version={{ v.version }}&against={{ v.version - 1 }}" hx-target="#modal-body">Diff vs previous</button></div>{% endif %}</div>{% endfor %}
+{% if a.notes %}<h4>Analysis &amp; comments</h4>{% for n in a.notes %}<div class="card"><b>{{ n.author }}</b> <span class="sub">{{ n.created_at|ago }}</span><div class="result">{{ n.text }}</div></div>{% endfor %}{% endif %}

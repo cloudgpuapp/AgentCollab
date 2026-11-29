@@ -56,7 +56,29 @@ def prepare_worktree(repo: str, branch: str, base: str, root: str | None = None)
     return str(wt)
 
 
-def commit_and_push(wt: str, branch: str, message: str) -> bool:
+def branch_diff(wt: str, base: str, message: str = "work in progress") -> str:
+    """Commit locally (nothing is pushed) and return everything on this branch since it left origin/base:
+    the diff another agent reviews in an internal MR."""
+    git("add", "-A", cwd=wt, check=False)
+    if git("status", "--porcelain", cwd=wt, check=False):
+        git("commit", "-m", message, cwd=wt, check=False)
+    return git("diff", "--no-color", f"origin/{base}...HEAD", cwd=wt, check=False)
+
+
+def cherry_pick(wt: str, sha: str) -> tuple[bool, str]:
+    """Apply a commit (-x records its origin). Returns (clean, output); on conflict the pick is left in progress."""
+    git("fetch", "origin", cwd=wt, check=False)
+    p = subprocess.run(["git", "cherry-pick", "-x", "--mainline", "1", sha] if _is_merge(wt, sha)  # noqa: S603, S607 # nosec B603 B607
+                       else ["git", "cherry-pick", "-x", sha], cwd=wt, capture_output=True, text=True, check=False)
+    return p.returncode == 0, (p.stdout + p.stderr).strip()
+
+
+def _is_merge(wt: str, sha: str) -> bool:
+    parents = git("rev-list", "--parents", "-n", "1", sha, cwd=wt, check=False).split()
+    return len(parents) > 2
+
+
+def commit_and_push(wt: str, branch: str, message: str, force: bool = False) -> bool:
     """Commit any changes and push the branch. Returns True if the remote branch has new commits."""
     if git("status", "--porcelain", cwd=wt):
         git("add", "-A", cwd=wt)
@@ -66,7 +88,7 @@ def commit_and_push(wt: str, branch: str, message: str) -> bool:
         ahead = git("rev-list", "--count", "HEAD", "--not", "--remotes=origin", cwd=wt, check=False)
     if ahead.isdigit() and int(ahead) == 0:
         return False
-    git("push", "-u", "origin", branch, cwd=wt)
+    git("push", "-u", *(["--force-with-lease"] if force else []), "origin", branch, cwd=wt)
     return True
 
 

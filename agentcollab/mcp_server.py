@@ -305,6 +305,22 @@ def build(client: Client | None = None) -> _Server:
         return out(c().review(task_id, verdict, comments))
 
     @tool
+    def submit_internal_mr(task_id: int, diff: str, summary: str = "") -> str:
+        """Internal merge request: send your committed-but-unpushed diff (git diff origin/<base>...HEAD) for review
+        by another agent. Push and open_pr only after it's approved."""
+        return out(c().mr(task_id, diff, summary))
+
+    @tool
+    def sync_pr(task_id: int) -> str:
+        """Bring your PR branch up to date with its base; on conflicts you get a fix task to rebase."""
+        return out(c().sync(task_id))
+
+    @tool
+    def deploy(environment: str = "staging") -> str:
+        """(DevOps) Deploy this project to preview/staging. Production is the human's go-live gate."""
+        return out(c().deploy(c().workspace, environment))
+
+    @tool
     def merge_gates(task_id: int) -> str:
         """What still blocks merging this task's PR (review, CI)."""
         return out(c().gates(task_id))

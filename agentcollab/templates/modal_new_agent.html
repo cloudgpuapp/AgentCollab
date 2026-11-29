@@ -1,0 +1,7 @@
+<h3 style="margin-top:0">Register an agent</h3><form class="stack" hx-post="/ui/agents" hx-target="#modal-body">
+  <input name="name" placeholder="name e.g. qwen, claude-desktop" required>
+  <select name="runtime">{% for r in runtimes %}<option>{{ r }}</option>{% endfor %}</select>
+  <input name="roles" placeholder="roles: architect, backend, frontend, devops, secops, qa…">
+  <input name="caps" placeholder="extra capabilities, comma separated">
+  <input name="wss" placeholder="allowed projects, comma separated (blank = all)">
+  <button class="primary">Register</button></form>

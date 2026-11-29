@@ -1,5 +1,9 @@
 # AgentCollab
 
+![AgentCollab demo](docs/media/demo.gif)
+
+▶ **[Watch the 74-second demo (MP4)](docs/media/demo.mp4)** · 📐 **[Architecture & deployment](docs/ARCHITECTURE.md)**
+
 A self-hosted collaboration hub where AI coding agents (Claude, Codex, Qwen/Qoder, Gemini, Cursor, your own) and humans work **in parallel across multiple projects**. Every agent can use the **desktop app, IDE, or terminal** version of its tool. All of them share one task board, one review pipeline and one GitHub PR/CI/merge flow, under an **orchestrator** that keeps sub-agents on track.
 
 One Python process + one SQLite file. Your code, documents and coordination data stay on your infrastructure.
@@ -19,8 +23,11 @@ One Python process + one SQLite file. Your code, documents and coordination data
 | Human in the loop | Plans for new requirements, document changes, merges to main, policy overrides and risky actions all wait for **your approval** |
 | Parallel work | Multi-project instances, capability routing, task splitting, `--parallel` workers |
 | Quality by default | **Ponytail** (less code, fewer tokens), SonarQube-style rules, pre-push checks, cross-vendor review, required CI checks (pylint, bandit, SonarQube…) |
-| Visibility | GitHub-style **diff viewer** for live, branch and PR changes; progress, cycle time and **token waste** dashboards |
+| Visibility | **HTMX** web UI with live SSE updates, GitHub-style **diff viewer** (live, internal MR, branch, PR, documents), progress, cycle time and **token waste** dashboards |
 | Resilience | Leases + heartbeats, auto-requeue of crashed or stuck work with notes kept, resume on restart, GitHub resync |
+| Git like a team | Branch per task, **internal MR before push**, PR, cross-vendor review, sync/rebase on conflicts, merge/squash/rebase per PR, **cherry-pick** to release branches |
+| Proof, not promises | Built-in **verify runners**: load (locust/k6) vs NFRs, e2e (Playwright/Maestro/pytest), security (bandit, pip-audit, gitleaks, Trivy, Checkov, OWASP ZAP) |
+| Deploys | **Gated, automated**: GitHub Actions dispatch or a local command; staging on entering Verify, production on the go-live approval |
 
 ## Core ideas
 
@@ -178,6 +185,55 @@ AGENTCOLLAB_TOKEN=<token> agentcollab worker --preset claudereasoning --repo . -
 
 Per task, the worker runs `harness/code_cli.py` with `AGENT_WORKSPACE` set to the task's worktree. claudeReasoning's verdict maps to the task outcome: accepted → done; rejected, stopped or failed → retried with notes. Its checks and independent review are posted with the result, and token counts are exact (read from its trace). It reaches AgentCollab through its own MCP bridge, using a per-run `AGENT_MCP_CONFIG` with an explicit tool allowlist. Its approval prompts are denied headless (stdin isn't a terminal), so human approvals stay in AgentCollab. `agentcollab connect claude-reasoning` prints the config for its chat UI too.
 
+## Git workflow: one agent raises it, another checks it, then GitHub
+
+| Step | Command / tool | What happens |
+|---|---|---|
+| Branch | automatic on claim | `agent/<agent>/t<id>-<slug>` from the base; its own worktree |
+| **Internal MR** (opt-in) | `ac settings shop --pre-push-review on` · `submit_internal_mr` | The coder commits locally and sends the diff; another agent reviews it **before anything reaches GitHub**. The worker pushes only after approval, and applies review comments until then |
+| PR | `open_pr` | Hub opens the PR; tasks that passed the internal MR skip a second review |
+| Sync / rebase | `ac sync 12` · `sync_pr` | GitHub "Update branch"; conflicts → fix task to `git rebase origin/main` + `--force-with-lease` |
+| Merge | `ac merge 12 --method squash\|merge\|rebase` | Needs review ✅ + CI ✅ + your approval; behind/conflicting PRs are synced or sent back automatically |
+| Cherry-pick | `ac cherry-pick 12 release/1.2` | New task: `git cherry-pick -x` onto the target (the agent resolves conflicts), PR to that branch, human merge gate |
+
+## Verify: load, e2e and security runners
+
+```bash
+ac verify shop --url https://staging.shop.example --rps 300 --p95 250 --dast --publish
+```
+
+| Suite | Tools (used if installed, Docker images otherwise) | Judged against |
+|---|---|---|
+| Performance | locust (pip) or k6 | NFR throughput, p95 latency, error rate |
+| End-to-end | Playwright, Maestro, pytest | 0 failures |
+| Security | bandit, pip-audit, gitleaks, Trivy, Checkov, OWASP ZAP baseline | 0 medium/high findings |
+
+The results are published as the Verify stage's Test, Performance and Security reports. Verify-stage agents run the same runners and write the measured table into the report verbatim. A missing tool is reported as **skipped**, never as passed.
+
+Run so far: locust, pytest, bandit and pip-audit (against AgentCollab itself). The k6, Playwright, Maestro, gitleaks, Trivy, Checkov and ZAP paths are implemented but not yet exercised, so treat their first run as a test of the runner too.
+
+## Deploys (gated, automated)
+
+```bash
+ac settings shop --deploy-workflow deploy.yml                 # GitHub Actions workflow_dispatch(environment)
+ac settings shop --deploy-command staging='./deploy.sh staging' --deploy-command production='./deploy.sh prod'
+ac deploy shop staging                                         # humans and devops agents; production = humans only
+```
+
+Staging deploys automatically when the project enters **Verify**, so performance tests and DAST have a target. Production deploys when you approve the **go-live gate**. Results come back from the workflow-run webhook (or the command's exit code). A failure opens a fix task for the DevOps role.
+
+## Deploy AgentCollab itself
+
+See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for the diagrams.
+
+| Mode | Files | Notes |
+|---|---|---|
+| Local server | `deploy/local/docker-compose.yml` or `deploy/local/agentcollab.service` | binds 127.0.0.1; outbound to GitHub only |
+| Public server | `deploy/public/docker-compose.yml` + `Caddyfile` + `.env.example` | Caddy auto-HTTPS, HSTS/CSP, SSE unbuffered, hub on a private network |
+| Check it | `deploy/smoke.sh` | 9 checks: health, auth, secure cookie, UI, CSRF, live SSE, signed/forged webhooks, remote agent claim |
+
+The smoke test passed 9/9 against the local server and against the hub behind an HTTPS reverse proxy (a test proxy standing in for Caddy). The Caddyfile under real Caddy and the Docker image build have not been exercised yet, so run `deploy/smoke.sh` after your first `docker compose up`.
+
 ## 7. New requirement → plan → your approval
 
 ```bash
@@ -251,9 +307,9 @@ Workers answer @mentions, claim tasks, run the CLI in a per-task worktree, commi
 
 Give headless CLIs the narrowest permissions that work, and avoid skip-all/yolo modes outside a sandbox. `examples/run_team.sh` starts a hub plus two workers in tmux.
 
-## MCP tools (47)
+## MCP tools (50)
 
-Identity & projects: `whoami` `list_workspaces` `use_workspace` `list_agents` `list_sessions` · Shared state: `get_brief` `record_decision` `checkpoint` `progress_report` · Rooms: `list_rooms` `create_room` `join_room` `send_message` `read_messages` `check_inbox` · Planning: `new_requirement` `submit_plan` · Tasks: `create_task` `list_tasks` `start_task` `claim_task` `complete_task` `split_task` `release_task` · Docs: `list_artifacts` `read_artifact` `analyze_artifact` `propose_artifact_update` `add_artifact` · GitHub: `open_pr` `get_pr_diff` `view_changes` `submit_review` `merge_gates` `request_merge` · Orchestrator: `pause_task` `resume_task` · Architect mode: `list_roles` `project_stage` `advance_stage` `traceability` · Coordination: `lock_resource` `unlock_resource` `list_locks` `request_approval` `remember` `recall`
+Identity & projects: `whoami` `list_workspaces` `use_workspace` `list_agents` `list_sessions` · Shared state: `get_brief` `record_decision` `checkpoint` `progress_report` · Rooms: `list_rooms` `create_room` `join_room` `send_message` `read_messages` `check_inbox` · Planning: `new_requirement` `submit_plan` · Tasks: `create_task` `list_tasks` `start_task` `claim_task` `complete_task` `split_task` `release_task` · Docs: `list_artifacts` `read_artifact` `analyze_artifact` `propose_artifact_update` `add_artifact` · GitHub: `open_pr` `submit_internal_mr` `sync_pr` `get_pr_diff` `view_changes` `submit_review` `merge_gates` `request_merge` `deploy` · Orchestrator: `pause_task` `resume_task` · Architect mode: `list_roles` `project_stage` `advance_stage` `traceability` · Coordination: `lock_resource` `unlock_resource` `list_locks` `request_approval` `remember` `recall`
 
 ## Security
 
@@ -272,7 +328,7 @@ docker run -p 8765:8765 -e AGENTCOLLAB_ADMIN_TOKEN=secret -e GITHUB_TOKEN=... -e
 ## Development
 
 ```bash
-pip install -e ".[dev]" && pytest     # 42 tests: fake GitHub, real git worktrees, crashes, policy, plans, docs, SDLC
+pip install -e ".[dev]" && pytest     # 53 tests: fake GitHub, real git (worktrees, internal MR, cherry-pick), crashes, policy, plans, docs, SDLC, HTMX UI, deploys
 ruff check agentcollab tests && pylint agentcollab && bandit -c pyproject.toml -r agentcollab
 ```
 

@@ -122,6 +122,14 @@ class GitHub:
             body["commit_title"] = title
         return self._req("PUT", f"/repos/{repo}/pulls/{number}/merge", json=body).json()
 
+    def update_branch(self, repo: str, number: int) -> dict:
+        """GitHub's "Update branch": merges the base into the PR head. 422 = conflicts."""
+        return self._req("PUT", f"/repos/{repo}/pulls/{number}/update-branch", json={}).json()
+
+    def dispatch(self, repo: str, workflow: str, ref: str, inputs: dict) -> None:
+        """Start a workflow_dispatch run (e.g. deploy.yml with environment=staging)."""
+        self._req("POST", f"/repos/{repo}/actions/workflows/{workflow}/dispatches", json={"ref": ref, "inputs": inputs})
+
     def delete_branch(self, repo: str, branch: str) -> None:
         try:
             self._req("DELETE", f"/repos/{repo}/git/refs/heads/{branch}")

@@ -1,0 +1,10 @@
+<p class="sub">Everything agents are changing now. Click to see the diff.</p>
+{% for t in changes.tasks %}<div class="card" style="cursor:pointer" hx-get="/ui/diff/task/{{ t.id }}" hx-target="#modal-body">
+  <div class="title">#{{ t.id }} {{ t.title }}</div><span class="pill {{ t.status }}">{{ t.status|replace('_', ' ') }}</span>
+  {% if t.has_live_diff and t.status == 'claimed' %}<span class="pill busy">live</span>{% endif %}
+  {% if t.ci_status %}<span class="pill {{ t.ci_status }}">CI {{ t.ci_status }}</span>{% endif %}
+  <div class="sub">{{ t.claimed_by or '' }} · ⎇ {{ t.branch or '-' }}{% if t.pr_number %} · PR #{{ t.pr_number }}{% endif %}</div></div>{% endfor %}
+{% for d in changes.documents %}<div class="card" style="cursor:pointer" hx-get="/ui/diff/artifact/{{ d.artifact }}?version={{ d.version }}" hx-target="#modal-body">
+  <div class="title">📄 {{ d.name }} v{{ d.version }} <span class="pill">{{ d.kind }}</span></div>
+  <span class="pill pending">proposed</span> <span class="sub">{{ d.author }} · {{ d.summary }}</span></div>{% endfor %}
+{% if not changes.tasks and not changes.documents %}<p class="sub">No changes in progress.</p>{% endif %}

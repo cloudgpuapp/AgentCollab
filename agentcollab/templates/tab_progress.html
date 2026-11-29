@@ -1,0 +1,16 @@
+{% if stage %}<div class="card"><div class="title">Stage: {{ stage.title or 'not started' }}</div>
+  {% if stage.stage %}<div class="sub">{% for k in stage_keys %}{% if k == stage.stage %}<b style="color:var(--accent)">{{ k }}</b>{% else %}{{ k }}{% endif %}{% if not loop.last %} → {% endif %}{% endfor %}</div>
+  {% for n, s in stage.deliverables.items() %}<div class="sub">📄 {{ n }} <span class="pill {{ 'done' if s == 'approved' else ('pending' if s == 'proposed' else 'failed') }}">{{ s }}</span></div>{% endfor %}
+  {% if stage.blockers %}<div class="sub" style="color:var(--warn)">Gate closed: {{ stage.blockers[:4]|join('; ') }}</div>
+  {% elif stage.next %}<div class="row"><button class="primary" hx-post="/ui/workspace/{{ ws|urlencode }}/advance?room={{ room|urlencode }}" hx-target="#panel" hx-swap="outerHTML">Request gate → {{ stage.next }}</button></div>{% endif %}
+  {% else %}<div class="sub">Architect mode not started: <code>agentcollab start {{ ws }} --file requirement.md</code></div>{% endif %}</div>{% endif %}
+<div class="card"><div class="title">{{ p.workspace or 'All projects' }} — {{ p.percent_done }}% done</div><div class="bar"><div style="width:{{ p.percent_done }}%"></div></div>
+  <div class="sub" style="margin-top:6px">{% for k, v in p.by_status.items() %}{{ k|replace('_', ' ') }} {{ v }}{% if not loop.last %} · {% endif %}{% else %}no tasks{% endfor %}</div>
+  <div class="sub">done last 7d: {{ p.finished_last_7d }} · cycle median {{ p.cycle_time_hours.median or '-' }}h, p90 {{ p.cycle_time_hours.p90 or '-' }}h</div>
+  <div class="sub">first-time-right {{ p.quality.first_time_right }} · review rework {{ p.quality.review_rework }} · CI fixes {{ p.quality.ci_failures }}</div></div>
+<div class="card"><div class="title">Tokens{% if p.tokens.estimated %} (estimated){% endif %}</div>
+  <div class="sub">{{ '{:,}'.format(p.tokens.total_tokens) }} total · <span style="color:var(--warn)">{{ p.tokens.waste_pct }}% wasted</span> (failed runs, rework, lint-fix loops)</div>
+  {% for n, a in p.tokens.agents.items() %}<div class="sub">{{ n }}: {{ '{:,}'.format(a.tokens) }} · {{ a.waste_pct }}% waste{% if a.cost_usd %} · ${{ a.cost_usd }}{% endif %}</div>{% endfor %}</div>
+<div class="card"><div class="title">Agents</div>{% for n, a in p.agents.items() %}<div class="sub">{{ n }}: {{ a.active }} active · {{ a.finished }} shipped · {{ a.reviews }} reviews · {{ a.fixes }} fixes</div>{% else %}<p class="sub">—</p>{% endfor %}</div>
+<div class="card"><div class="title">At risk</div>{% for t in p.at_risk %}<div class="sub">#{{ t.id }} {{ t.title }} — {{ t.status }}{% if t.holder %} ({{ t.holder }}){% endif %} idle {{ t.idle_hours }}h</div>{% else %}<p class="sub">Nothing at risk.</p>{% endfor %}</div>
+<div class="card"><div class="title">Deployments</div>{% for d in deploys %}<div class="sub">{{ d.environment }} · <span class="pill {{ 'done' if d.status == 'success' else ('failed' if d.status == 'failure' else 'pending') }}">{{ d.status }}</span> {{ d.created_at|ago }}{% if d.url %} · <a href="{{ d.url }}" target="_blank" rel="noopener">run</a>{% endif %}</div>{% else %}<p class="sub">None yet.</p>{% endfor %}</div>

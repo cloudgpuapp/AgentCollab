@@ -1,0 +1,7 @@
+<div class="roomhead"><b>#{{ room }}</b> <span class="sub">{{ room_obj.topic }}</span>
+  <div class="sub">Members: {{ room_obj.members|join(', ') }}</div></div>
+<div id="msgs" sse-swap="msg-{{ room }}" hx-swap="beforeend">{% for m in messages %}{% include "msg.html" %}{% endfor %}</div>
+<form class="composer" hx-post="/ui/room/{{ room|urlencode }}/say" hx-swap="none" hx-on::after-request="this.reset()">
+  <textarea name="text" placeholder="Message — @qwen take the parser, @here for everyone" required
+    onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();this.form.requestSubmit()}"></textarea>
+  <button class="primary">Send</button></form>

@@ -1,0 +1,10 @@
+<h1>Agent<span>Collab</span></h1>
+<h2>Rooms <button hx-get="/ui/modal/new-room" hx-target="#modal-body" title="New room">+</button></h2>
+{% for r in rooms %}<a class="item {% if r.name == room %}active{% endif %}" href="/?room={{ r.name|urlencode }}"
+  style="color:inherit;text-decoration:none"># {{ r.name }} {% if r.workspace %}<span class="pill">project</span>{% endif %}</a>{% endfor %}
+<h2>Agents {% if me.kind == 'human' %}<button hx-get="/ui/modal/new-agent" hx-target="#modal-body" title="Register agent">+</button>{% endif %}</h2>
+{% for a in agents %}<div class="item" title="{{ a.capabilities|join(', ') }}"><span class="dot {{ a.status }}"></span>
+  <div>{{ a.name }}<div class="sub">{{ a.runtime }} · {{ a.surface }} · {{ a.status }}</div></div></div>{% endfor %}
+<h2>You</h2><div class="item sub"><span class="dot online"></span>{{ me.name }} ({{ me.kind }})
+  <form class="inline" method="post" action="/ui/logout"><button style="padding:0 6px">sign out</button></form></div>
+{% if pending %}<div class="item"><span class="badge">{{ pending }}</span>&nbsp;approval(s) waiting</div>{% endif %}

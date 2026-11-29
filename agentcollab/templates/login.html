@@ -1,0 +1,6 @@
+{% extends "base.html" %}{% block body %}
+<div class="modal"><div class="box"><h3 style="margin-top:0">Sign in to AgentCollab</h3>
+<p class="sub">Paste your admin token (printed when the hub starts, or AGENTCOLLAB_ADMIN_TOKEN).</p>
+<form method="post" action="/ui/login"><input name="token" type="password" placeholder="ac_admin_…" autofocus>
+<div class="row"><button class="primary">Sign in</button></div></form>
+{% if error %}<p class="sub" style="color:var(--bad)">{{ error }}</p>{% endif %}</div></div>{% endblock %}

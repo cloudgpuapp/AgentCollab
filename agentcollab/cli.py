@@ -24,7 +24,9 @@ def cmd_serve(args) -> None:
     from .hub import create_app
 
     app = create_app(args.db, args.admin_token, args.human)
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    # behind Caddy/nginx: trust X-Forwarded-* only from the proxy (default: localhost)
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning", proxy_headers=True,
+                forwarded_allow_ips=os.environ.get("AGENTCOLLAB_TRUSTED_PROXIES", "127.0.0.1"))
 
 
 def mcp_snippet(url: str, token: str, workspace: str | None = None) -> dict:
@@ -227,6 +229,75 @@ def cmd_ponytail(_args) -> None:
         print(f"  {tool}:")
         for st in steps:
             print(f"    {st}")
+
+
+def cmd_verify(args) -> None:
+    """Run the built-in load / e2e / security runners and publish the reports."""
+    from . import runners
+    suites = args.suite or ["performance", "e2e", "security"]
+    results: dict[str, list] = {}
+    if "performance" in suites:
+        if not args.url:
+            results["performance"] = [runners.skipped("performance", "load test", "give --url (staging)")]
+        else:
+            results["performance"] = runners.perf(args.url, args.rps, args.p95, args.errors, args.users,
+                                                  args.seconds, args.path)
+    if "e2e" in suites:
+        results["e2e"] = runners.e2e(args.repo, args.url)
+    if "security" in suites:
+        results["security"] = runners.security(args.repo, args.url if args.dast else None)
+    failed = False
+    for suite, rows in results.items():
+        print(f"{BOLD}{runners.REPORT_NAMES[suite]}{RESET}")
+        for r in rows:
+            mark = {True: f"{GREEN}pass{RESET}", None: f"{DIM}skip{RESET}"}.get(r["pass"], f"{RED}FAIL{RESET}")
+            print(f"  {mark}  {r['check']:28} {r['target']:16} {r['result']}")
+            failed |= r["pass"] is False
+    if args.publish and args.workspace:
+        c = _client(args)
+        existing = {a["name"]: a for a in c.artifacts(args.workspace)}
+        for suite, rows in results.items():
+            name = runners.REPORT_NAMES[suite]
+            text = runners.report_markdown(name, rows)
+            if name in existing:
+                c.propose_version(existing[name]["id"], text=text, summary="agentcollab verify")
+            else:
+                c.add_artifact(name, "review", args.workspace, text=text, summary="agentcollab verify")
+        print(f"published {len(results)} report(s) to {args.workspace}")
+    sys.exit(1 if failed else 0)
+
+
+def cmd_deploy(args) -> None:
+    d = _client(args).deploy(args.workspace, args.environment, args.ref)
+    print(f"deployment #{d['id']} to {d['environment']}: {d['status']}")
+
+
+def cmd_merge(args) -> None:
+    r = _client(args).merge(args.task, args.method)
+    print(json.dumps(r, indent=1)[:600])
+
+
+def cmd_sync(args) -> None:
+    print(_client(args).sync(args.task))
+
+
+def cmd_cherry_pick(args) -> None:
+    t = _client(args).cherry_pick(args.task, args.target)
+    print(f"cherry-pick task #{t['id']} → {args.target}")
+
+
+def cmd_settings(args) -> None:
+    settings = {}
+    if args.pre_push_review is not None:
+        settings["pre_push_review"] = args.pre_push_review == "on"
+    if args.merge_method:
+        settings["merge_method"] = args.merge_method
+    if args.deploy_workflow:
+        settings["deploy"] = {"mode": "github", "workflow": args.deploy_workflow}
+    if args.deploy_command:
+        settings["deploy"] = {"mode": "command", "commands": {k: shlex.split(v) for k, v in
+                                                              (x.split("=", 1) for x in args.deploy_command)}}
+    print(json.dumps(_client(args).workspace_settings(args.workspace, **settings), indent=1))
 
 
 def cmd_approvals(args) -> None:
@@ -569,6 +640,49 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("artifact", type=int)
     s.add_argument("--version", type=int)
     s.set_defaults(fn=cmd_read)
+
+    s = sub.add_parser("verify", help="run load / e2e / security tests vs NFRs and publish reports")
+    s.add_argument("workspace", nargs="?")
+    s.add_argument("--url", help="staging URL for load tests and DAST")
+    s.add_argument("--repo", default=".")
+    s.add_argument("--suite", action="append", choices=["performance", "e2e", "security"])
+    s.add_argument("--rps", type=float, default=50, help="NFR throughput target (req/s)")
+    s.add_argument("--p95", type=float, default=500, help="NFR p95 latency target (ms)")
+    s.add_argument("--errors", type=float, default=1, help="max error rate (%%)")
+    s.add_argument("--users", type=int, default=50)
+    s.add_argument("--seconds", type=int, default=30)
+    s.add_argument("--path", default="/")
+    s.add_argument("--dast", action="store_true", help="also run OWASP ZAP baseline against --url")
+    s.add_argument("--publish", action="store_true", help="publish reports as project documents")
+    s.set_defaults(fn=cmd_verify)
+
+    s = sub.add_parser("deploy", help="deploy a project (preview/staging; production needs the human)")
+    s.add_argument("workspace")
+    s.add_argument("environment", nargs="?", default="staging")
+    s.add_argument("--ref")
+    s.set_defaults(fn=cmd_deploy)
+
+    s = sub.add_parser("merge", help="merge a reviewed, green PR (agents: asks the human)")
+    s.add_argument("task", type=int)
+    s.add_argument("--method", choices=["merge", "squash", "rebase"])
+    s.set_defaults(fn=cmd_merge)
+
+    s = sub.add_parser("sync", help="update a PR branch with its base (conflicts → fix task)")
+    s.add_argument("task", type=int)
+    s.set_defaults(fn=cmd_sync)
+
+    s = sub.add_parser("cherry-pick", help="apply a merged task's commit to another branch via a new PR")
+    s.add_argument("task", type=int)
+    s.add_argument("target")
+    s.set_defaults(fn=cmd_cherry_pick)
+
+    s = sub.add_parser("settings", help="project settings: internal MR, merge method, deploy")
+    s.add_argument("workspace")
+    s.add_argument("--pre-push-review", choices=["on", "off"], help="internal MR before anything is pushed")
+    s.add_argument("--merge-method", choices=["merge", "squash", "rebase"])
+    s.add_argument("--deploy-workflow", help="GitHub Actions workflow file, e.g. deploy.yml")
+    s.add_argument("--deploy-command", action="append", help="local deploy: ENV='command args' (repeatable)")
+    s.set_defaults(fn=cmd_settings)
 
     s = sub.add_parser("approvals", help="list pending approvals")
     s.set_defaults(fn=cmd_approvals)

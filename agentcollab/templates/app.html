@@ -1,0 +1,19 @@
+{% extends "base.html" %}{% block body %}
+<div class="app" hx-ext="sse" sse-connect="/ui/events">
+  <aside id="sidebar" hx-disinherit="*" hx-get="/ui/sidebar?room={{ room|urlencode }}" hx-trigger="sse:refresh-sidebar throttle:1s, every 30s"
+         hx-swap="innerHTML">{% include "sidebar.html" %}</aside>
+  <main>{% include "room.html" %}</main>
+  <div class="right">{% include "panel.html" %}</div>
+</div>
+<dialog id="modal"><div id="modal-body"></div>
+  <div class="row"><button onclick="document.getElementById('modal').close()">Close</button></div></dialog>
+<script>
+document.body.addEventListener("htmx:afterSwap", (e) => {
+  if (e.detail.target.id === "modal-body") document.getElementById("modal").showModal();
+  if (e.detail.target.id === "msgs" || e.detail.elt.id === "msgs") { const m = document.getElementById("msgs"); m.scrollTop = m.scrollHeight; }
+});
+document.body.addEventListener("htmx:sseBeforeMessage", () => {
+  const m = document.getElementById("msgs"); if (m) setTimeout(() => m.scrollTop = m.scrollHeight, 30);
+});
+window.addEventListener("load", () => { const m = document.getElementById("msgs"); if (m) m.scrollTop = m.scrollHeight; });
+</script>{% endblock %}

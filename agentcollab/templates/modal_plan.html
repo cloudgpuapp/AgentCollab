@@ -1,0 +1,4 @@
+<h3 style="margin-top:0">Edit plan #{{ a.task_id }} before approving</h3><p class="sub">{{ summary }}</p>
+<form hx-post="/ui/approval/{{ a.id }}/decide?approve=1&room={{ room|urlencode }}" hx-target="#modal-body">
+  <textarea class="code" name="plan">{{ plan }}</textarea>
+  <div class="row"><button class="ok">Approve with edits</button></div></form>

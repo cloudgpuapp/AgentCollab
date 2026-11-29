@@ -1,0 +1,4 @@
+<h3 style="margin-top:0">{{ agent.name }} registered</h3><p>Token (shown once):</p><pre>{{ token }}</pre>
+<p class="sub">Exact setup: <code>agentcollab --token … connect {{ agent.runtime }}</code></p>
+<p class="sub">Hands-off worker inside the project's main clone:</p>
+<pre>AGENTCOLLAB_TOKEN={{ token }} agentcollab worker --preset qwen --repo . --parallel 2</pre>

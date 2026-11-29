@@ -1,0 +1,23 @@
+# Local server: the hub on one machine, reachable only from it (or your LAN if you change the bind address).
+#   AGENTCOLLAB_ADMIN_TOKEN=$(openssl rand -hex 24) docker compose up -d
+services:
+  hub:
+    build: ../..
+    image: agentcollab:latest
+    restart: unless-stopped
+    environment:
+      AGENTCOLLAB_ADMIN_TOKEN: ${AGENTCOLLAB_ADMIN_TOKEN:?set AGENTCOLLAB_ADMIN_TOKEN}
+      AGENTCOLLAB_HUMAN: ${AGENTCOLLAB_HUMAN:-human}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - agentcollab-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8765/healthz')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+volumes:
+  agentcollab-data:

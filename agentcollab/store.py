@@ -32,7 +32,8 @@ RUNTIMES: dict[str, tuple[str, str]] = {
 
 # Statuses a task can be in. Agents set the first four; the hub sets the PR-pipeline ones.
 AGENT_STATUSES = ("done", "failed", "blocked", "open")
-TASK_STATUSES = ("open", "claimed", "review", "changes_requested", "approved", "merged", "done", "failed", "blocked")
+TASK_STATUSES = ("open", "claimed", "mr_review", "review", "changes_requested", "approved", "merged", "done", "failed",
+                 "blocked")
 FINISHED = ("done", "merged")
 LEASE_SECONDS = 15 * 60
 MAX_ATTEMPTS = 3
@@ -88,6 +89,8 @@ create table if not exists workspaces(
     rules text not null default 'ponytail',       -- coding rules injected into agent prompts: ponytail | none
     policy text not null default '{}',            -- orchestrator guardrail overrides (see policy.DEFAULT_POLICY)
     stage text not null default '',               -- architect mode: discovery … operate ('' = not used)
+    deploy text not null default '{}',            -- {"mode": "github", "workflow": "deploy.yml"} or command mode
+    pre_push_review integer not null default 0,   -- internal MR: another agent approves before anything is pushed
     created_at real not null
 );
 create table if not exists tasks(
@@ -125,6 +128,10 @@ create table if not exists tasks(
     paths text not null default '[]',             -- scope: globs this task may change (drift outside = violation)
     violations text not null default '[]',        -- current orchestrator policy findings
     policy_override integer not null default 0,   -- a human accepted the blocking findings
+    mr_approved integer not null default 0,       -- internal (pre-push) MR approved by a reviewer agent
+    merge_method text,                            -- per-PR override: merge | squash | rebase
+    merge_sha text,                               -- commit created by the merge (for cherry-picks)
+    source_sha text,                              -- cherry-pick tasks: the commit to apply
     live_diff_at real,
     created_at real not null,
     updated_at real not null
@@ -207,6 +214,18 @@ create table if not exists task_runs(           -- every agent run: tokens, time
     estimated integer not null default 1,         -- 1 = tokens estimated from text size
     created_at real not null
 );
+create table if not exists deployments(
+    id integer primary key,
+    workspace text not null,
+    environment text not null,                    -- preview | staging | production
+    status text not null default 'pending',       -- pending | running | success | failure
+    mode text not null,
+    url text,
+    detail text not null default '',
+    requested_by text not null,
+    created_at real not null,
+    updated_at real not null
+);
 create table if not exists decisions(           -- shared project decisions every agent must follow (ADR-lite)
     id integer primary key,
     workspace text,
@@ -258,7 +277,9 @@ def _row(r: sqlite3.Row | None) -> dict[str, Any] | None:
         d["plan"] = json.loads(d["plan"])
     if isinstance(d.get("policy"), str):
         d["policy"] = json.loads(d["policy"])
-    for k in ("ci_required", "review_required"):
+    if isinstance(d.get("deploy"), str):
+        d["deploy"] = json.loads(d["deploy"])
+    for k in ("ci_required", "review_required", "pre_push_review"):
         if k in d:
             d[k] = bool(d[k])
     d.pop("token", None)
@@ -569,8 +590,8 @@ class Store:
         self.require_room(room)
         if not title.strip():
             raise StoreError("task title required")
-        if kind not in ("work", "review", "fix", "plan", "doc"):
-            raise StoreError("kind must be work, review, fix, plan or doc")
+        if kind not in ("work", "review", "fix", "plan", "doc", "cherry-pick"):
+            raise StoreError("kind must be work, review, fix, plan, doc or cherry-pick")
         room_ws = self.require_room(room)["workspace"]
         workspace = workspace or room_ws  # tasks in a project room belong to that project
         if assignee not in ("any", "") and not self.get_agent(assignee):
@@ -739,7 +760,7 @@ class Store:
                     fields: dict[str, Any] = {"status": "claimed", "claimed_by": agent_name,
                                               "claimed_instance": instance, "attempts": t["attempts"] + 1,
                                               "lease_expires": _now() + self.lease_seconds}
-                    if t["workspace"] and not t["branch"] and t["kind"] in ("work", "fix"):
+                    if t["workspace"] and not t["branch"] and t["kind"] in ("work", "fix", "cherry-pick"):
                         fields["branch"] = f"agent/{agent_name}/t{t['id']}-{slug(t['title'])}"
                     cols = ", ".join(f"{k}=?" for k in fields)  # fixed internal column names
                     self._x(f"update tasks set {cols}, updated_at=? where id=? and status='open'",  # noqa: S608 # nosec B608
@@ -912,6 +933,49 @@ class Store:
                                    for t in recent],
             "tokens": self.token_report(workspace),
         }
+
+    def update_workspace(self, name: str, **fields) -> dict:
+        allowed = {"deploy", "pre_push_review", "merge_method", "ci_required", "review_required", "policy",
+                   "required_checks", "rules"}
+        bad = set(fields) - allowed
+        if bad:
+            raise StoreError(f"cannot change {sorted(bad)}")
+        self.require_workspace(name)
+        for k, v in fields.items():
+            if isinstance(v, (dict, list)):
+                v = json.dumps(v)
+            elif isinstance(v, bool):
+                v = int(v)
+            self._x(f"update workspaces set {k}=? where name=?", (v, name))  # noqa: S608 # nosec B608 (allow-listed)
+        return self.require_workspace(name)
+
+    def add_deployment(self, workspace: str, environment: str, mode: str, by: str) -> dict:
+        t = _now()
+        did = self._x("insert into deployments(workspace, environment, mode, requested_by, created_at, updated_at)"
+                      " values(?,?,?,?,?,?)", (workspace, environment, mode, by, t, t))
+        return self.get_deployment(did)
+
+    def get_deployment(self, did: int) -> dict:
+        r = self._q("select * from deployments where id=?", (did,))
+        if not r:
+            raise StoreError(f"no deployment {did}", 404)
+        return dict(r[0])
+
+    def update_deployment(self, did: int, **fields) -> dict:
+        allowed = {"status", "url", "detail"}
+        if set(fields) - allowed:
+            raise StoreError("bad deployment fields")
+        cols = ", ".join(f"{k}=?" for k in fields)
+        self._x(f"update deployments set {cols}, updated_at=? where id=?",  # noqa: S608 # nosec B608 (allow-listed)
+                (*fields.values(), _now(), did))
+        return self.get_deployment(did)
+
+    def list_deployments(self, workspace: str | None = None) -> list[dict]:
+        if workspace:
+            rows = self._q("select * from deployments where workspace=? order by id desc", (workspace,))
+        else:
+            rows = self._q("select * from deployments order by id desc limit 100")
+        return [dict(r) for r in rows]
 
     def set_stage(self, workspace: str, stage: str) -> dict:
         self.require_workspace(workspace)

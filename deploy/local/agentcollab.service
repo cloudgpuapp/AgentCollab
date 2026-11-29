@@ -1,0 +1,20 @@
+# Local server without Docker: systemd unit. Install with
+#   sudo useradd -r -m -d /var/lib/agentcollab agentcollab && sudo -u agentcollab pip install --user /path/to/AgentCollab
+#   sudo cp agentcollab.service /etc/systemd/system/ && sudo systemctl enable --now agentcollab
+[Unit]
+Description=AgentCollab hub
+After=network-online.target
+
+[Service]
+User=agentcollab
+WorkingDirectory=/var/lib/agentcollab
+EnvironmentFile=/etc/agentcollab.env
+ExecStart=/var/lib/agentcollab/.local/bin/agentcollab serve --host 127.0.0.1 --port 8765
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/agentcollab
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

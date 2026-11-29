@@ -1,0 +1,2 @@
+{% for a in audit %}<div class="card"><b>{{ a.actor }}</b> {{ a.action }} <span class="sub">{{ a.target }}</span>
+  <div class="sub">{{ a.created_at|ago }}</div></div>{% else %}<p class="sub">Nothing yet.</p>{% endfor %}

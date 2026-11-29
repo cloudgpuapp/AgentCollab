@@ -1,0 +1,2 @@
+<div class="msg {{ m.kind }}"><span class="who {% if kinds.get(m.sender) == 'human' %}human{% endif %}">{{ m.sender }}</span>
+<span class="when">{{ m.created_at|ago }}</span><div class="body">{{ m.text|mentions }}</div></div>

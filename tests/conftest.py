@@ -23,6 +23,7 @@ class FakeGitHub:
         self.ci: dict[str, str] = {}  # branch -> success | failure | pending
         self.n = 0
         self.compare_text = ""  # what /compare/ returns (branch diff before a PR)
+        self.merge_methods, self.updated, self.dispatches = [], [], []
 
     def handler(self, req: httpx.Request) -> httpx.Response:
         path, m = req.url.path, req.method
@@ -61,7 +62,17 @@ class FakeGitHub:
             n = int(parts[-2])
             self.prs[n]["state"] = "closed"
             self.merged.append(n)
-            return httpx.Response(200, json={"merged": True})
+            self.merge_methods.append(json.loads(req.content).get("merge_method"))
+            return httpx.Response(200, json={"merged": True, "sha": f"sha{n:040d}"[-40:]})
+        if m == "PUT" and path.endswith("/update-branch"):
+            n = int(parts[-2])
+            if self.prs[n].get("conflict"):
+                return httpx.Response(422, json={"message": "merge conflict between base and head"})
+            self.updated.append(n)
+            return httpx.Response(202, json={"message": "Updating pull request branch."})
+        if m == "POST" and path.endswith("/dispatches"):
+            self.dispatches.append((parts[-2], json.loads(req.content)))
+            return httpx.Response(204)
         if m == "DELETE" and "/git/refs/heads/" in path:
             self.deleted.append(path.split("/git/refs/heads/")[1])
             return httpx.Response(204)

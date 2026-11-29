@@ -1,0 +1,4 @@
+<p class="sub">Running instances (last 5 min): which copy of which agent is in which project.</p>
+{% for x in sessions %}<div class="card"><b>{{ x.agent }}</b> <span class="pill">{{ x.workspace or 'all projects' }}</span>
+  <div class="sub">{{ x.client }} · {{ x.host }} · seen {{ x.last_seen|ago }}</div><div class="sub">{{ x.cwd }}</div></div>
+{% else %}<p class="sub">No instances connected.</p>{% endfor %}

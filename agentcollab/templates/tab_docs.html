@@ -1,0 +1,6 @@
+<div class="row" style="margin-top:0"><button class="primary" hx-get="/ui/modal/upload-doc?room={{ room|urlencode }}" hx-target="#modal-body">Add document</button></div>
+{% for a in docs %}<div class="card"><div class="title">{{ a.name }} <span class="pill">{{ a.kind }}</span></div>
+  <span class="sub">v{{ a.current_version or '-' }} current{% if a.pending %} · <span class="pill pending">{{ a.pending }} proposed</span>{% endif %}</span>
+  <div class="row"><button hx-get="/ui/doc/{{ a.id }}" hx-target="#modal-body">Read</button>
+  <button hx-get="/ui/doc/{{ a.id }}/history" hx-target="#modal-body">History</button></div></div>
+{% else %}<p class="sub">No documents yet. Add the BRD, kickoff deck, notes or emails.</p>{% endfor %}

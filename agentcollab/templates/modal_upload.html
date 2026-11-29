@@ -1,0 +1,6 @@
+<h3 style="margin-top:0">Add project document{% if ws %} to {{ ws }}{% endif %}</h3>
+<form class="stack" hx-post="/ui/docs?room={{ room|urlencode }}" hx-encoding="multipart/form-data" hx-target="#modal-body">
+  <input name="name" placeholder="name e.g. BRD v1" required>
+  <select name="kind">{% for k in ['brd','review','email','notes','slides','spec','doc','other'] %}<option>{{ k }}</option>{% endfor %}</select>
+  <input type="file" name="file" required><input name="summary" placeholder="summary (optional)">
+  <button class="primary">Upload</button></form>

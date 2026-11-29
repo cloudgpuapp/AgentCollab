@@ -134,6 +134,7 @@ class Worker:
     supervisor: bool = False         # orchestrator role: watch other agents' live diffs, correct or pause
     adapter: object | None = None    # e.g. adapters.ClaudeReasoning for agents that aren't `cli <prompt>`
     heartbeat_every: float = 60
+    mr_poll: float = 5               # how often to check whether the internal MR was reviewed
     name: str = ""
     log: callable = print
 
@@ -297,6 +298,8 @@ class Worker:
         self.client.set_status("busy")
         if t["kind"] == "review" and t.get("parent_id"):
             return self.do_review(t)
+        if t["kind"] == "cherry-pick" and self.repo:
+            return self.do_cherry_pick(t)
         if t.get("branch") and self.repo:
             return self.do_code_task(t)
         if t["kind"] == "plan":
@@ -338,8 +341,13 @@ class Worker:
                 note = f"could not push partial work: {e}"
             self.client.complete(t["id"], f"exit {code}; {note}\n{out[-3000:]}", "open")
             return
+        if t["kind"] == "work" and self._pre_push_review(t):
+            code, out = self.internal_mr(t, wt, out)
+            if code != 0:
+                return
         try:
-            pushed = gitutil.commit_and_push(wt, t["branch"], f"{t['title']} (AgentCollab #{t['id']})")
+            pushed = gitutil.commit_and_push(wt, t["branch"], f"{t['title']} (AgentCollab #{t['id']})",
+                                             force="conflict" in t["title"].lower())
         except Exception as e:
             self.client.complete(t["id"], f"{out[:15000]}\n\ngit push failed: {e}", "failed")
             return
@@ -350,6 +358,59 @@ class Worker:
             self.client.open_pr(t["id"], t["title"], out[:8000])
         else:
             self.client.complete(t["id"], out[:20000], "done")
+
+    def _pre_push_review(self, t: dict) -> bool:
+        ws = next((w for w in self.client.workspaces() if w["name"] == t.get("workspace")), None)
+        return bool(ws and ws.get("pre_push_review"))
+
+    def internal_mr(self, t: dict, wt: str, out: str, rounds: int = 3, wait: float = 3600) -> tuple[int, str]:
+        """Commit locally, ask another agent to review the diff, and only push once it's approved.
+        On 'changes', apply the comments and resubmit (up to `rounds` times)."""
+        for _ in range(rounds):
+            diff = gitutil.branch_diff(wt, t["base"] or "main", f"{t['title']} (AgentCollab #{t['id']})")
+            self.client.mr(t["id"], diff, out[:2000])
+            deadline = time.monotonic() + wait
+            cur = self.client.task(t["id"])
+            while cur["status"] == "mr_review" and time.monotonic() < deadline:
+                time.sleep(self.mr_poll)
+                cur = self.client.task(t["id"])
+            if cur["status"] != "claimed":       # paused by policy, reassigned…
+                return 1, f"internal MR ended in status {cur['status']}"
+            if cur["mr_approved"]:
+                return 0, out
+            comments = cur["progress"].splitlines()[-1] if cur["progress"] else "see review"
+            code, out = self.run_cli(f"Your internal merge request got review comments. Address them in this "
+                                     f"worktree, keep everything else unchanged:\n{comments}", cwd=wt,
+                                     task_id=t["id"], purpose="fix")
+            if code != 0:
+                self.client.complete(t["id"], f"could not address review: {out[-2000:]}", "open")
+                return code, out
+        self.client.complete(t["id"], f"internal MR not approved after {rounds} rounds", "blocked")
+        return 1, out
+
+    def do_cherry_pick(self, t: dict) -> None:
+        """Apply a merged commit to another branch; let the agent resolve conflicts; PR to that branch."""
+        try:
+            wt = gitutil.prepare_worktree(self.repo, t["branch"], t["base"])
+        except Exception as e:
+            self.client.complete(t["id"], f"could not prepare worktree: {e}", "failed")
+            return
+        clean, log = gitutil.cherry_pick(wt, t["source_sha"])
+        if not clean:
+            prompt = (self.preamble(t["room"], t) + f"\nA cherry-pick of {t['source_sha'][:12]} onto `{t['base']}` "
+                      f"hit conflicts:\n{log[-3000:]}\nResolve them keeping the intent of the original change, "
+                      "`git add` the files, then run `GIT_EDITOR=true git cherry-pick --continue`.")
+            code, out = self.run_cli(prompt, cwd=wt, task_id=t["id"], purpose="fix")
+            if code != 0 or gitutil.git("status", "--porcelain", cwd=wt, check=False).startswith("UU"):
+                gitutil.git("cherry-pick", "--abort", cwd=wt, check=False)
+                self.client.complete(t["id"], f"cherry-pick conflicts unresolved: {out[-2000:]}", "blocked")
+                return
+        try:
+            gitutil.commit_and_push(wt, t["branch"], f"cherry-pick {t['source_sha'][:12]} onto {t['base']}")
+        except Exception as e:
+            self.client.complete(t["id"], f"push failed: {e}", "open")
+            return
+        self.client.open_pr(t["id"], t["title"], f"(cherry picked from commit {t['source_sha']})")
 
     def run_checks(self, wt: str) -> tuple[int, str]:
         try:
@@ -401,9 +462,30 @@ class Worker:
             return
         self.client.submit_plan(t["id"], plan.get("summary", ""), plan["tasks"])
 
+    def run_verification(self, t: dict) -> str | None:
+        """Verify-stage reports come from the built-in runners (evidence), not from the model's opinion.
+        Targets come from env: AGENTCOLLAB_VERIFY_URL (staging), _RPS, _P95_MS, _ERROR_PCT."""
+        from . import runners
+        suite = {v: k for k, v in runners.REPORT_NAMES.items()}.get(t.get("deliverable") or "")
+        if not suite:
+            return None
+        url = os.environ.get("AGENTCOLLAB_VERIFY_URL")
+        if suite == "performance":
+            rows = (runners.perf(url, float(os.environ.get("AGENTCOLLAB_VERIFY_RPS", "50")),
+                                 float(os.environ.get("AGENTCOLLAB_VERIFY_P95_MS", "500")),
+                                 float(os.environ.get("AGENTCOLLAB_VERIFY_ERROR_PCT", "1")))
+                    if url else [runners.skipped("performance", "load test", "AGENTCOLLAB_VERIFY_URL not set")])
+        elif suite == "e2e":
+            rows = runners.e2e(self.repo or self.cwd or ".", url)
+        else:
+            rows = runners.security(self.repo or self.cwd or ".", url)
+        self.client.heartbeat(t["id"], f"ran {suite} runners: {sum(1 for r in rows if r['pass'] is False)} failed")
+        return runners.report_markdown(t["deliverable"], rows)
+
     def do_doc(self, t: dict) -> None:
         """Architect-mode deliverable (NFR sheet, ADRs, HLD, LLD, OpenAPI, threat model, reports): draft it from
         the brief and the project documents, publish it for human approval."""
+        evidence = self.run_verification(t)
         docs = ""
         for art in self.client.artifacts(t.get("workspace"))[:12]:
             if art["current_version"] and art["name"] != t.get("deliverable"):
@@ -414,13 +496,19 @@ class Worker:
         prev = ""
         if existing and existing["current_version"]:
             prev = "\nCurrent approved version (revise it):\n" + self.client.artifact_text(existing["id"])["text"]
+        if evidence:
+            docs += f"\n### Measured results (from the runners; copy the table verbatim, then analyse)\n{evidence}\n"
         prompt = (self.preamble(t["room"], t) + "\n\nProject documents:" + (docs or " (none yet)") + prev +
                   f"\n\nWrite the deliverable “{t.get('deliverable')}” now. Output ONLY the document "
                   "(markdown, or YAML for an OpenAPI contract), complete and specific to this project.")
         code, out = self.run_cli(prompt, task_id=t["id"], purpose="doc")
+        if (code != 0 or not out.strip()) and evidence:
+            code, out = 0, evidence  # the measured report stands on its own
         if code != 0 or not out.strip():
             self.client.complete(t["id"], f"exit {code}: {out[-2000:]}", "open")
             return
+        if evidence and "| Check | Target | Result | Pass? |" not in out:
+            out = evidence + "\n" + out  # never lose the evidence table
         name = t.get("deliverable") or t["title"]
         if existing:
             self.client.propose_version(existing["id"], text=out, summary=f"task #{t['id']}", task_id=t["id"])

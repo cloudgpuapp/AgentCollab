@@ -4,13 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentcollab"
-version = "0.3.0"
+version = "0.4.0"
 description = "Shared rooms, tasks, locks, approvals and memory so AI agents (Claude, Qwen, Codex, ...) and humans work together"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 dependencies = [
     "fastapi>=0.110",
+    "jinja2>=3.1",
+    "python-multipart>=0.0.9",
     "uvicorn[standard]>=0.29",
     "httpx>=0.27",
     "mcp>=1.2",
@@ -26,7 +28,7 @@ agentcollab = "agentcollab.cli:main"
 packages = ["agentcollab"]
 
 [tool.setuptools.package-data]
-agentcollab = ["static/*"]
+agentcollab = ["static/*", "templates/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

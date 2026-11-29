@@ -1,0 +1,37 @@
+# Copy to <your repo>/.github/workflows/deploy.yml. AgentCollab triggers it with workflow_dispatch(environment)
+# and reads the result from the workflow_run webhook. Protect the "production" environment in GitHub settings
+# (required reviewers) for a second human gate if you want one.
+name: deploy
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: preview | staging | production
+        required: true
+        default: staging
+
+permissions:
+  contents: read
+  id-token: write   # OIDC to your cloud: no long-lived keys
+
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - name: Terraform plan
+        working-directory: infra
+        run: |
+          terraform init -input=false -backend-config="key=${{ inputs.environment }}.tfstate"
+          terraform plan -input=false -var="environment=${{ inputs.environment }}" -out=tfplan
+      - name: Terraform apply
+        working-directory: infra
+        run: terraform apply -input=false tfplan
+      - name: Smoke test
+        run: ./scripts/smoke.sh "${{ inputs.environment }}"

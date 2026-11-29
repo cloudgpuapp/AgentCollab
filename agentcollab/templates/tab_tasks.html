@@ -1,0 +1,21 @@
+<form class="stack card" hx-post="/ui/tasks?room={{ room|urlencode }}" hx-target="#panel" hx-swap="outerHTML">
+  <input name="title" placeholder="New task title" required><textarea name="detail" rows="2" placeholder="Details / acceptance criteria"></textarea>
+  <div class="row"><select name="assignee"><option value="any">anyone</option>{% for a in agents if a.kind == 'agent' %}<option>{{ a.name }}</option>{% endfor %}</select>
+  <input name="requires" placeholder="needs e.g. role:backend"></div>
+  <div class="row"><input name="deps" placeholder="depends on ids 3,4"><input name="paths" placeholder="scope e.g. src/api/*"></div>
+  <button class="primary">Add task to #{{ room }}</button></form>
+{% for t in tasks %}<div class="card"><div class="title">#{{ t.id }} {% if t.kind != 'work' %}<span class="pill">{{ t.kind }}</span>{% endif %} {{ t.title }}</div>
+  <span class="pill {{ t.status }}">{{ t.status|replace('_', ' ') }}</span>
+  {% if t.ci_status %}<span class="pill {{ t.ci_status }}">CI {{ t.ci_status }}</span>{% endif %}
+  {% for r in t.requires %}<span class="pill">{{ r }}</span>{% endfor %}
+  <span class="sub">→ {{ t.claimed_by or t.assignee }} · {{ t.updated_at|ago }}</span>
+  {% if t.branch %}<div class="sub">⎇ {{ t.branch }} → {{ t.base }}</div>{% endif %}
+  {% if t.pr_url %}<div><a href="{{ t.pr_url }}" target="_blank" rel="noopener">PR #{{ t.pr_number }}</a></div>{% endif %}
+  {% if t.paths %}<div class="sub">scope: {{ t.paths|join(', ') }}</div>{% endif %}
+  {% for v in t.violations %}<div class="sub" style="color:var(--warn)">⚠ {{ v.rule }}: {{ v.detail }}</div>{% endfor %}
+  {% if t.detail %}<div class="result">{{ t.detail }}</div>{% endif %}{% if t.result %}<div class="result">{{ t.result }}</div>{% endif %}
+  <div class="row">{% if t.branch or t.live_diff_at %}<button hx-get="/ui/diff/task/{{ t.id }}" hx-target="#modal-body">View changes</button>{% endif %}
+  {% if me.kind == 'human' and t.status == 'claimed' %}<button hx-post="/ui/task/{{ t.id }}/pause?room={{ room|urlencode }}" hx-prompt="Why pause?" hx-target="#panel" hx-swap="outerHTML">Pause</button>{% endif %}
+  {% if me.kind == 'human' and t.status == 'blocked' %}<button hx-post="/ui/task/{{ t.id }}/resume?room={{ room|urlencode }}" hx-target="#panel" hx-swap="outerHTML">Resume</button>{% endif %}
+  {% if t.status in ('claimed', 'failed', 'blocked') %}<button hx-post="/ui/task/{{ t.id }}/reopen?room={{ room|urlencode }}" hx-target="#panel" hx-swap="outerHTML">Reopen</button>{% endif %}</div></div>
+{% else %}<p class="sub">No tasks in #{{ room }} yet.</p>{% endfor %}

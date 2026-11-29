@@ -1,0 +1,6 @@
+<div id="panel" hx-disinherit="*" hx-get="/ui/panel/{{ tab }}?room={{ room|urlencode }}" hx-trigger="sse:refresh-{{ tab }}[!document.querySelector('#panel :focus')] throttle:1s"
+  hx-swap="outerHTML" style="display:flex;flex-direction:column;min-height:0;flex:1">
+<nav class="tabs">{% for t in tabs %}<a class="{% if t == tab %}active{% endif %}" hx-get="/ui/panel/{{ t }}?room={{ room|urlencode }}"
+  hx-target="#panel" hx-swap="outerHTML">{{ t|capitalize }}{% if t == 'approvals' and pending %} <span class="badge">{{ pending }}</span>{% endif %}</a>{% endfor %}</nav>
+<div style="padding:12px;overflow-y:auto;flex:1">{% if error %}<div class="card" style="color:var(--bad)">{{ error }}</div>{% endif %}
+{% include "tab_" + tab + ".html" %}</div></div>
