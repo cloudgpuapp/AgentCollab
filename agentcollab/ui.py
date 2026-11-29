@@ -193,7 +193,14 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
 
     @app.post("/ui/login", include_in_schema=False)
     async def login(request: Request, token: str = Form(...)):
+        failures, address = request.app.state.failures, request.client.host if request.client else ""
+        wait = failures.blocked(address)      # the same count as the API: wrong tokens per address
+        if wait:
+            request.app.state.counts[("refused", "auth")] += 1
+            return HTMLResponse(render("login.html", error=f"Too many wrong tokens from this address. Try again in "
+                                                           f"{int(wait) + 1} seconds."), status_code=429)
         if not store.agent_by_token(token.strip()):
+            failures.failed(address)
             return HTMLResponse(render("login.html", error="Invalid token"), status_code=401)
         resp = RedirectResponse("/", status_code=303)
         secure = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"

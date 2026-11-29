@@ -30,6 +30,13 @@ SECRET_PATTERNS = [
 ]
 
 
+# A licence is accepted by a person. An agent that writes the acceptance into the repository has done it for them.
+# Matches the setting being made (a YAML or env line, `-e`, an inline mapping), not text that only mentions it.
+LICENCE_ACCEPTED = re.compile(
+    r"""(?i)(?:^\s*(?:-\s*)?(?:export\s+|ENV\s+|ARG\s+)?["']?|(?:-e|--env)[\s=]+["']?|[\[{,]\s*["']?)"""
+    r"""ACCEPT_EULA["']?\s*[:=]\s*["']?(?:y|yes|true|1)\b""")
+
+
 def merged_policy(overrides: dict | None) -> dict:
     p = dict(DEFAULT_POLICY)
     p.update({k: v for k, v in (overrides or {}).items() if k in DEFAULT_POLICY})
@@ -83,4 +90,8 @@ def check_diff(diff: str, policy: dict, task_paths: list[str] | None = None) -> 
                 if rx.search(line):
                     out.append({"rule": "secret", "severity": "block", "detail": f"possible {what} in {path}"})
                     break
+        if any(LICENCE_ACCEPTED.search(line) for line in f["added"]):
+            out.append({"rule": "licence_accepted", "severity": "block",
+                        "detail": f"{path} accepts a licence (ACCEPT_EULA): that is a person's decision. Leave it "
+                                  "to the environment the sandbox is started from"})
     return out

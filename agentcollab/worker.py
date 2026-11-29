@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import subprocess  # nosec B404
 import sys
 import tempfile
@@ -113,9 +114,29 @@ def mcp_config_path(url: str, token: str, name: str) -> str:
     d = Path(tempfile.gettempdir()) / "agentcollab"
     d.mkdir(exist_ok=True)
     p = d / f"mcp-{name}.json"
-    p.write_text(json.dumps(cfg, indent=2))
+    p.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     os.chmod(p, 0o600)
     return str(p)
+
+
+WINDOWS = os.name == "nt"
+# A program is started with its prompt as one argument, and an argument has a size limit: 128 KiB on Linux, and
+# 32,767 characters for the whole command line on Windows. Bytes of prompt a worker hands over at most.
+PROMPT_LIMIT = 24_000 if WINDOWS else 120_000
+TOO_LONG = 125                   # stands in for an exit code: no program was started, the prompt is over that limit
+
+
+def batch_file(program: str) -> str | None:
+    """Why a prompt cannot be handed to this program (None: it can). On Windows an agent installed with npm is a
+    batch file (`qwen.cmd`), and cmd.exe reads a batch file's arguments as command text: the prompt would stop at
+    its first line break, and an `&` in it would start another program."""
+    if not WINDOWS:
+        return None
+    found = shutil.which(program) or program
+    if not found.lower().endswith((".cmd", ".bat")):
+        return None
+    return (f"{Path(found).name} is a batch file, and Windows cannot hand a prompt to one safely. Run the worker in "
+            f"WSL, or give --cmd the program behind it (for example: node C:/path/to/cli.js)")
 
 
 @dataclass
@@ -138,6 +159,7 @@ class Worker:
     adapter: object | None = None    # e.g. adapters.ClaudeReasoning for agents that aren't `cli <prompt>`
     heartbeat_every: float = 60
     mr_poll: float = 5               # how often to check whether the internal MR was reviewed
+    mr_wait: float = 3600            # how long to wait for that review
     name: str = ""
     log: callable = print
 
@@ -180,6 +202,10 @@ class Worker:
         knows we're alive) and record the run's token usage (to spot waste)."""
         if self.rules:
             prompt = f"{self.rules}\n\n---\n\n{prompt}"
+        size = len(prompt.encode("utf-8", "replace"))
+        if size > PROMPT_LIMIT:      # the operating system would refuse to start the program: say so instead
+            return TOO_LONG, (f"the prompt is {size:,} bytes, more than a program can be started with on this "
+                              f"machine ({PROMPT_LIMIT:,})")
         stop = threading.Event()
         if task_id is not None:
             def beat() -> None:
@@ -223,12 +249,18 @@ class Worker:
         else:
             argv = self.command + [prompt]
         env = self._env(cwd)
+        why = batch_file(argv[0])
+        if why:
+            return 126, why
         try:
             # argv is the operator-configured agent CLI; the prompt is one argument (no shell)
-            p = subprocess.run(argv, cwd=cwd or self.cwd, env=env, capture_output=True, text=True,  # noqa: S603 # nosec B603
-                               timeout=self.timeout, check=False)
+            # an agent's output is for reading: a byte that is not UTF-8 shows as U+FFFD, it does not stop the task
+            p = subprocess.run(argv, cwd=cwd or self.cwd, env=env, capture_output=True, encoding="utf-8",  # noqa: S603 # nosec B603
+                               errors="replace", timeout=self.timeout, check=False)
         except FileNotFoundError:
             return 127, f"command not found: {argv[0]}"
+        except OSError as e:   # there, but not something this machine starts: no permission, not a program
+            return 126, f"could not start {argv[0]}: {e.strerror or e}"
         except subprocess.TimeoutExpired:
             return 124, f"timed out after {self.timeout:.0f}s"
         out = (p.stdout or "").strip()
@@ -450,7 +482,7 @@ class Worker:
         ws = next((w for w in self.client.workspaces() if w["name"] == t.get("workspace")), None)
         return bool(ws and ws.get("pre_push_review"))
 
-    def internal_mr(self, t: dict, wt: str, out: str, rounds: int = 3, wait: float = 3600) -> tuple[int, str]:
+    def internal_mr(self, t: dict, wt: str, out: str, rounds: int = 3) -> tuple[int, str]:
         """Commit locally, ask another agent to review the diff, and only push once it's approved.
         On 'changes', apply the comments and resubmit (up to `rounds` times)."""
         for _ in range(rounds):
@@ -466,7 +498,7 @@ class Worker:
                 self.client.mr(t["id"], "", out[:2000], gitutil.merge_base(wt, base), patch)
             else:                                    # too large to send whole: it can be read, not run by a reviewer
                 self.client.mr(t["id"], gitutil.readable(change), out[:2000], gitutil.merge_base(wt, base))
-            deadline = time.monotonic() + wait
+            deadline = time.monotonic() + self.mr_wait
             cur = self.client.task(t["id"])
             while cur["status"] == "mr_review" and time.monotonic() < deadline:
                 time.sleep(self.mr_poll)
@@ -512,8 +544,8 @@ class Worker:
     def run_checks(self, wt: str) -> tuple[int, str]:
         try:
             # self.checks is the operator's own quality command line (from --checks), never model output
-            p = subprocess.run(self.checks, shell=True, cwd=wt, capture_output=True, text=True,  # noqa: S602 # nosec B602
-                               timeout=self.timeout, check=False)
+            p = subprocess.run(self.checks, shell=True, cwd=wt, capture_output=True, encoding="utf-8",  # noqa: S602 # nosec B602
+                               errors="replace", timeout=self.timeout, check=False)
         except subprocess.TimeoutExpired:
             return 124, "checks timed out"
         return p.returncode, ((p.stdout or "") + (p.stderr or ""))[-6000:]
@@ -638,6 +670,10 @@ class Worker:
                   "Your LAST line must be exactly `VERDICT: APPROVE` or `VERDICT: CHANGES`.\n\n"
                   f"```diff\n{d['diff']}\n```")
         code, out = self.run_cli(prompt, task_id=t["id"], purpose="review")
+        if code == TOO_LONG:        # the next agent could not be handed it either: a person reviews it, or it is split
+            self.client.complete(t["id"], f"this change is too long for a reviewing agent ({out}). A person "
+                                 "reviews it, or it is split into smaller changes.", "blocked")
+            return
         if code != 0:
             self.client.complete(t["id"], f"review run failed: {out[:5000]}", "open")  # hand it back
             return

@@ -17,8 +17,8 @@ from pathlib import Path
 
 def _run(argv: list[str], cwd: str | None = None, timeout: float = 1800, env: dict | None = None) -> tuple[int, str]:
     try:  # fixed tool argv built below, no shell
-        p = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout,  # noqa: S603 # nosec B603
-                           check=False, env=env)
+        p = subprocess.run(argv, cwd=cwd, capture_output=True, encoding="utf-8", errors="replace",  # noqa: S603 # nosec B603
+                           timeout=timeout, check=False, env=env)
     except FileNotFoundError:
         return 127, f"{argv[0]} not found"
     except subprocess.TimeoutExpired:
@@ -57,7 +57,7 @@ def perf(url: str, rps: float, p95_ms: float, error_pct: float = 1.0, users: int
     if shutil.which("locust") or _locust_importable():
         with tempfile.TemporaryDirectory() as d:
             lf = Path(d) / "locustfile.py"
-            lf.write_text(LOCUSTFILE.format(path=path))
+            lf.write_text(LOCUSTFILE.format(path=path), encoding="utf-8")
             csv = Path(d) / "r"
             cmd = ([shutil.which("locust")] if shutil.which("locust") else [sys.executable, "-m", "locust"])
             _, out = _run([*cmd, "-f", str(lf), "--headless", "-u", str(users), "-r", str(users),
@@ -95,11 +95,11 @@ def _k6(url: str, rps: float, p95_ms: float, error_pct: float, users: int, secon
               f"export default function () {{ http.get('{url.rstrip('/')}{path}'); }}\n")
     with tempfile.TemporaryDirectory() as d:
         js, summary = Path(d) / "t.js", Path(d) / "s.json"
-        js.write_text(script)
+        js.write_text(script, encoding="utf-8")
         _run(["k6", "run", "--quiet", "--summary-export", str(summary), str(js)], timeout=seconds + 120)
         if not summary.exists():
             return [skipped("performance", "load test", "k6 produced no summary")]
-        m = json.loads(summary.read_text())["metrics"]
+        m = json.loads(summary.read_text(encoding="utf-8"))["metrics"]
     got_rps = m["http_reqs"]["rate"]
     got_p95 = m["http_req_duration"]["p(95)"]
     err = 100 * m["http_req_failed"]["value"]
@@ -156,7 +156,7 @@ def security(repo: str, url: str | None = None) -> list[dict]:
             rep = Path(d) / "b.json"
             _, out = _run(["bandit", "-q", "-r", repo, "-f", "json", "-o", str(rep), "-x",
                            f"{repo}/tests,{repo}/.venv,{repo}/node_modules"])
-            text = rep.read_text() if rep.exists() else ""
+            text = rep.read_text(encoding="utf-8") if rep.exists() else ""
         try:
             res = json.loads(text)["results"]
             high = [r for r in res if r["issue_severity"] in ("HIGH", "MEDIUM")]
@@ -174,7 +174,7 @@ def security(repo: str, url: str | None = None) -> list[dict]:
                 # audit the project's declared dependencies, not whatever is installed on this machine
                 args = ["pip-audit", "-f", "json", "-o", str(rep)] + (["-r", str(req)] if req.exists() else [repo])
                 _, out = _run(args, cwd=repo)
-                text = rep.read_text() if rep.exists() else ""
+                text = rep.read_text(encoding="utf-8") if rep.exists() else ""
             try:
                 deps = json.loads(text).get("dependencies", [])
                 vulns = sum(len(d.get("vulns", [])) for d in deps)

@@ -21,7 +21,7 @@ _PATCH_FORMAT = ("--binary", "--full-index", "--no-color", "--no-ext-diff", "--n
 def git(*args: str, cwd: str | None = None, check: bool = True) -> str:
     # git from PATH with list args (no shell); args come from the worker, not from model output.
     # Output is for reading: bytes that are not UTF-8 show as U+FFFD instead of stopping the worker.
-    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8",  # noqa: S603, S607 # nosec B603 B607
+    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, encoding="utf-8",  # noqa: S603, S607 # nosec B603 B607
                        errors="replace", check=False)
     if check and p.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)}: {p.stderr.strip() or p.stdout.strip()}")
@@ -100,10 +100,12 @@ def remove_worktree(repo: str, wt: str) -> None:
 def apply_diff(wt: str, diff: str) -> None:
     """Apply a diff that only exists as text (an older worker, or a model pasted it). Text is lossy: binary files,
     CRLF line ends and other encodings do not survive it, which is why merge requests carry a patch as well."""
-    p = subprocess.run(["git", "apply", "--whitespace=nowarn", "-"], cwd=wt, input=diff + "\n",  # noqa: S603, S607 # nosec B603 B607
-                       capture_output=True, text=True, check=False)
+    # as bytes: a text pipe would turn every line end into CR LF on Windows, and then nothing applies
+    p = subprocess.run(["git", "apply", "--whitespace=nowarn", "-"], cwd=wt, input=(diff + "\n").encode(),  # noqa: S603, S607 # nosec B603 B607
+                       capture_output=True, check=False)
     if p.returncode != 0:
-        raise RuntimeError(f"the diff does not apply: {(p.stderr or p.stdout).strip()[:400]}")
+        why = (p.stderr or p.stdout).decode("utf-8", "replace").strip()[:400]
+        raise RuntimeError(f"the diff does not apply: {why}")
 
 
 def apply_patch(wt: str, patch: bytes) -> None:
@@ -165,7 +167,8 @@ def cherry_pick(wt: str, sha: str) -> tuple[bool, str]:
     """Apply a commit (-x records its origin). Returns (clean, output); on conflict the pick is left in progress."""
     git("fetch", "origin", cwd=wt, check=False)
     p = subprocess.run(["git", "cherry-pick", "-x", "--mainline", "1", sha] if _is_merge(wt, sha)  # noqa: S603, S607 # nosec B603 B607
-                       else ["git", "cherry-pick", "-x", sha], cwd=wt, capture_output=True, text=True, check=False)
+                       else ["git", "cherry-pick", "-x", sha], cwd=wt, capture_output=True, encoding="utf-8",
+                       errors="replace", check=False)
     return p.returncode == 0, (p.stdout + p.stderr).strip()
 
 

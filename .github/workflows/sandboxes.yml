@@ -29,6 +29,13 @@ jobs:
       fail-fast: false
       matrix:
         starter: [app, azure, aws, gcp]
+        include:
+          # Microsoft's Service Bus and Event Hubs emulators run under licence terms the starter never accepts by
+          # itself. The owner of this repository accepted them for its CI on 29 Nov 2026; a fork that
+          # runs this workflow makes that decision for itself (remove this entry, or keep it and accept them).
+          - {starter: azure-messaging, accept_eula: "Y"}
+    env:
+      ACCEPT_EULA: ${{ matrix.accept_eula }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -38,7 +45,7 @@ jobs:
       - name: copy the starter into an empty project, start it, run its checks
         run: |
           mkdir "$RUNNER_TEMP/project"
-          agentcollab sandbox-try --init ${{ matrix.starter }} --repo "$RUNNER_TEMP/project" | tee result.txt
+          agentcollab sandbox-try --init ${{ matrix.starter }} --repo "$RUNNER_TEMP/project" --up-timeout 900 | tee result.txt
       - name: summary
         if: always()
         run: |

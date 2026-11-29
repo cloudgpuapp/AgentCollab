@@ -6,6 +6,7 @@ every call live in the JSON file named by FAKE_DOCKER_STATE. Services marked `"x
 healthy; `exec` fails when an argument is the word FAIL."""
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -13,7 +14,9 @@ STATE = Path(os.environ["FAKE_DOCKER_STATE"])
 
 
 def load() -> dict:
-    return json.loads(STATE.read_text()) if STATE.exists() else {"projects": {}, "calls": [], "next_port": 49000}
+    if STATE.exists():
+        return json.loads(STATE.read_text(encoding="utf-8"))
+    return {"projects": {}, "calls": [], "next_port": 49000}
 
 
 def resolved(compose: dict, cwd: Path) -> dict:
@@ -41,8 +44,9 @@ def resolved(compose: dict, cwd: Path) -> dict:
                 continue
             src, dst = str(v).split(":")[:2]
             bind = src.startswith((".", "/", "~"))
-            vols.append({"type": "bind" if bind else "volume", "target": dst,
-                         "source": os.path.abspath(cwd / os.path.expanduser(src)) if bind else src})
+            if bind and not src.startswith("/"):   # an absolute path stays what it is, on any machine
+                src = os.path.abspath(cwd / os.path.expanduser(src))
+            vols.append({"type": "bind" if bind else "volume", "target": dst, "source": src})
         if vols:
             svc["volumes"] = vols
         if isinstance(svc.get("build"), str):
@@ -60,11 +64,15 @@ def main() -> int:
             return 1
         project, file, rest = argv[argv.index("-p") + 1], argv[argv.index("-f") + 1], argv[5:]
         try:
-            compose = json.loads((Path.cwd() / file).read_text())
+            compose = json.loads((Path.cwd() / file).read_text(encoding="utf-8"))
         except ValueError as exc:
             print(f"yaml: {exc}", file=sys.stderr)
             return 15
         verb = rest[0]
+        for name, why in re.findall(r"\$\{(\w+):\?([^}]*)\}", json.dumps(compose)):
+            if not os.environ.get(name):
+                print(f"error while interpolating: required variable {name} is missing a value: {why}", file=sys.stderr)
+                return 1
         if verb == "config":
             print(json.dumps({"name": project, **resolved(compose, Path.cwd())}))
             return 0
@@ -105,7 +113,7 @@ def main() -> int:
         print(f"fake docker: unknown compose verb {verb}", file=sys.stderr)
         return 1
     finally:
-        STATE.write_text(json.dumps(state))
+        STATE.write_text(json.dumps(state), encoding="utf-8")
 
 
 if __name__ == "__main__":

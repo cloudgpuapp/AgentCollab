@@ -1,0 +1,9 @@
+{
+ "description": "Azure messaging: Service Bus and Event Hubs (Microsoft's emulators; set ACCEPT_EULA=Y after reading their licence terms)",
+ "service": "tests",
+ "test": [
+  "sh",
+  "-c",
+  "pip install -q --root-user-action=ignore -r sandbox/requirements.txt && python sandbox/check.py"
+ ]
+}

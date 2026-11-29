@@ -143,6 +143,34 @@ def test_restart_keeps_state_and_a_renamed_operator_is_refused_clearly(database,
         create_app(database, ADMIN, "someone-else", files_dir=files)
 
 
+def test_tokens_are_kept_as_hashes_and_an_older_database_is_converted_once(database, tmp_path):
+    from agentcollab.hub import create_app
+    files = str(tmp_path / "files")
+    app = create_app(database, ADMIN, "mahi", files_dir=files)
+    store = app.state.store
+    _, token = store.register_agent("qwen", "qwen-code", ["code"])
+    kept = {r["name"]: r["token"] for r in store._q("select name, token from agents")}
+    assert all(v.startswith("sha256:") and len(v) == 71 for v in kept.values())
+    assert token not in kept.values() and ADMIN not in kept.values()            # nothing usable is in the table
+    assert store.agent_by_token(token)["name"] == "qwen" and store.agent_by_token(ADMIN)["name"] == "mahi"
+    assert store.agent_by_token(kept["qwen"]) is None                           # the stored value is not a token
+    fresh = store.rotate_token("qwen")
+    assert store.agent_by_token(token) is None and store.agent_by_token(fresh)["name"] == "qwen"
+    assert store._q("select token from agents where name='qwen'")[0]["token"] not in (fresh, kept["qwen"])
+
+    # what a database from before 0.8 looks like: the tokens themselves in the column
+    store._x("update agents set token=? where name=?", ("ac_issued_long_ago", "qwen"))
+    store.close()
+    again = create_app(database, ADMIN, "mahi", files_dir=files).state.store
+    assert again.hashed == 1 and again.agent_by_token("ac_issued_long_ago")["name"] == "qwen"
+    assert again.agent_by_token(ADMIN)["name"] == "mahi"                        # the operator still gets in
+    assert again._q("select token from agents where name='qwen'")[0]["token"].startswith("sha256:")
+    again.close()
+    third = Store(database)
+    assert third.hashed == 0 and third.agent_by_token("ac_issued_long_ago")["name"] == "qwen"   # done once
+    third.close()
+
+
 # ---------- PostgreSQL only ----------
 def test_a_database_from_an_older_version_gains_the_new_columns(database):
     new = ("twin", "sandbox", "jira_key", "jira_url")

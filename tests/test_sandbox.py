@@ -6,8 +6,11 @@ start real containers (AGENTCOLLAB_TEST_DOCKER=1; CI runs them)."""
 import asyncio
 import json
 import os
+import re
+import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -17,7 +20,7 @@ from agentcollab.mcp_server import build
 from agentcollab.sdk import HubError
 from agentcollab.worker import Worker
 
-from .conftest import ADMIN
+from .conftest import ADMIN, Background
 
 FAKE = Path(__file__).with_name("fake_docker.py")
 COMPOSE = {"services": {"db": {"image": "postgres:17", "ports": ["127.0.0.1::5432"]},
@@ -31,14 +34,17 @@ def docker(tmp_path, monkeypatch):
     """The stand-in docker. Returns a function that gives its recorded state (projects still up, calls made)."""
     state = tmp_path / "docker-state.json"
     monkeypatch.setenv("FAKE_DOCKER_STATE", str(state))
-    shim = tmp_path / "bin" / "docker"
+    shim = tmp_path / "bin" / ("docker.cmd" if os.name == "nt" else "docker")
     shim.parent.mkdir()
-    shim.write_text(f"#!/bin/sh\nexec {sys.executable} {FAKE} \"$@\"\n")
-    shim.chmod(0o755)
+    if os.name == "nt":      # a batch file plays docker.exe
+        shim.write_text(f'@"{sys.executable}" "{FAKE}" %*\n', encoding="utf-8")
+    else:
+        shim.write_text(f"#!/bin/sh\nexec {sys.executable} {FAKE} \"$@\"\n", encoding="utf-8")
+        shim.chmod(0o755)
     monkeypatch.setenv("AGENTCOLLAB_DOCKER", str(shim))
 
     def read() -> dict:
-        s = json.loads(state.read_text()) if state.exists() else {"projects": {}, "calls": []}
+        s = json.loads(state.read_text(encoding="utf-8")) if state.exists() else {"projects": {}, "calls": []}
         s["verbs"] = [c[5] for c in s["calls"]]
         return s
     return read
@@ -48,7 +54,7 @@ def checkout(tmp_path, compose=None, name="compose.sandbox.yml") -> str:
     d = tmp_path / "checkout"
     d.mkdir(exist_ok=True)
     (d / name).parent.mkdir(parents=True, exist_ok=True)
-    (d / name).write_text(json.dumps(compose if compose is not None else COMPOSE))
+    (d / name).write_text(json.dumps(compose if compose is not None else COMPOSE), encoding="utf-8")
     return str(d)
 
 
@@ -124,11 +130,40 @@ def test_a_run_starts_tests_records_and_removes(tmp_path, docker):
     assert sandbox.run_once(wt, {"test": ["FAIL"], "service": "db"}, "app", 9)["status"] == "failed"
     assert sandbox.run_once(wt, {}, "app", 10)["output"].startswith("(no test command")    # healthy start is the test
     assert sandbox.run_once(wt, {"test": ["no-such-tool-here"]}, "app", 11)["status"] == "failed"
+    garbled = sandbox.run_once(wt, {"test": [sys.executable, "-c",          # bytes that are no text at all
+                                             "import sys; sys.stdout.buffer.write(b'\\xff\\xfe 3 passed')"]}, "app", 12)
+    assert garbled["status"] == "passed" and garbled["output"].endswith("\ufffd\ufffd 3 passed")
 
     gated = checkout(tmp_path, {"services": {"db": {"image": "postgres:17"}, "tests": {
         "image": "python:3.12", "healthcheck": {"test": ["CMD", "python", "ready.py"]}}}})
     # a service with a healthcheck is recorded by its health: the run began after it reported healthy
     assert sandbox.run_once(gated, {}, "app", 12)["services"] == ["db (running)", "tests (healthy)"]
+
+
+def test_a_licence_only_the_operator_can_accept_is_asked_for_by_name(tmp_path, docker, monkeypatch):
+    needs = {"services": {"bus": {"image": "mcr.microsoft.com/azure-messaging/servicebus-emulator", "environment": {
+        "ACCEPT_EULA": "${ACCEPT_EULA:?set ACCEPT_EULA=Y once you have read the licence terms}"}}}}
+    wt = checkout(tmp_path, needs)
+    monkeypatch.delenv("ACCEPT_EULA", raising=False)
+    rec = sandbox.run_once(wt, {}, "app", 13)
+    assert rec["status"] == "error" and docker()["projects"] == {}
+    assert "needs a variable in the environment the sandbox is started from: ACCEPT_EULA is missing a value: " \
+           "set ACCEPT_EULA=Y once you have read the licence terms" in rec["output"]
+    assert "up" not in docker()["verbs"]                                 # nothing was started without it
+    monkeypatch.setenv("ACCEPT_EULA", "Y")                               # the operator's decision, in their shell
+    assert sandbox.run_once(wt, {}, "app", 14)["status"] == "passed"
+
+
+def test_a_docker_that_cannot_be_run_is_an_outcome_not_a_crash(tmp_path, monkeypatch):
+    wt = checkout(tmp_path)
+    broken = tmp_path / "not-docker"
+    broken.write_text("this is not a program", encoding="utf-8")
+    broken.chmod(0o644)
+    monkeypatch.setenv("AGENTCOLLAB_DOCKER", str(broken))
+    rec = sandbox.run_once(wt, {"test": SEES_DB}, "app", 15)
+    assert rec["status"] == "error" and "Docker is not available on this machine" in rec["output"]
+    monkeypatch.setenv("AGENTCOLLAB_DOCKER", str(tmp_path / "nowhere" / "docker"))
+    assert "not found" in sandbox.run_once(wt, {"test": SEES_DB}, "app", 16)["output"]
 
 
 def test_what_cannot_start_is_reported_and_cleaned_up(tmp_path, docker, monkeypatch):
@@ -144,7 +179,7 @@ def test_what_cannot_start_is_reported_and_cleaned_up(tmp_path, docker, monkeypa
     assert rec["status"] == "error" and "did not come up healthy" in rec["output"] and "is unhealthy" in rec["output"]
     assert docker()["verbs"][-1] == "down" and docker()["projects"] == {}     # half-started containers are removed
 
-    (Path(sick) / "compose.sandbox.yml").write_text("{not a compose file")
+    (Path(sick) / "compose.sandbox.yml").write_text("{not a compose file", encoding="utf-8")
     assert "not a valid compose file" in sandbox.run_once(sick, {}, "app", 3)["output"]
     (Path(sick) / "compose.sandbox.yml").unlink()
     assert "no sandbox compose file" in sandbox.run_once(sick, {}, "app", 4)["output"]
@@ -207,8 +242,10 @@ def git_project(tmp_path, monkeypatch, files: dict) -> Path:
         subprocess.run(a, cwd=cwd, check=True, capture_output=True)
     run("git", "init", "--bare", "-b", "main", str(remote))
     run("git", "clone", str(remote), str(main))
+    # these tests compare files byte for byte: a machine-wide core.autocrlf (usual on Windows) must not rewrite them
+    run("git", "config", "core.autocrlf", "false", cwd=main)
     for name, text in files.items():
-        (main / name).write_text(text)
+        (main / name).write_bytes(text.encode())
     run("git", "add", "-A", cwd=main)
     run("git", "commit", "-m", "init", cwd=main)
     run("git", "push", "origin", "main", cwd=main)
@@ -240,11 +277,11 @@ def test_worker_runs_the_sandbox_around_the_agent_and_the_reviewer_sees_it(tmp_p
     runs = admin.sandbox_runs(t["id"])
     assert [r["status"] for r in runs] == ["passed", "failed"]          # failed, the agent fixed it, passed
     assert runs[0]["services"] == ["db (running)", "api-mock (running)"] and "port 4900" in runs[0]["output"]
-    said = prompts.read_text().split("\n=====\n")
+    said = prompts.read_text(encoding="utf-8").split("\n=====\n")
     assert "A Docker sandbox for this task is running" in said[0] and "container port 5432 → 127.0.0.1:4900" in said[0]
     assert "sandbox run did not pass" in said[1] and "db is ready" in said[1]      # the fix prompt has the logs
     wt = next(Path(tmp_path).glob(".app-worktrees/*"))
-    assert (wt / "saw_port.txt").read_text().startswith("4900")         # the agent's process could reach the sandbox
+    assert (wt / "saw_port.txt").read_text(encoding="utf-8").startswith("4900")   # the agent could reach the sandbox
     d = docker()
     assert d["projects"] == {} and d["verbs"].count("down") == 1 and d["verbs"].count("up") == 3
     assert {c[2] for c in d["calls"]} == {f"ac-app-t{t['id']}"}         # this task's own compose project
@@ -253,7 +290,7 @@ def test_worker_runs_the_sandbox_around_the_agent_and_the_reviewer_sees_it(tmp_p
     approve = [sys.executable, "-c", "import sys; open(sys.argv[2],'w').write(sys.argv[1]); "
                "print('ok'); print('VERDICT: APPROVE')", "{prompt}", str(review_prompt)]
     Worker(client=reviewer, command=approve, workspace="app", poll_wait=0, log=lambda *_: None).step(wait=0)
-    seen = review_prompt.read_text()
+    seen = review_prompt.read_text(encoding="utf-8")
     assert "Sandbox run recorded by the author's worker (not written by the model): PASSED" in seen
     assert "db (running), api-mock (running)" in seen and admin.task(t["id"])["status"] == "approved"
 
@@ -332,7 +369,7 @@ def test_the_reviewer_runs_the_pull_request_in_its_own_sandbox(tmp_path, monkeyp
                           capture_output=True, text=True, check=True).stdout.strip()
     assert runs[0]["commit_sha"] == head                         # what was tested is the pull request's head
     assert f"ran in ac-app-t{t['id']}-review | export.py present" in runs[0]["output"]   # its own compose project
-    assert "You then ran the change yourself in a fresh sandbox: PASSED" in seen.read_text()
+    assert "You then ran the change yourself in a fresh sandbox: PASSED" in seen.read_text(encoding="utf-8")
     assert admin.task(t["id"])["status"] == "approved" and admin.gates(t["id"])["blockers"] == []
     shown = reviewer.diff(review["id"])
     assert shown["sandbox"]["agent"] == "qwen" and shown["sandbox_review"]["agent"] == "claude-code"
@@ -357,7 +394,7 @@ def test_a_change_that_fails_for_the_reviewer_is_sent_back_whatever_the_model_sa
     Worker(client=reviewer, command=cmd, repo=str(main), workspace="app", poll_wait=0, log=lambda *_: None).step(0)
     task = admin.task(t["id"])
     assert task["status"] == "changes_requested" and task["review_verdict"] == "changes"
-    assert "your verdict is CHANGES" in seen.read_text()
+    assert "your verdict is CHANGES" in seen.read_text(encoding="utf-8")
     fix = [x for x in admin.tasks() if x["kind"] == "fix"][0]
     assert "did not pass in the reviewer's own sandbox run (failed)" in fix["detail"]
     assert "connection refused: cache" in fix["detail"]                     # the author gets the failing output
@@ -390,8 +427,6 @@ def test_a_reviewer_that_cannot_run_the_sandbox_does_not_approve(tmp_path, monke
 
 def test_the_reviewer_tests_an_internal_merge_request_before_anything_is_pushed(tmp_path, monkeypatch, admin, agent,
                                                                                 docker):
-    import threading
-    import time
     main = git_project(tmp_path, monkeypatch, {"compose.sandbox.yml": json.dumps(COMPOSE)})
     remote = tmp_path / "remote.git"
     admin.create_workspace("app", "mahi80/app", ci_required=False)
@@ -400,7 +435,7 @@ def test_the_reviewer_tests_an_internal_merge_request_before_anything_is_pushed(
     reviewer = agent("claude-code", "claude-code", ["review"], workspaces=["app"])
     t = admin.create_task("app", "Add export", requires=["code"])
     author = Worker(client=coder, command=WRITE, repo=str(main), workspace="app", poll_wait=0, mr_poll=0.2,
-                    log=lambda *_: None)
+                    mr_wait=30, log=lambda *_: None)
     seen = {}
 
     def review_when_raised():
@@ -415,10 +450,9 @@ def test_the_reviewer_tests_an_internal_merge_request_before_anything_is_pushed(
                log=lambda *_: None).step(0)
         seen["runs"] = admin.sandbox_runs(t["id"])
 
-    th = threading.Thread(target=review_when_raised)
-    th.start()
+    reviewing = Background(review_when_raised)
     author.step(0)
-    th.join(30)
+    reviewing.finish()
     assert "agent/qwen" not in seen["remote_before"]                       # nothing was on the remote yet…
     mine = seen["runs"][0]
     assert (mine["purpose"], mine["agent"], mine["status"], mine["commit_sha"]) == ("review", "claude-code", "passed",
@@ -443,8 +477,6 @@ def test_the_reviewer_runs_exactly_the_authors_files_picture_and_crlf_included(t
                                                                               docker):
     """As text (v0.7) this change never reached the reviewer's sandbox: a picture, CRLF line ends, text that is not
     UTF-8 and a hunk whose last line is blank each made `git apply` refuse it."""
-    import threading
-    import time
     main = git_project(tmp_path, monkeypatch, {"compose.sandbox.yml": json.dumps(COMPOSE), "app.py": "a\nb\nc\n\n"})
     admin.create_workspace("app", "mahi80/app", ci_required=False)
     admin.workspace_settings("app", pre_push_review=True, sandbox={"test": DIGEST, "required": True, "verify": True})
@@ -454,7 +486,7 @@ def test_the_reviewer_runs_exactly_the_authors_files_picture_and_crlf_included(t
     write = [sys.executable, "-c", f"for n, c in {after!r}.items(): open(n, 'wb').write(c)\nprint('done')", "{prompt}"]
     t = admin.create_task("app", "Add the logo", requires=["code"])
     author = Worker(client=coder, command=write, repo=str(main), workspace="app", poll_wait=0, mr_poll=0.2,
-                    log=lambda *_: None)
+                    mr_wait=30, log=lambda *_: None)
     cmd, prompt = approving_reviewer(tmp_path)
 
     def review_when_raised():
@@ -464,19 +496,32 @@ def test_the_reviewer_runs_exactly_the_authors_files_picture_and_crlf_included(t
             time.sleep(0.05)
         Worker(client=reviewer, command=cmd, repo=str(main), workspace="app", poll_wait=0, log=lambda *_: None).step(0)
 
-    th = threading.Thread(target=review_when_raised)
-    th.start()
+    reviewing = Background(review_when_raised)
     author.step(0)
-    th.join(30)
+    reviewing.finish()
     theirs, mine = [next(r for r in admin.sandbox_runs(t["id"]) if r["purpose"] == p) for p in ("work", "review")]
     assert (mine["status"], mine["agent"]) == ("passed", "claude-code"), mine["output"]
     assert mine["output"] == theirs["output"] == digests(after)            # the same bytes on both sides
-    read = prompt.read_text()
+    read = prompt.read_text(encoding="utf-8")
     assert "Binary file (contents not shown)" in read and "literal " not in read and "+C" in read
     done = admin.task(t["id"])
     assert done["status"] == "approved" and done["pr_number"] == 1
     assert admin.diff(t["id"], source="mr")["has_patch"] is False          # pushed: the branch is the change now
     assert docker()["projects"] == {}
+
+
+def test_the_author_stops_waiting_for_a_review_that_does_not_come(tmp_path, monkeypatch, admin, agent):
+    main = git_project(tmp_path, monkeypatch, {"app.py": "a\n"})
+    admin.create_workspace("app", "mahi80/app", ci_required=False)
+    admin.workspace_settings("app", pre_push_review=True)
+    coder = agent("qwen", "qwen-code", ["code"], workspaces=["app"])
+    t = admin.create_task("app", "Add export", requires=["code"])
+    started = time.monotonic()
+    Worker(client=coder, command=WRITE, repo=str(main), workspace="app", poll_wait=0, mr_poll=0.05, mr_wait=0.5,
+           log=lambda *_: None).step(0)
+    assert time.monotonic() - started < 30
+    waiting = admin.task(t["id"])
+    assert waiting["status"] == "mr_review" and waiting["pr_number"] is None   # still to be reviewed, nothing pushed
 
 
 def test_a_change_git_cannot_read_ends_the_task_with_the_reason(tmp_path, monkeypatch, admin, agent):
@@ -623,7 +668,7 @@ def test_a_paused_task_stops_the_worker_instead_of_burning_another_attempt(tmp_p
     Worker(client=coder, command=cli_, repo=str(main), workspace="app", poll_wait=0, log=lambda *_: None).step(0)
     task = admin.task(t["id"])
     assert task["status"] == "blocked" and task["pr_number"] is None
-    assert calls.read_text().count("run") == 1                             # no fix attempt after the pause
+    assert calls.read_text(encoding="utf-8").count("run") == 1             # no fix attempt after the pause
     assert len(admin.sandbox_runs(t["id"])) == 1 and docker()["projects"] == {}
 
 
@@ -631,7 +676,7 @@ def test_a_paused_task_stops_the_worker_instead_of_burning_another_attempt(tmp_p
 def test_mcp_sandbox_tools_and_cli(tmp_path, hub, admin, agent, docker, capsys):
     wt = checkout(tmp_path)
     admin.create_workspace("app", "mahi80/app")
-    cli.main(["--url", hub, "--token", ADMIN, "sandbox", "app", "--test", f"{sys.executable} -c pass",
+    cli.main(["--url", hub, "--token", ADMIN, "sandbox", "app", "--test", shlex.join([sys.executable, "-c", "pass"]),
               "--required", "on"])
     assert json.loads(capsys.readouterr().out)["required"] is True
     claude = agent("claude", "claude-desktop", ["code"], workspaces=["app"])
@@ -677,21 +722,27 @@ def test_mcp_sandbox_tools_and_cli(tmp_path, hub, admin, agent, docker, capsys):
 
 def test_starters_ship_with_the_package_and_copy_into_a_checkout(tmp_path, hub, admin, agent, docker, capsys):
     known = sandbox.starters()
-    assert set(known) == {"app", "azure", "aws", "gcp"}
+    assert set(known) == {"app", "azure", "azure-messaging", "aws", "gcp"}
     for name, meta in known.items():
         assert {"compose.sandbox.yml", "sandbox/check.py", "sandbox/requirements.txt"} <= set(meta["files"]), name
         assert meta["service"] == "tests" and meta["test"][0] == "sh" and meta["description"]
-        text = (sandbox.STARTERS / name / "compose.sandbox.yml").read_text()
+        text = (sandbox.STARTERS / name / "compose.sandbox.yml").read_text(encoding="utf-8")
         assert "privileged" not in text and "docker.sock" not in text and "ports:" not in text   # nothing published
+    # Microsoft's messaging emulators have licence terms: the starter names them and never accepts them itself
+    messaging = (sandbox.STARTERS / "azure-messaging" / "compose.sandbox.yml").read_text(encoding="utf-8")
+    assert "${ACCEPT_EULA:?set ACCEPT_EULA=Y once you have read" in messaging
+    assert not re.search(r"ACCEPT_EULA:\s*[\"']?[Yy]", messaging)
+    assert messaging.count("EMULATOR_EULA") == 2 and "mssql/server" in messaging
     repo = tmp_path / "repo"
     repo.mkdir()
-    (repo / "compose.sandbox.yml").write_text("# mine\n")
+    (repo / "compose.sandbox.yml").write_text("# mine\n", encoding="utf-8")
     done = sandbox.init_starter("azure", str(repo))
-    assert done["kept"] == ["compose.sandbox.yml"] and (repo / "compose.sandbox.yml").read_text() == "# mine\n"
-    assert "Cosmos DB: upsert, read, query" in (repo / "sandbox" / "check.py").read_text()
+    assert done["kept"] == ["compose.sandbox.yml"]
+    assert (repo / "compose.sandbox.yml").read_text(encoding="utf-8") == "# mine\n"
+    assert "Cosmos DB: upsert, read, query" in (repo / "sandbox" / "check.py").read_text(encoding="utf-8")
     assert sandbox.init_starter("azure", str(repo), force=True)["kept"] == []
-    assert "cosmosdb/linux/azure-cosmos-emulator" in (repo / "compose.sandbox.yml").read_text()
-    with pytest.raises(Exception, match="choose one of app, aws, azure, gcp"):
+    assert "cosmosdb/linux/azure-cosmos-emulator" in (repo / "compose.sandbox.yml").read_text(encoding="utf-8")
+    with pytest.raises(Exception, match="choose one of app, aws, azure, azure-messaging, gcp"):
         sandbox.init_starter("oracle", str(repo))
 
     admin.create_workspace("app", "mahi80/app")
@@ -713,7 +764,7 @@ def test_starters_ship_with_the_package_and_copy_into_a_checkout(tmp_path, hub, 
         return getattr(res, "content", res)[0].text
 
     async def run():
-        assert set(json.loads(await call("sandbox_starter"))) == {"app", "azure", "aws", "gcp"}
+        assert set(json.loads(await call("sandbox_starter"))) == {"app", "azure", "azure-messaging", "aws", "gcp"}
         aws = json.loads(await call("sandbox_starter", name="aws"))
         assert "ministackorg/ministack" in aws["files"]["compose.sandbox.yml"] and aws["settings"]["service"] == "tests"
         assert "choose one of" in await call("sandbox_starter", name="nope")
@@ -723,7 +774,7 @@ def test_starters_ship_with_the_package_and_copy_into_a_checkout(tmp_path, hub, 
     wt = checkout(tmp_path)
     capsys.readouterr()
     with pytest.raises(SystemExit) as done:
-        cli.main(["sandbox-try", "--repo", wt, "--test", f"{sys.executable} -c \"print('it works')\""])
+        cli.main(["sandbox-try", "--repo", wt, "--test", shlex.join([sys.executable, "-c", "print('it works')"])])
     assert done.value.code == 0 and "sandbox run passed" in (out := capsys.readouterr().out) and "it works" in out
     with pytest.raises(SystemExit) as done:
         cli.main(["sandbox-try", "--repo", wt, "--test", "FAIL", "--service", "db"])
@@ -816,12 +867,13 @@ def test_real_docker_two_tasks_do_not_share_anything(tmp_path):
 
 @docker_only
 @pytest.mark.docker
-@pytest.mark.parametrize("name", ["app", "azure", "aws", "gcp", "examples/azure-function",
+@pytest.mark.parametrize("name", ["app", "azure", "azure-messaging", "aws", "gcp", "examples/azure-function",
                                   "examples/sandbox/candidates/floci-az", "examples/sandbox/candidates/floci-gcp"])
-def test_real_docker_accepts_every_shipped_compose_file(tmp_path, name):
+def test_real_docker_accepts_every_shipped_compose_file(tmp_path, monkeypatch, name):
     """Parsed and checked by the real `docker compose` (nothing is pulled or started here; the `sandboxes`
     workflow starts them)."""
     import shutil
+    monkeypatch.setenv("ACCEPT_EULA", "Y")     # only read by the file that asks for it; nothing runs in this test
     wt = tmp_path / "project"
     if "/" in name:
         shutil.copytree(Path(__file__).parents[1] / name, wt)
@@ -830,6 +882,19 @@ def test_real_docker_accepts_every_shipped_compose_file(tmp_path, name):
         sandbox.init_starter(name, str(wt))
     box = sandbox.open_sandbox(str(wt), {}, "ci", 31)
     assert box.compose == "compose.sandbox.yml" and box.check() == []
+
+
+@docker_only
+@pytest.mark.docker
+def test_real_docker_asks_for_the_licence_instead_of_starting_the_messaging_emulators(tmp_path, monkeypatch):
+    monkeypatch.delenv("ACCEPT_EULA", raising=False)
+    wt = tmp_path / "project"
+    wt.mkdir()
+    sandbox.init_starter("azure-messaging", str(wt))
+    rec = sandbox.run_once(str(wt), {}, "ci", 32)
+    assert rec["status"] == "error" and "ACCEPT_EULA is missing a value" in rec["output"], rec
+    assert "set ACCEPT_EULA=Y once you have read the emulator licence terms" in rec["output"]
+    assert containers("ac-ci-t32") == []
 
 
 @docker_only

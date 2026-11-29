@@ -1,0 +1,3 @@
+# One kind of line end on every machine. Much of this runs inside Linux containers (compose files, shell
+# scripts, the sandbox starters) whatever system the checkout is on; git on Windows would otherwise rewrite it.
+* text=auto eol=lf

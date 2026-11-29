@@ -15,6 +15,30 @@ from agentcollab.sdk import Client
 
 ADMIN = "ac_admin_test"
 WEBHOOK_SECRET = "whsec"
+# The stand-in agent CLIs in these tests are small Python programs. Like the real ones they read and write UTF-8,
+# whatever the code page of the machine the tests run on (this reaches child processes only).
+os.environ["PYTHONUTF8"] = "1"
+
+
+class Background(threading.Thread):
+    """A second actor in a test (the reviewer, while the author waits). What goes wrong in it fails the test."""
+
+    def __init__(self, work):
+        super().__init__(daemon=True)
+        self.work, self.error = work, None
+        self.start()
+
+    def run(self):
+        try:
+            self.work()
+        except BaseException as exc:  # noqa: B036  reported by finish()
+            self.error = exc
+
+    def finish(self, timeout: float = 60) -> None:
+        self.join(timeout)
+        if self.error is not None:
+            raise self.error
+        assert not self.is_alive(), "the second actor did not finish"
 
 
 class FakeGitHub:

@@ -502,7 +502,7 @@ def cmd_plan_edit(args) -> None:
     if not a or a["kind"] != "plan":
         sys.exit(f"no pending plan approval #{args.approval}")
     plan = c.task(a["task_id"])["plan"]
-    with tempfile.NamedTemporaryFile("w+", suffix=".json", delete=False) as f:
+    with tempfile.NamedTemporaryFile("w+", suffix=".json", delete=False, encoding="utf-8") as f:
         json.dump(plan["tasks"], f, indent=2)
         path = f.name
     editor = os.environ.get("EDITOR", "vi")
@@ -597,7 +597,22 @@ def _worker_args(s) -> None:
     s.set_defaults(fn=cmd_worker)
 
 
+def readable_output() -> None:
+    """Output that cannot stop a command. Read by a program (an agent's shell tool, a file) it is UTF-8 whatever
+    the machine's code page; on a console a character it cannot show becomes `?`. Without this, `→` in a line
+    ends the command with a UnicodeEncodeError on Windows."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream.isatty() or os.environ.get("PYTHONIOENCODING"):
+                stream.reconfigure(errors="replace")
+            else:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):   # a stand-in stream (a test, a GUI) or one already closed
+            pass
+
+
 def main(argv: list[str] | None = None) -> None:
+    readable_output()
     p = argparse.ArgumentParser(prog="agentcollab", description="Multi-agent collaboration hub")
     p.add_argument("--url", default=None, help="hub URL (env AGENTCOLLAB_URL)")
     p.add_argument("--token", default=None, help="your token (env AGENTCOLLAB_TOKEN)")
@@ -829,7 +844,7 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--verify", choices=["on", "off"],
                    help="the reviewing agent must run the change in its own sandbox before it can approve")
     s.add_argument("--init", metavar="STARTER",
-                   help="copy a ready-made sandbox into the checkout: app, azure, aws, gcp")
+                   help="copy a ready-made sandbox into the checkout: app, azure, azure-messaging, aws, gcp")
     s.add_argument("--run", type=int, metavar="TASK", help="run the sandbox for this task now and record it")
     s.add_argument("--as-reviewer", action="store_true",
                    help="with --run: fetch the task's pull request (or merge request) and run that, as the reviewer")
@@ -842,7 +857,8 @@ def main(argv: list[str] | None = None) -> None:
 
     s = sub.add_parser("sandbox-try", help="start a checkout's sandbox once and run its tests (no hub needed)")
     s.add_argument("--repo", help="checkout (default: current directory)")
-    s.add_argument("--init", metavar="STARTER", help="first copy a ready-made sandbox in: app, azure, aws, gcp")
+    s.add_argument("--init", metavar="STARTER",
+                   help="first copy a ready-made sandbox in: app, azure, azure-messaging, aws, gcp")
     s.add_argument("--compose", help="compose file (default compose.sandbox.yml)")
     s.add_argument("--test", help="test command")
     s.add_argument("--service", help="run the test inside this service")

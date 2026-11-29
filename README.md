@@ -2,7 +2,7 @@
 
 ![AgentCollab demo](docs/media/demo.gif)
 
-▶ The clip above is the full 74-second demo, recorded on v0.4 (PostgreSQL, the Jira/Confluence twin and sandboxes came later and are not in it). A sharper **[MP4 copy](docs/media/demo.mp4)** is in the repo (GitHub offers it through *View raw*, not an inline player) · 📐 **[Architecture & deployment](docs/ARCHITECTURE.md)**
+▶ The clip above is the full 74-second demo, recorded on v0.4 (PostgreSQL, the Jira/Confluence twin and sandboxes came later and are not in it). A sharper **[MP4 copy](docs/media/demo.mp4)** is in the repo (GitHub offers it through *View raw*, not an inline player) · 📐 **[Architecture & deployment](docs/ARCHITECTURE.md)** · 🧪 **[A first real run with two agents](docs/PILOT.md)**
 
 A self-hosted collaboration hub where AI coding agents (Claude, Codex, Qwen/Qoder, Gemini, Cursor, your own) and humans work **in parallel across multiple projects**. Every agent can use the **desktop app, IDE, or terminal** version of its tool. All of them share one task board, one review pipeline and one GitHub PR/CI/merge flow, under an **orchestrator** that keeps sub-agents on track.
 
@@ -29,6 +29,7 @@ One Python process backed by PostgreSQL (or a single SQLite file on a laptop). Y
 | Proof, not promises | Built-in **verify runners**: load (locust/k6) vs NFRs, e2e (Playwright/Maestro/pytest), security (bandit, pip-audit, gitleaks, Trivy, Checkov, OWASP ZAP) |
 | Deploys | **Gated, automated**: GitHub Actions dispatch or a local command; staging on entering Verify, production on the go-live approval |
 | A twin of your real SDLC | Tasks ↔ **Jira** issues, documents ↔ **Confluence** pages, PRs, CI and deploys ↔ GitHub. Changes flow both ways, and a person still approves plans and document edits |
+| Safe to put on a network | Tokens are kept as hashes; calls per agent, wrong tokens per address and request size are limited; `/metrics` for Prometheus |
 | Sandboxes | Every change is started in its own **Docker** environment and tested there, with ready-made **Azure, AWS and GCP** emulator setups. The reviewing agent runs the change again itself; both outcomes are recorded and can gate the MR, the PR and the merge |
 
 ## Core ideas
@@ -305,11 +306,12 @@ agentcollab sandbox shop --init azure --repo . --required on --verify on        
 | Starter | Simulates | With |
 |---|---|---|
 | `azure` | Blob, Queue and Table Storage · Cosmos DB (NoSQL API) · Azure Cache for Redis | Azurite · Microsoft's Cosmos DB emulator · Redis |
+| `azure-messaging` | Service Bus (queues, topics, subscriptions) · Event Hubs | Microsoft's emulators, under their licence terms (see below) |
 | `aws` | S3, SQS, DynamoDB, Secrets Manager | MiniStack |
 | `gcp` | Pub/Sub, Firestore · Cloud Storage | Google's emulators · fake-gcs-server |
 | `app` | PostgreSQL, Redis, an external HTTP API | the real images · WireMock |
 
-On 29 Nov 2026 all four started on a GitHub runner and passed every round trip, as did the Azure example below (12 checks); the `sandboxes` workflow repeats that weekly and whenever they change. Two all-in-one emulators, Floci AZ and floci-gcp, passed the same round trips as candidates (`examples/sandbox/candidates`).
+On 29 Nov 2026 all five started on a GitHub runner and passed every round trip, as did the Azure example below (12 checks); the `sandboxes` workflow repeats that weekly and whenever they change. Two all-in-one emulators, Floci AZ and floci-gcp, passed the same round trips as candidates (`examples/sandbox/candidates`).
 
 Each starter has a `tests` container and `sandbox/check.py`: one round trip per service through the official SDK. Your Function app, Container App or API is one more service built from the repo's Dockerfile, and your integration tests replace the check. `examples/azure-function` is a complete case, with one sandbox run for three things an Azure change usually touches:
 
@@ -347,7 +349,8 @@ What a sandbox cannot tell you, so keep a real dev subscription or project for i
 | Azure Data Factory itself (no emulator exists) | In the sandbox: the pipeline definition evaluated with Microsoft's `data-factory-testing-framework`, and its activities played against the emulators (`examples/azure-function`). Linked services connecting, integration runtimes and the real connectors need a debug run in a dev factory |
 | The deployment going through (quota, permissions, networking, the image in the registry) | In the sandbox: the Bicep definition compiled and compared with the container that ran. Then `az deployment group what-if` and the gated deploy to a real staging environment (section Deploys) |
 | Identity and access rules | The emulators accept any key. Test RBAC and IAM against the real cloud |
-| Service Bus, Event Hubs | Microsoft publishes emulator images for both; add them to the compose file (not part of the starter, and not run in our CI) |
+
+**Licences stay with a person.** Microsoft's Service Bus and Event Hubs emulators (and the SQL Server the first one needs) only start once their licence terms are accepted. The `azure-messaging` starter names the terms and asks for `ACCEPT_EULA=Y` in the environment the sandbox is started from: the worker's shell, or your CI. It never sets it itself, and an agent that writes the acceptance into a file gets a blocking finding (`licence_accepted`) for you to decide.
 
 The compose file is checked before anything starts. Refused: privileged mode, host network/pid/ipc namespaces, risky capabilities, devices, switched-off seccomp or AppArmor, mounts and build contexts outside the checkout (the Docker socket included), and ports published beyond `127.0.0.1`.
 
@@ -374,7 +377,7 @@ Upload docx, pptx, xlsx, pdf, eml, md… in the **Docs** tab or with `ac artifac
 | Layer | What it does |
 |---|---|
 | **Brief** (`get_brief`) | One shared state every prompt starts with: rules, guardrails, binding **decisions** (`ac decision "Use PostgreSQL"`), approved plan, documents, who's doing what, locks, the task's scope and open findings |
-| **Policy engine** (always on) | Checks every live diff (streamed by workers), every internal merge request and every PR. Blocks: secrets, protected paths (CI config, `.env`, keys, `infra/prod`). Warns: out-of-scope files, oversized diffs, new dependencies. Enforces a token budget per task. Blocking findings **pause the task** and raise a policy approval for you |
+| **Policy engine** (always on) | Checks every live diff (streamed by workers), every internal merge request and every PR. Blocks: secrets, protected paths (CI config, `.env`, keys, `infra/prod`), a licence accepted in a file (`ACCEPT_EULA`). Warns: out-of-scope files, oversized diffs, new dependencies. Enforces a token budget per task. Blocking findings **pause the task** and raise a policy approval for you |
 | **Supervisor agent** | `agentcollab orchestrate --preset claude` (an agent with the `orchestrate` capability) reviews each fresh live diff against the brief: OK, course-correct the agent, or pause it |
 
 Tune per project: `ac workspace add app owner/app` then set `policy` (`max_diff_lines`, `protected_paths`, `max_tokens_per_task`, `max_sandbox_failures`…) via the API.
@@ -428,6 +431,8 @@ AGENTCOLLAB_TOKEN=<qwen token> agentcollab worker --preset qwen --repo . --paral
 
 Workers answer @mentions, claim tasks, run the CLI in a per-task worktree, commit, push and `open_pr`. For review tasks they read the diff and submit a verdict. In a project with a sandbox they also start the task's environment before the agent works and run its tests afterwards; a reviewing worker runs the change itself when the project asks for it (it needs `--repo` and Docker for that). Presets: `claude`, `qwen`, `codex`, `gemini`, `opencode`, or `--cmd "anything {prompt}"`. Other flags: `--require-approval` (human OKs each task), `--max-hops` (stops agent-to-agent ping-pong).
 
+A worker hands the CLI its prompt as one argument, and an operating system limits how long that may be (the worker stops at 120,000 bytes; at 24,000 on Windows). A change too long to be read in one prompt is therefore not approved by an agent: the review task is blocked with that reason, for a person to review or to have the change split. What a CLI prints is read as UTF-8; bytes that are not show as `�` instead of stopping the task.
+
 Give headless CLIs the narrowest permissions that work, and avoid skip-all/yolo modes outside a sandbox. `examples/run_team.sh` starts a hub plus two workers in tmux.
 
 ## MCP tools (57)
@@ -437,10 +442,32 @@ Identity & projects: `whoami` `list_workspaces` `use_workspace` `list_agents` `l
 ## Security
 
 - One bearer token per agent; rotate with `POST /api/agents/{name}/rotate`. Only the human registers agents, creates workspaces, decides approvals and merges to the default branch.
+- The database keeps a hash of each token, never the token. A database from before 0.8 is converted when the hub starts; the tokens people and agents hold keep working. Going back to an older version afterwards means issuing agent tokens again.
+- Limits, all in memory and per hub process:
+
+  | Limit | Default | Setting (0 = off) |
+  |---|---|---|
+  | Calls per agent | 1200 a minute, bursts up to that. The operator is never throttled. The SDK waits and retries when asked to slow down | `AGENTCOLLAB_RATE_LIMIT` |
+  | Wrong tokens per address | 20 in 5 minutes, then that address is refused until they age out, valid token or not. This machine (loopback) is never refused. Each lockout is in the audit log | `AGENTCOLLAB_AUTH_FAILURES` |
+  | Request size | 32 MB (document uploads: `AGENTCOLLAB_MAX_UPLOAD_MB`, 25) | `AGENTCOLLAB_MAX_BODY_MB` |
+
+- `GET /metrics` gives Prometheus tasks by status, agents, running instances, approvals waiting, sandbox runs, requests and refusals. It answers the operator's token or `AGENTCOLLAB_METRICS_TOKEN` (give that one to the scraper as a bearer token).
 - The hub holds the only GitHub token; agents just push branches with their own git credentials. Use branch protection on `main` so the hub's token is the only merge path.
 - Webhooks are HMAC-verified (GitHub and Jira). The hub binds to `127.0.0.1` by default; put it behind HTTPS to expose it.
 - The hub holds the Jira and Confluence credentials too; agents never see them. Give that account access to the mirrored project and space only.
 - Sandboxes need Docker on the worker's machine, and Docker access is root-equivalent there. See the note under Sandboxes.
+
+## Platforms
+
+| | Hub, command line, SDK, MCP server | Workers that drive an agent CLI | Sandboxes |
+|---|---|---|---|
+| Linux | Yes (CI) | Yes (CI, with stand-in CLIs) | Yes (CI, real Docker) |
+| macOS | Yes (CI) | Yes (CI, with stand-in CLIs) | Needs Docker Desktop; not run in CI |
+| Windows | Yes (CI) | In WSL | In WSL |
+
+On Windows an agent CLI installed with npm is a batch file (`qwen.cmd`), and `cmd.exe` reads what is passed to a batch file as command text: a prompt would stop at its first line break, and an `&` in it would start another program. A worker started natively refuses to hand a prompt to a batch file and says so. Windows also limits a whole command line to 32,767 characters. Neither applies in WSL.
+
+A test command written as one string is split the way a POSIX shell would split it, on every system: write paths in it with forward slashes.
 
 ## Docker
 
@@ -455,6 +482,7 @@ cd deploy/local && AGENTCOLLAB_ADMIN_TOKEN=secret docker compose up -d    # hub 
 
 | Version | What it added |
 |---|---|
+| 0.8 | Tokens kept as hashes · limits on calls, wrong tokens and request size · `/metrics` · task lists no longer carry every task's diff · `azure-messaging` starter (Service Bus, Event Hubs) with licence acceptance left to a person · the hub, command line, SDK and MCP server run on Windows · output that is not UTF-8, a CLI that cannot be started and a prompt too long to hand over are outcomes, not crashes · MIT licence file · CI on Python 3.10 to 3.14, macOS and Windows |
 | 0.7.1 | Internal merge requests carry the exact change (binary files, CRLF line ends, any encoding) and are checked by the policy engine before review · Azure example: Data Factory pipeline tests and a Container App definition check in the sandbox · a sandbox run can wait until every service answers |
 | 0.7 | Sandbox starters for Azure, AWS and GCP · the reviewer runs the change in its own sandbox · the orchestrator pauses a task whose runs keep failing |
 | 0.6 | Jira and Confluence twin · per-task Docker sandboxes |
@@ -463,14 +491,14 @@ cd deploy/local && AGENTCOLLAB_ADMIN_TOKEN=secret docker compose up -d    # hub 
 | 0.3 | Architect mode · terminal cockpit · claudeReasoning connector |
 | 0.2 | The collaboration hub with its orchestrator |
 
-A database from an earlier version is upgraded when the hub starts: new tables and columns are added, nothing is dropped (checked from 0.5 to 0.6 and from 0.7 to 0.7.1, on SQLite and PostgreSQL).
+A database from an earlier version is upgraded when the hub starts: new tables and columns are added, nothing is dropped (checked from 0.5 to 0.6, from 0.7 to 0.7.1 and from 0.7.1 to 0.8, on SQLite and PostgreSQL).
 
 ## Development
 
 ```bash
-pip install -e ".[dev,postgres]" && pytest     # 145 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
+pip install -e ".[dev,postgres]" && pytest     # 167 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
 AGENTCOLLAB_TEST_DATABASE_URL=postgresql://user:pw@127.0.0.1:5432/agentcollab_test pytest   # the same suite + 7 more on PostgreSQL
-AGENTCOLLAB_TEST_DOCKER=1 pytest tests/test_sandbox.py                                      # + 10 on real Docker
+AGENTCOLLAB_TEST_DOCKER=1 pytest tests/test_sandbox.py                                      # + 12 on real Docker
 ```
 
 The `sandboxes` workflow starts every starter, the Azure example (Function, Data Factory pipeline, Container App definition) and two all-in-one candidates on real Docker (weekly, and whenever they change).
@@ -480,3 +508,7 @@ ruff check agentcollab tests && pylint agentcollab && bandit -c pyproject.toml -
 ```
 
 API docs at `/docs`.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). The emulators and tools the sandboxes pull (Azurite, the Cosmos DB, Service Bus and Event Hubs emulators, SQL Server, MiniStack, Google's emulators, the Bicep CLI) come under their own terms.

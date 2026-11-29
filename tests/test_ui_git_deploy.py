@@ -12,7 +12,7 @@ from agentcollab.sdk import HubError
 from agentcollab.ui import diff_html
 from agentcollab.worker import Worker
 
-from .conftest import ADMIN
+from .conftest import ADMIN, Background
 from .test_pipeline import hook, suite
 
 
@@ -123,7 +123,6 @@ def test_worker_raises_internal_mr_reviewer_checks_then_it_reaches_github(tmp_pa
                                                                            fake_github):
     """The whole loop with real git: coder commits locally → internal MR → reviewer asks for changes →
     coder fixes → reviewer approves → only then the branch is pushed and the PR opened."""
-    import threading
     for k, v in {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
                  "GIT_COMMITTER_EMAIL": "t@t"}.items():
         monkeypatch.setenv(k, v)
@@ -147,7 +146,7 @@ def test_worker_raises_internal_mr_reviewer_checks_then_it_reaches_github(tmp_pa
               "pathlib.Path('test_feature.py').write_text('def test_ok(): assert True\\n') if p.exists() "
               "else p.write_text('VALUE = 1\\n'); print('done')")
     w = Worker(client=coder, command=[sys.executable, "-c", script, "{prompt}"], repo=str(main), workspace="app",
-               poll_wait=0, mr_poll=0.2, log=lambda *_: None)
+               poll_wait=0, mr_poll=0.2, mr_wait=30, log=lambda *_: None)
     t = admin.create_task("app", "Add feature", requires=["code"])
     seen = {"pushed_before_approval": None, "verdicts": []}
 
@@ -169,10 +168,9 @@ def test_worker_raises_internal_mr_reviewer_checks_then_it_reaches_github(tmp_pa
             reviewer.review(r["id"], verdict, comment)
             seen["verdicts"].append(verdict)
 
-    th = threading.Thread(target=review_loop)
-    th.start()
+    reviewing = Background(review_loop)
     w.step(wait=0)
-    th.join(20)
+    reviewing.finish()
     assert seen["verdicts"] == ["changes", "approve"]
     assert seen["pushed_before_approval"] is False                  # nothing reached the remote before approval
     done = admin.task(t["id"])

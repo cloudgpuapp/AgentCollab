@@ -7,6 +7,11 @@ on:
 permissions:
   contents: read
 
+# a newer push to a branch or pull request replaces the run of the older one; every commit on main is checked
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 defaults:
   run:
     shell: bash   # -eo pipefail: a failing command in a pipe fails the step
@@ -14,11 +19,13 @@ defaults:
 jobs:
   quality:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
       SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
     strategy:
+      fail-fast: false
       matrix:
-        python: ["3.10", "3.11", "3.13"]
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,9 +50,29 @@ jobs:
         env:
           SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
 
+  other-systems:
+    # macOS and Windows: the hub, the command line, the SDK, the MCP server and the worker's own logic, with the
+    # stand-in docker. Real containers and the agent CLIs themselves are Linux business here (see README: Platforms).
+    name: tests on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -e ".[dev]"
+      - name: tests (SQLite)
+        run: pytest -q
+
   postgres:
     name: tests on PostgreSQL ${{ matrix.postgres }} + real Docker
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -75,6 +102,7 @@ jobs:
   deploy:
     name: compose stacks (image build, PostgreSQL, Caddy, smoke test)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       AGENTCOLLAB_ADMIN_TOKEN: ci-admin-token-0123456789abcdef
       GITHUB_WEBHOOK_SECRET: ci-webhook-secret

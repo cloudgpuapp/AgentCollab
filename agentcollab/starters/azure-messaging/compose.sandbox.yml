@@ -1,0 +1,62 @@
+# compose.sandbox.yml: Azure Service Bus and Event Hubs, simulated for every task in its own sandbox with Microsoft's
+# own emulators. Nothing here talks to a real cloud account, and no port is published.
+#
+# The emulators run under Microsoft's licence terms, and this file does not accept them for you. Whoever starts the
+# sandbox (a worker, or `agentcollab sandbox-try`) sets ACCEPT_EULA=Y in its environment after reading:
+#   Service Bus emulator   https://github.com/Azure/azure-service-bus-emulator-installer/blob/main/EMULATOR_EULA.txt
+#   Event Hubs emulator    https://github.com/Azure/azure-event-hubs-emulator-installer/blob/main/EMULATOR_EULA.md
+#   SQL Server (the Service Bus emulator keeps its state in it)   https://mcr.microsoft.com/en-us/product/mssql/server/about
+#
+# Queues, topics and event hubs are declared in sandbox/servicebus.json and sandbox/eventhubs.json.
+# The test command runs in the `tests` service and reaches the emulators by name. Add your own service next to them
+# (`app: {build: .}`) and replace sandbox/check.py with your integration tests.
+x-licence: &accepted "${ACCEPT_EULA:?set ACCEPT_EULA=Y once you have read the emulator licence terms listed at the top of the sandbox compose file}"
+services:
+  servicebus:                                    # Azure Service Bus: AMQP :5672, health and management :5300
+    image: mcr.microsoft.com/azure-messaging/servicebus-emulator:latest
+    volumes: ["./sandbox/servicebus.json:/ServiceBus_Emulator/ConfigFiles/Config.json:ro"]
+    environment:
+      ACCEPT_EULA: *accepted
+      SQL_SERVER: servicebus-store
+      SQL_WAIT_INTERVAL: "5"
+      # a throwaway database that nothing outside this sandbox's network can reach
+      MSSQL_SA_PASSWORD: &store_password Sandbox-only-1
+    depends_on:
+      servicebus-store: {condition: service_healthy}
+  servicebus-store:                              # SQL Server: where the Service Bus emulator keeps its state
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      ACCEPT_EULA: *accepted
+      MSSQL_SA_PASSWORD: *store_password
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/1433"]
+      interval: 3s
+      timeout: 5s
+      retries: 60
+  eventhubs:                                     # Azure Event Hubs: AMQP :5672, Kafka :9092
+    image: mcr.microsoft.com/azure-messaging/eventhubs-emulator:latest
+    volumes: ["./sandbox/eventhubs.json:/Eventhubs_Emulator/ConfigFiles/Config.json:ro"]
+    environment:
+      ACCEPT_EULA: *accepted
+      BLOB_SERVER: eventhubs-store
+      METADATA_SERVER: eventhubs-store
+    depends_on: [eventhubs-store]
+  eventhubs-store:                               # Azurite: where the Event Hubs emulator keeps its state
+    image: mcr.microsoft.com/azure-storage/azurite
+    command: azurite --blobHost 0.0.0.0 --queueHost 0.0.0.0 --tableHost 0.0.0.0 --skipApiVersionCheck --inMemoryPersistence
+  tests:                                         # where the test command runs: inside the sandbox's network
+    image: python:3.12-slim
+    working_dir: /work
+    volumes: [".:/work:ro"]
+    command: sleep infinity
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      # the emulators' fixed development connection strings: SAS_KEY_VALUE is the literal text they expect
+      SERVICEBUS_CONNECTION_STRING: "Endpoint=sb://servicebus;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;"
+      EVENTHUBS_CONNECTION_STRING: "Endpoint=sb://eventhubs;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;"
+    depends_on: [servicebus, eventhubs]
+    healthcheck:                                 # "up" returns once both emulators answer
+      test: ["CMD-SHELL", "test -f /run/sandbox-ready || python sandbox/ready.py"]
+      interval: 3s
+      timeout: 20s
+      retries: 100

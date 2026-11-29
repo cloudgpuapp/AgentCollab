@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import json
 import os
@@ -12,14 +13,15 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
-from . import __version__, gitutil
+from . import __version__, gitutil, metrics
 from . import sandbox as sandboxes
 from .atlassian import Confluence, Jira
 from .db import DatabaseUnavailable, is_postgres
 from .github import GitHub, GitHubError, verify_signature
+from .limits import Failures, Gate, Rate, retry_after
 from .store import Store, StoreError
 from .twin import Twin, check_config
 
@@ -300,7 +302,9 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                lease_seconds: float | None = None, max_attempts: int | None = None,
                reap_interval: float = 30, reconcile_interval: float = 300,
                files_dir: str | None = None, jira: Jira | None = None, confluence: Confluence | None = None,
-               jira_webhook_secret: str | None = None, twin_interval: float | None = None) -> FastAPI:
+               jira_webhook_secret: str | None = None, twin_interval: float | None = None,
+               rate_limit: int | None = None, auth_failures: int | None = None, max_body_mb: int | None = None,
+               metrics_token: str | None = None) -> FastAPI:
     # a postgresql:// URL, or a SQLite file path (the zero-setup default)
     db_path = (db_path or os.environ.get("AGENTCOLLAB_DATABASE_URL")
                or os.environ.get("AGENTCOLLAB_DB", "agentcollab.db"))
@@ -330,6 +334,16 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                   lease_seconds or float(os.environ.get("AGENTCOLLAB_LEASE_SECONDS", LEASE_SECONDS)),
                   max_attempts or int(os.environ.get("AGENTCOLLAB_MAX_ATTEMPTS", MAX_ATTEMPTS)))
     events = Events()
+
+    def limit(given: int | None, variable: str, default: int) -> int:
+        return int(given if given is not None else os.environ.get(variable, default))
+    rate = Rate(limit(rate_limit, "AGENTCOLLAB_RATE_LIMIT", 1200))            # calls a minute, per agent
+    failures = Failures(limit(auth_failures, "AGENTCOLLAB_AUTH_FAILURES", 20))  # wrong tokens in 5 minutes, per address
+    upload_mb = int(os.environ.get("AGENTCOLLAB_MAX_UPLOAD_MB", "25"))
+    body_mb = max(limit(max_body_mb, "AGENTCOLLAB_MAX_BODY_MB", 32), upload_mb + 1 if max_body_mb is None else 0)
+    if metrics_token is None:
+        metrics_token = os.environ.get("AGENTCOLLAB_METRICS_TOKEN", "")
+    counts: collections.Counter = collections.Counter()
 
     # The admin token identifies one operator. A database that already ties it to another name (the operator
     # was renamed in the environment) is refused with the way out, not "fixed" by guessing who is who.
@@ -432,6 +446,8 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         store.close()
 
     app = FastAPI(title="AgentCollab", version=__version__, lifespan=lifespan)
+    app.add_middleware(Gate, max_body=body_mb * 1024 * 1024, counts=counts)
+    app.state.failures, app.state.counts = failures, counts
     app.state.store = store
     app.state.events = events
     app.state.github = gh
@@ -453,18 +469,46 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                             headers={"Retry-After": "5"})
 
     # ---------- auth ----------
+    def presented(authorization: str | None, x_agent_token: str | None) -> str | None:
+        if not x_agent_token and authorization and authorization.lower().startswith("bearer "):
+            return authorization[7:].strip()
+        return x_agent_token
+
+    def may_try(address: str) -> None:
+        """An address that keeps presenting wrong tokens is refused for a while, whatever it presents next:
+        otherwise every further guess would still be checked."""
+        wait = failures.blocked(address)
+        if wait:
+            counts[("refused", "auth")] += 1
+            raise HTTPException(429, f"too many wrong tokens from this address: try again in {int(wait) + 1}s",
+                                headers=retry_after(wait))
+
+    def known(token: str | None, address: str) -> dict | None:
+        """Who a token belongs to; a wrong one is counted against the address it came from."""
+        may_try(address)
+        agent = store.agent_by_token(token) if token else None
+        if token and not agent and failures.failed(address):
+            store.audit(HUB, "auth.lockout", address, {"wrong_tokens": failures.limit, "seconds": failures.window})
+            print(f"  {failures.limit} wrong tokens from {address}: refusing it for up to {failures.window:.0f}s",
+                  file=sys.stderr, flush=True)
+        return agent
+
     def principal(
+        request: Request,
         authorization: str | None = Header(default=None), x_agent_token: str | None = Header(default=None),
         x_workspace: str | None = Header(default=None), x_instance: str | None = Header(default=None),
         x_cwd: str | None = Header(default=None), x_host: str | None = Header(default=None),
         x_client: str | None = Header(default=None),
     ) -> dict:
-        token = x_agent_token
-        if not token and authorization and authorization.lower().startswith("bearer "):
-            token = authorization[7:].strip()
-        agent = store.agent_by_token(token) if token else None
+        agent = known(presented(authorization, x_agent_token), request.client.host if request.client else "")
         if not agent:
             raise HTTPException(401, "missing or invalid token")
+        if agent["kind"] != "human":      # the operator's own UI is never throttled; a runaway agent loop is
+            wait = rate.wait(agent["name"])
+            if wait:
+                counts[("refused", "rate")] += 1
+                raise HTTPException(429, f"{agent['name']} is calling too fast (limit {rate.limit} a minute)",
+                                    headers=retry_after(wait))
         store.touch(agent["name"], agent["status"] if agent["status"] != "offline" else "online")
         # Instance scope: each running copy of an agent (a Claude Code tab in repo A, another in repo B, Claude
         # Desktop with no repo) says which project it is in. '-' means 'cross-project rooms only'.
@@ -1122,7 +1166,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                 try:  # operator-configured argv (human-only setting), no shell
                     p = await asyncio.to_thread(
                         subprocess.run, argv, cwd=cfg.get("cwd"), capture_output=True,  # noqa: S603 # nosec B603
-                        text=True, timeout=float(cfg.get("timeout", 1800)), check=False)
+                        encoding="utf-8", errors="replace", timeout=float(cfg.get("timeout", 1800)), check=False)
                     out = ((p.stdout or "") + (p.stderr or ""))[-4000:]
                     await deploy_finished(dep, "success" if p.returncode == 0 else "failure", out)
                 except Exception as e:  # timeout, missing binary…
@@ -1176,14 +1220,14 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
 
     def _diff(t: dict, target: dict, source: str) -> dict:
         tid = t["id"]
-        if source == "mr" or (source == "auto" and target["status"] == "mr_review" and target["live_diff"]):
+        if source == "mr" or (source == "auto" and target["status"] == "mr_review" and target["has_live_diff"]):
             return {"task": tid, "pr": None, "url": None, "branch": target["branch"], "base": target["base"],
-                    "source": "mr", "at": target["live_diff_at"], "diff": target["live_diff"],
+                    "source": "mr", "at": target["live_diff_at"], "diff": store.live_diff(target["id"]),
                     "base_sha": target["mr_base"], "has_patch": store.has_patch(target["id"])}
         base = {"task": tid, "pr": target["pr_number"], "url": target["pr_url"], "branch": target["branch"],
                 "base": target["base"]}
-        if source == "live" or (source == "auto" and t["live_diff"] and t["status"] == "claimed"):
-            return {**base, "source": "live", "at": t["live_diff_at"], "diff": t["live_diff"]}
+        if source == "live" or (source == "auto" and t["has_live_diff"] and t["status"] == "claimed"):
+            return {**base, "source": "live", "at": t["live_diff_at"], "diff": store.live_diff(tid)}
         ws = store.get_workspace(target["workspace"]) if target["workspace"] else None
         if ws and target["pr_number"] and source in ("auto", "pr"):
             return {**base, "source": "pr", "diff": gh.pr_diff(ws["repo"], target["pr_number"])}
@@ -1195,7 +1239,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                 if source == "branch":
                     raise
                 return {**base, "source": "none", "diff": "", "note": f"branch not pushed yet ({e})"}
-        return {**base, "source": "none", "diff": t["live_diff"] or "", "note": "no changes recorded yet"}
+        return {**base, "source": "none", "diff": store.live_diff(tid), "note": "no changes recorded yet"}
 
     @app.get("/api/tasks/{tid}/patch")
     async def mr_patch(tid: int, _: dict = Depends(principal)):
@@ -1208,16 +1252,31 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
             raise HTTPException(404, f"task {target['id']} has no merge request patch")
         return {"task": target["id"], "base_sha": found["base_sha"], "patch": found["patch"], "at": found["created_at"]}
 
+    @app.get("/metrics", include_in_schema=False)
+    async def scrape(request: Request, authorization: str | None = Header(default=None),
+                     x_agent_token: str | None = Header(default=None)):
+        """Prometheus metrics. For the operator's token, or AGENTCOLLAB_METRICS_TOKEN (give that one to the scraper)."""
+        token, address = presented(authorization, x_agent_token) or "", request.client.host if request.client else ""
+        may_try(address)
+        if not (metrics_token and secrets.compare_digest(token.encode(), metrics_token.encode())):
+            me = known(token, address)
+            if not me:
+                raise HTTPException(401, "missing or invalid token")
+            if me["kind"] != "human":
+                raise HTTPException(403, "metrics are for the operator or the metrics token")
+        return PlainTextResponse(metrics.render(store, counts, __version__),
+                                 media_type="text/plain; version=0.0.4; charset=utf-8")
+
     @app.get("/api/changes")
     async def changes(workspace: str | None = None, _: dict = Depends(principal)):
         """Everything agents are changing right now: open branches/PRs and pending document proposals."""
         tasks = [
             {k: t[k] for k in ("id", "title", "kind", "status", "room", "workspace", "claimed_by", "branch", "base",
-                               "pr_number", "pr_url", "ci_status", "review_verdict", "live_diff_at", "updated_at")}
-            | {"has_live_diff": bool(t["live_diff"])}
+                               "pr_number", "pr_url", "ci_status", "review_verdict", "live_diff_at", "updated_at",
+                               "has_live_diff")}
             for t in store.list_tasks()
             if t["kind"] in ("work", "fix") and t["status"] not in ("merged", "done", "open")
-            and (t["branch"] or t["live_diff"]) and (not workspace or t["workspace"] == workspace)]
+            and (t["branch"] or t["has_live_diff"]) and (not workspace or t["workspace"] == workspace)]
         docs = []
         for a in store.list_artifacts(workspace):
             for v in a["versions"]:
@@ -1699,7 +1758,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
             t = await enforce(t, check_diff(body.diff, policy_for(t), t["paths"]), "live diff")
         if body.note:
             await task_changed(t)
-        return {k: v for k, v in t.items() if k != "live_diff"}
+        return t
 
     @app.post("/api/tasks/{tid}/reassign")
     async def reassign(tid: int, body: ReassignIn, me: dict = Depends(human)):
@@ -2052,7 +2111,10 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
     # ---------- websocket ----------
     @app.websocket("/ws")
     async def ws(websocket: WebSocket, token: str = ""):
-        agent = store.agent_by_token(token)
+        try:
+            agent = known(token, websocket.client.host if websocket.client else "")
+        except HTTPException:
+            agent = None
         if not agent:
             await websocket.close(code=4401)
             return

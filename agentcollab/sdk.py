@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import socket
+import time
 import uuid
 from typing import Any
 
@@ -49,6 +50,12 @@ class Client:
 
     def _call(self, method: str, path: str, **kw) -> Any:
         r = self.http.request(method, path, **kw)
+        for _ in range(3):   # the hub says this agent is calling too fast: slow down as asked, do not fail the work
+            pause = r.headers.get("retry-after", "") if r.status_code == 429 else ""
+            if not pause.isdigit() or int(pause) > 10:   # a longer wait (wrong tokens from this address) is an error
+                break
+            time.sleep(int(pause))
+            r = self.http.request(method, path, **kw)
         if r.status_code >= 400:
             try:
                 detail = r.json().get("detail", r.text)
@@ -359,7 +366,6 @@ class Client:
         return self._call("GET", f"/api/approvals/{approval_id}", params={"wait": wait})
 
     def wait_for_approval(self, approval_id: int, timeout: float = 600) -> dict:
-        import time
         deadline = time.monotonic() + timeout
         while True:
             left = deadline - time.monotonic()

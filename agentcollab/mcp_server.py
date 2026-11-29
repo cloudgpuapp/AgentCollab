@@ -271,14 +271,16 @@ def build(client: Client | None = None) -> _Server:
     @tool
     def sandbox_starter(name: str = "") -> str:
         """Ready-made sandboxes to put in a repository: app (PostgreSQL, Redis, mock API), azure (Storage, Cosmos
-        DB, Redis), aws, gcp. Without a name: the list. With one: its files, to write into the repo on your task's
-        branch, and the settings a person applies with `agentcollab sandbox <workspace> --init <name>`."""
+        DB, Redis), azure-messaging (Service Bus, Event Hubs), aws, gcp. Without a name: the list. With one: its
+        files, to write into the repo on your task's branch, and the settings a person applies with
+        `agentcollab sandbox <workspace> --init <name>`. azure-messaging runs Microsoft's emulators under their
+        licence terms: never write ACCEPT_EULA into a file yourself, a person sets it where the sandbox starts."""
         known = sandboxes.starters()
         if not name:
             return out({k: v["description"] for k, v in known.items()})
         if name not in known:
             return f"error: no starter {name!r}; choose one of {', '.join(known)}"
-        files = {rel: (sandboxes.STARTERS / name / rel).read_text() for rel in known[name]["files"]}
+        files = {rel: (sandboxes.STARTERS / name / rel).read_text(encoding="utf-8") for rel in known[name]["files"]}
         return out({"description": known[name]["description"], "files": files,
                     "settings": {"test": known[name]["test"], "service": known[name]["service"]}})
 

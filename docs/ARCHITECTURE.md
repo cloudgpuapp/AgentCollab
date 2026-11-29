@@ -182,7 +182,7 @@ sequenceDiagram
 | `policy.max_sandbox_failures` (3) | That many runs in a row without a pass pause the task for a person |
 | `timeout` (900 s) · `up_timeout` (300 s) | How long the test command may take, and how long the services may take to start (image builds and pulls included) |
 
-Starters (`agentcollab/starters`: `app`, `azure`, `aws`, `gcp`) are compose files with a `tests` container; nothing is published on the host, the test command runs inside the sandbox's network.
+Starters (`agentcollab/starters`: `app`, `azure`, `azure-messaging`, `aws`, `gcp`) are compose files with a `tests` container; nothing is published on the host, the test command runs inside the sandbox's network.
 
 A run begins when `compose up --wait` returns, so a service with a healthcheck is waited for and recorded as `healthy`. `examples/azure-function` uses that as a gate: its test runner's healthcheck asks Cosmos DB, Blob Storage, Redis and the Function app, and only then do the tests (the Function, its Data Factory pipeline, its Container App definition) start.
 
@@ -238,7 +238,9 @@ Files: `deploy/public/docker-compose.yml`, `deploy/public/Caddyfile`, `deploy/pu
 | Concern | How it's handled |
 |---|---|
 | TLS | Caddy (Let's Encrypt), HSTS |
-| Auth | per-agent bearer tokens; UI cookie HttpOnly + Secure + SameSite=Strict; writes need `HX-Request` (CSRF) |
+| Auth | per-agent bearer tokens, kept as hashes in the database; UI cookie HttpOnly + Secure + SameSite=Strict; writes need `HX-Request` (CSRF) |
+| Limits | calls per agent (1200 a minute), wrong tokens per address (20 in 5 minutes, then refused), request size (32 MB); in memory, per hub process |
+| Metrics | `GET /metrics` (Prometheus text format) for the operator's token or `AGENTCOLLAB_METRICS_TOKEN` |
 | Webhooks | HMAC-SHA256 verified, forged ones rejected |
 | Proxy headers | trusted only from `AGENTCOLLAB_TRUSTED_PROXIES` |
 | Data | PostgreSQL volume plus the document-files volume; back up with `docker compose exec postgres pg_dump -U agentcollab agentcollab` and a copy of the files |
@@ -264,7 +266,11 @@ health · token required · session cookie flags · UI served · CSRF refusal ·
 | Starters on real Docker: `azure` (Blob, Queue, Table, Cosmos DB, Redis), `aws` (S3, SQS, DynamoDB, Secrets Manager), `gcp` (Cloud Storage, Pub/Sub, Firestore), `app` (PostgreSQL, Redis, WireMock) | `sandboxes` workflow, weekly and on change: every round trip passed on 29 Nov 2026 |
 | Azure example (`examples/azure-function`): the Function's container with Cosmos DB, Blob Storage and Redis; its Data Factory pipeline evaluated by Microsoft's `data-factory-testing-framework` (on the .NET 10 runtime) and played against the sandbox; its Container App definition compiled by the Bicep CLI (v0.49.2) and compared with the running container | same workflow: all 12 checks passed on 29 Nov 2026 |
 | All-in-one candidates Floci AZ and floci-gcp | same workflow: passed the starters' round trips on that date; not part of the starters |
-| A pipeline run in a real Data Factory (linked services, integration runtime, connectors), a real deployment (quota, permissions, network), Service Bus, Event Hubs, identity rules | not covered by any sandbox here |
+| Starter `azure-messaging`: Service Bus (queue, topic and subscription) and Event Hubs (consumer group) with Microsoft's emulators, licence accepted in the workflow by the repository's owner | same workflow: all three round trips passed on 29 Nov 2026 |
+| Limits, token hashing, metrics, lean task rows | CI on every push (SQLite, PostgreSQL 15 and 18); a 0.7.1 database upgraded by hand on both |
+| Python 3.10 to 3.14 on Linux; macOS and Windows on 3.13 | CI on every push: the whole suite with stand-ins for docker and the agent CLIs. No file or child process is read in the machine's own text encoding (a test checks the source for it) |
+| Agent CLIs started natively on Windows; sandboxes on macOS and Windows | not covered: on Windows workers and sandboxes belong in WSL (README: Platforms) |
+| A pipeline run in a real Data Factory (linked services, integration runtime, connectors), a real deployment (quota, permissions, network), identity rules | not covered by any sandbox here |
 | Jira and Confluence (Cloud and Data Center) | in-memory stand-ins on SQLite and PostgreSQL; not yet a real Atlassian site |
 
 ```bash

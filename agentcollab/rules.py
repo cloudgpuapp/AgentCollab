@@ -39,7 +39,7 @@ INSTALL = {
 def _fetch_ponytail(transport: httpx.BaseTransport | None = None) -> tuple[str, str]:
     try:
         if CACHE.exists() and time.time() - CACHE.stat().st_mtime < CACHE_TTL:
-            return CACHE.read_text(), "cache"
+            return CACHE.read_text(encoding="utf-8"), "cache"
     except OSError:
         pass
     try:
@@ -50,7 +50,7 @@ def _fetch_ponytail(transport: httpx.BaseTransport | None = None) -> tuple[str, 
         if text:
             try:
                 CACHE.parent.mkdir(parents=True, exist_ok=True)
-                CACHE.write_text(text)
+                CACHE.write_text(text, encoding="utf-8")
             except OSError:
                 pass
             return text, "github"
@@ -58,7 +58,7 @@ def _fetch_ponytail(transport: httpx.BaseTransport | None = None) -> tuple[str, 
         pass
     try:
         if CACHE.exists():  # stale cache beats the fallback
-            return CACHE.read_text(), "stale-cache"
+            return CACHE.read_text(encoding="utf-8"), "stale-cache"
     except OSError:
         pass
     return PONYTAIL_FALLBACK, "fallback"

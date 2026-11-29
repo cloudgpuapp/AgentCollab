@@ -11,6 +11,7 @@ agentcollab sandbox <workspace> --init azure --repo . --required on --verify on 
 |---|---|
 | `app` | PostgreSQL, Redis, a mocked external HTTP API (WireMock) |
 | `azure` | Blob, Queue and Table Storage (Azurite), Cosmos DB (Microsoft's emulator), Azure Cache for Redis |
+| `azure-messaging` | Service Bus and Event Hubs (Microsoft's emulators). Needs `ACCEPT_EULA=Y` in the environment it is started from: the licence terms are listed at the top of its compose file, and accepting them is yours to do |
 | `aws` | S3, SQS, DynamoDB, Secrets Manager (MiniStack) |
 | `gcp` | Pub/Sub and Firestore (Google's emulators), Cloud Storage (fake-gcs-server) |
 

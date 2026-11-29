@@ -39,7 +39,7 @@ class ClaudeReasoning:
         cfg = {"servers": {"agentcollab": {"command": sys.executable, "args": ["-m", "agentcollab.mcp_server"],
                                            "env": ["AGENTCOLLAB_URL", "AGENTCOLLAB_TOKEN"], "tools": CR_TOOLS}}}
         p = tmp / "mcp.json"
-        p.write_text(json.dumps(cfg))
+        p.write_text(json.dumps(cfg), encoding="utf-8")
         return str(p)
 
     def run(self, prompt: str, cwd: str | None, env: dict, timeout: float,
@@ -60,10 +60,12 @@ class ClaudeReasoning:
             try:
                 # argv is fixed by this adapter; the prompt is one argument; stdin is not a terminal, so the
                 # harness denies any tool approval it would ask for (AgentCollab handles human approvals)
-                p = subprocess.run(argv, cwd=str(self.home), env=run_env, capture_output=True, text=True,  # noqa: S603 # nosec B603
-                                   timeout=timeout, check=False, stdin=subprocess.DEVNULL)
+                p = subprocess.run(argv, cwd=str(self.home), env=run_env, capture_output=True, encoding="utf-8",  # noqa: S603 # nosec B603
+                                   errors="replace", timeout=timeout, check=False, stdin=subprocess.DEVNULL)
             except subprocess.TimeoutExpired:
                 return 124, f"claudeReasoning timed out after {timeout:.0f}s", self._usage(trace)
+            except OSError as e:   # the interpreter or the harness is not there, or cannot be started
+                return 126, f"claudeReasoning could not be started: {e.strerror or e}", self._usage(trace)
             text = self._text(result, p)
             return p.returncode, text, self._usage(trace)
 
@@ -71,7 +73,7 @@ class ClaudeReasoning:
     def _text(result: Path, p: subprocess.CompletedProcess) -> str:
         status = CR_STATUS.get(p.returncode, f"exit {p.returncode}")
         if result.exists():
-            r = json.loads(result.read_text())
+            r = json.loads(result.read_text(encoding="utf-8"))
             checks = "\n".join(f"- {c['name']}: exit={c['exit']} ({c['seconds']}s)" for c in r.get("checks", []))
             head = f"claudeReasoning {r.get('status', status).upper()} (run {r.get('run')}, effort {r.get('effort')})"
             parts = [head, r.get("answer", "")]
@@ -86,7 +88,7 @@ class ClaudeReasoning:
     def _usage(trace: Path) -> dict:
         tin = tout = 0
         if trace.exists():
-            for line in trace.read_text().splitlines():
+            for line in trace.read_text(encoding="utf-8", errors="replace").splitlines():
                 try:
                     ev = json.loads(line)
                 except json.JSONDecodeError:

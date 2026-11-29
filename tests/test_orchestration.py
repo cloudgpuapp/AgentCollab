@@ -4,6 +4,7 @@ import base64
 import io
 import time
 import zipfile
+from pathlib import Path
 
 import httpx
 import pytest
@@ -270,3 +271,27 @@ def test_ponytail_rules_default_and_fallback(monkeypatch, tmp_path):
     r = rules.get_rules(transport=down)
     assert r["source"] == "fallback" and "reuse existing code" in r["text"]
     assert rules.get_rules("none")["text"] == ""
+
+
+def test_an_agent_cannot_accept_a_licence_for_you():
+    """Emulator images ask for ACCEPT_EULA=Y. Written into the repository by an agent, that is the agent agreeing
+    to licence terms in a person's name: a blocking finding, like a secret."""
+    from agentcollab.policy import DEFAULT_POLICY, check_diff
+
+    def rules(added: str) -> list[tuple[str, str]]:
+        diff = f"diff --git a/compose.sandbox.yml b/compose.sandbox.yml\n+{added}\n"
+        return [(v["rule"], v["severity"]) for v in check_diff(diff, DEFAULT_POLICY)]
+    for accepted in ('      ACCEPT_EULA: "Y"', "ACCEPT_EULA=Y", "  ACCEPT_EULA: y", "accept_eula: 'yes'",
+                     '"ACCEPT_EULA": "Y",', "ENV ACCEPT_EULA=1", "ACCEPT_EULA: true", "      - ACCEPT_EULA=Y",
+                     "docker run -e ACCEPT_EULA=Y mcr.microsoft.com/mssql/server", "export ACCEPT_EULA=Y",
+                     '    environment: {ACCEPT_EULA: "Y", SQL_SERVER: db}', "  - {starter: bus, accept_eula: \"Y\"}"):
+        assert rules(accepted) == [("licence_accepted", "block")], accepted
+    for left_to_a_person in ('      ACCEPT_EULA: "${ACCEPT_EULA:?set ACCEPT_EULA=Y once you have read the terms}"',
+                             "ACCEPT_EULA: ${ACCEPT_EULA}", 'ACCEPT_EULA: "N"', "# set ACCEPT_EULA in your shell",
+                             "ACCEPT_EULA: *accepted", "Set ACCEPT_EULA=Y in your shell after reading the terms.",
+                             "# ACCEPT_EULA=Y is the operator's to set"):
+        assert rules(left_to_a_person) == [], left_to_a_person
+    shipped = (Path(__file__).parents[1] / "agentcollab/starters/azure-messaging/compose.sandbox.yml").read_text()
+    header = "diff --git a/compose.sandbox.yml b/compose.sandbox.yml\n"
+    as_diff = header + "".join(f"+{line}\n" for line in shipped.splitlines())
+    assert check_diff(as_diff, DEFAULT_POLICY) == []          # the starter itself passes the hub's own rules

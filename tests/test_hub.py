@@ -159,3 +159,31 @@ def test_websocket_events(hub, admin):
                 assert ev["data"]["text"] == "hello"
                 break
         assert "message" in seen
+
+
+def test_tasks_travel_without_their_diff(admin, agent):
+    """One agent's uncommitted changes (up to 300 KB) used to ride along in every task list, event and tool answer."""
+    import asyncio
+    import json
+
+    from agentcollab.mcp_server import build
+    dev = agent("qwen", "qwen-code", ["code"])
+    t = admin.create_task("general", "big change")
+    quiet = admin.create_task("general", "untouched")
+    dev.claim(task_id=t["id"])
+    big = "diff --git a/a.py b/a.py\n" + "+x = 1\n" * 40000
+    after = dev.heartbeat(t["id"], diff=big)
+    assert "live_diff" not in after and after["has_live_diff"] is True
+    listed = {row["id"]: row for row in admin.tasks()}
+    assert all("live_diff" not in row for row in listed.values())
+    assert (listed[t["id"]]["has_live_diff"], listed[quiet["id"]]["has_live_diff"]) == (True, False)
+    assert len(json.dumps(admin.tasks())) < 6000 and len(json.dumps(admin.task(t["id"]))) < 3000
+    assert admin.diff(t["id"], source="live")["diff"] == big          # one call away for whoever wants to read it
+    assert admin.diff(quiet["id"])["diff"] == ""
+    assert [c["has_live_diff"] for c in admin.changes()["tasks"]] == [True]
+
+    async def tool():
+        res = await build(dev).call_tool("list_tasks", {})
+        res = res[0] if isinstance(res, tuple) else res
+        return getattr(res, "content", res)[0].text
+    assert len(asyncio.run(tool())) < 6000                            # what an agent's model is handed

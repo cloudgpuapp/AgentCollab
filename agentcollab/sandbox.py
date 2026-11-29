@@ -33,7 +33,7 @@ from .store import StoreError
 
 COMPOSE_FILES = ("compose.sandbox.yml", "compose.sandbox.yaml", "docker-compose.sandbox.yml",
                  "sandbox/compose.yml", "sandbox/docker-compose.yml")
-STARTERS = Path(__file__).parent / "starters"   # ready-made sandboxes: app, azure, aws, gcp
+STARTERS = Path(__file__).parent / "starters"   # ready-made sandboxes: app, azure, azure-messaging, aws, gcp
 RISKY_CAPS = {"ALL", "SYS_ADMIN", "SYS_MODULE", "SYS_PTRACE", "SYS_RAWIO", "NET_ADMIN", "DAC_READ_SEARCH"}
 LOCAL = ("127.0.0.1", "::1", "localhost")
 
@@ -77,7 +77,7 @@ def starters() -> dict[str, dict]:
     """The ready-made sandboxes shipped with AgentCollab: {name: {description, test, service, files}}."""
     out = {}
     for folder in sorted(p for p in STARTERS.iterdir() if (p / "starter.json").is_file()):
-        meta = json.loads((folder / "starter.json").read_text())
+        meta = json.loads((folder / "starter.json").read_text(encoding="utf-8"))
         meta["files"] = sorted(f.relative_to(folder).as_posix() for f in folder.rglob("*")
                                if f.is_file() and f.name != "starter.json" and "__pycache__" not in f.parts)
         out[folder.name] = meta
@@ -169,10 +169,14 @@ class Sandbox:
     def _compose(self, *args: str, timeout: float = 120) -> subprocess.CompletedProcess:
         cmd = [self.docker, "compose", "-p", self.project, "-f", self.compose, *args]
         try:
-            return subprocess.run(cmd, cwd=self.worktree, capture_output=True, text=True,  # noqa: S603 # nosec B603
-                                  timeout=timeout, check=False)
+            # what Docker and the tests print is for reading: a byte that is not UTF-8 shows as U+FFFD
+            return subprocess.run(cmd, cwd=self.worktree, capture_output=True, encoding="utf-8",  # noqa: S603 # nosec B603
+                                  errors="replace", timeout=timeout, check=False)
         except FileNotFoundError as exc:
             raise SandboxError(f"Docker is not available on this machine ({self.docker} not found)") from exc
+        except OSError as exc:   # there, but not something this machine can run (no permission, wrong format)
+            why = exc.strerror or str(exc)
+            raise SandboxError(f"Docker is not available on this machine ({self.docker}: {why})") from exc
         except subprocess.TimeoutExpired as exc:
             raise SandboxError(f"`docker compose {' '.join(args[:2])}` did not finish in {int(timeout)}s") from exc
 
@@ -183,6 +187,10 @@ class Sandbox:
             why = (p.stderr or p.stdout).strip()[-800:]
             if "is not a docker command" in why:
                 raise SandboxError("this Docker has no `compose` command (Docker Compose v2 is needed)")
+            if "required variable " in why:   # ${NAME:?why} in the file, e.g. a licence only the operator can accept
+                need = why.split("required variable ", 1)[1].strip()
+                raise SandboxError(f"{self.compose} needs a variable in the environment the sandbox is started "
+                                   f"from: {need}")
             raise SandboxError(f"{self.compose} is not a valid compose file: {why}")
         try:
             return problems(json.loads(p.stdout), self.worktree)
@@ -247,8 +255,8 @@ class Sandbox:
             return p.returncode, ((p.stdout or "") + (p.stderr or ""))[-12000:], shown
         try:
             # the command comes from the project's settings (set by a person), never from model output
-            p = subprocess.run(argv, cwd=self.worktree, capture_output=True, text=True,  # noqa: S603 # nosec B603
-                               timeout=timeout, check=False, env={**os.environ, **self.env()})
+            p = subprocess.run(argv, cwd=self.worktree, capture_output=True, encoding="utf-8",  # noqa: S603 # nosec B603
+                               errors="replace", timeout=timeout, check=False, env={**os.environ, **self.env()})
         except FileNotFoundError:
             return 127, f"{argv[0]}: command not found on this machine", shlex.join(argv)
         except subprocess.TimeoutExpired:

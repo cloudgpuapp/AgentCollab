@@ -6,6 +6,7 @@ Stored in PostgreSQL or SQLite (see db.py). The SQL here is the portable subset 
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import secrets
@@ -13,7 +14,7 @@ import threading
 import time
 from typing import Any
 
-from .db import add_missing_columns, connect
+from .db import add_missing_columns, connect, schema_columns
 
 # runtime -> (vendor, surface). Desktop and terminal versions of one tool are separate agents.
 RUNTIMES: dict[str, tuple[str, str]] = {
@@ -54,7 +55,7 @@ create table if not exists agents(
     capabilities text not null default '[]',
     workspaces text not null default '[]',        -- allow-list; empty = may work in any workspace
     roles text not null default '[]',             -- architect, backend, frontend, devops, secops, qa…
-    token text unique not null,
+    token text unique not null,                   -- its hash (sha256:…), never the token itself
     status text not null default 'offline',
     last_seen real,
     created_at real not null
@@ -297,6 +298,11 @@ create table if not exists audit(
 );
 """
 
+# Task rows travel in every listing, event and tool result, so a task's diff (up to 300 KB) stays behind:
+# has_live_diff says there is one, Store.live_diff() fetches it. Column names come from the schema above.
+_TASK_COLUMNS = ", ".join(c for c in schema_columns(SCHEMA)["tasks"] if c != "live_diff")
+_TASKS = "select " + _TASK_COLUMNS + ", (live_diff <> '') as has_live_diff from tasks"  # noqa: S608 # nosec B608
+
 MENTION_RE = re.compile(r"@([A-Za-z0-9_.\-]+)")
 NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$")
@@ -310,6 +316,12 @@ class StoreError(Exception):
 
 def _now() -> float:
     return time.time()
+
+
+def _kept(token: str) -> str:
+    """What the database keeps of a token: enough to recognise it when it is presented, of no use to someone
+    who reads the table. Tokens are long random strings, so a plain hash is enough (nothing to guess)."""
+    return "sha256:" + hashlib.sha256(token.encode()).hexdigest()
 
 
 def _row(r: dict | None) -> dict[str, Any] | None:
@@ -329,7 +341,7 @@ def _row(r: dict | None) -> dict[str, Any] | None:
             d[k] = json.loads(d[k])
     if isinstance(d.get("services"), str):
         d["services"] = json.loads(d["services"])
-    for k in ("ci_required", "review_required", "pre_push_review"):
+    for k in ("ci_required", "review_required", "pre_push_review", "has_live_diff"):
         if k in d:
             d[k] = bool(d[k])
     d.pop("token", None)
@@ -357,6 +369,15 @@ class Store:
         self.db = connect(path)
         self.db.init_schema(SCHEMA)
         self.migrated = add_missing_columns(self.db, SCHEMA)  # a database from an older version gains new columns
+        self.hashed = self._hash_stored_tokens()
+
+    def _hash_stored_tokens(self) -> int:
+        """Before 0.8 the table held tokens as they were issued. Replace each by its hash, once; the tokens
+        people and agents hold keep working."""
+        rows = self._q("select name, token from agents where substr(token, 1, 7) <> 'sha256:'")
+        for r in rows:
+            self._x("update agents set token=? where name=?", (_kept(r["token"]), r["name"]))
+        return len(rows)
 
     def close(self) -> None:
         self.db.close()
@@ -414,7 +435,8 @@ class Store:
                 "insert into agents(name, kind, runtime, vendor, surface, capabilities, workspaces, roles, token,"
                 " created_at) values(?,?,?,?,?,?,?,?,?,?)",
                 (name, kind, runtime, vendor, surface, json.dumps(sorted(set(capabilities or []))),
-                 json.dumps(sorted(set(workspaces or []))), json.dumps(sorted(set(roles or []))), token, _now()),
+                 json.dumps(sorted(set(workspaces or []))), json.dumps(sorted(set(roles or []))), _kept(token),
+                 _now()),
             )
         except self.db.integrity_error as exc:
             raise StoreError(f"agent {name!r} already exists", 409) from exc
@@ -447,11 +469,11 @@ class Store:
         if not self.get_agent(name):
             raise StoreError(f"no agent {name!r}", 404)
         token = "ac_" + secrets.token_urlsafe(24)
-        self._x("update agents set token=? where name=?", (token, name))
+        self._x("update agents set token=? where name=?", (_kept(token), name))
         return token
 
     def agent_by_token(self, token: str) -> dict | None:
-        r = self._q("select * from agents where token=?", (token,))
+        r = self._q("select * from agents where token=?", (_kept(token),))
         return _row(r[0]) if r else None
 
     def get_agent(self, name: str) -> dict | None:
@@ -675,11 +697,16 @@ class Store:
         return self.get_task(tid)
 
     def get_task(self, tid: int) -> dict | None:
-        r = self._q("select * from tasks where id=?", (tid,))
+        r = self._q(_TASKS + " where id=?", (tid,))
         return _row(r[0]) if r else None
 
+    def live_diff(self, tid: int) -> str:
+        """A task's diff as last recorded: the worker's uncommitted changes, or its internal merge request."""
+        r = self._q("select live_diff from tasks where id=?", (tid,))
+        return r[0]["live_diff"] if r else ""
+
     def set_human_token(self, name: str, token: str) -> None:
-        self._x("update agents set token=?, kind='human' where name=?", (token, name))
+        self._x("update agents set token=?, kind='human' where name=?", (_kept(token), name))
 
     def version_for_approval(self, approval_id: int) -> dict | None:
         r = self._q("select artifact_id, version from artifact_versions where approval_id=?", (approval_id,))
@@ -717,7 +744,7 @@ class Store:
         ws = self.workspace_by_repo(repo)
         if not ws:
             return None
-        r = self._q("select * from tasks where workspace=? and branch=? and kind='work' order by id desc limit 1",
+        r = self._q(_TASKS + " where workspace=? and branch=? and kind='work' order by id desc limit 1",
                     (ws["name"], branch))
         return _row(r[0]) if r else None
 
@@ -725,13 +752,13 @@ class Store:
         ws = self.workspace_by_repo(repo)
         if not ws:
             return None
-        r = self._q("select * from tasks where workspace=? and pr_number=? and kind='work' order by id desc limit 1",
+        r = self._q(_TASKS + " where workspace=? and pr_number=? and kind='work' order by id desc limit 1",
                     (ws["name"], number))
         return _row(r[0]) if r else None
 
     def list_tasks(self, room: str | None = None, status: str | None = None, assignee: str | None = None,
                    parent_id: int | None = None) -> list[dict]:
-        sql, args = "select * from tasks where 1=1", []
+        sql, args = _TASKS + " where 1=1", []
         if room:
             sql += " and room=?"
             args.append(room)
@@ -791,7 +818,7 @@ class Store:
                     raise StoreError(f"task {task_id} {why}", 403)
                 candidates = [t]
             else:
-                sql = "select * from tasks where status='open' and assignee in (?, 'any')"
+                sql = _TASKS + " where status='open' and assignee in (?, 'any')"
                 args: list[Any] = [agent_name]
                 if room:
                     sql += " and room=?"
@@ -876,7 +903,7 @@ class Store:
     def expire_leases(self) -> list[dict]:
         """Tasks whose holder crashed or got stuck: back to open (branch and notes kept), or blocked after
         max attempts. Returns the changed tasks."""
-        rows = self._q("select * from tasks where status='claimed' and lease_expires is not null"
+        rows = self._q(_TASKS + " where status='claimed' and lease_expires is not null"
                        " and lease_expires < ?", (_now(),))
         out = []
         for r in rows:
@@ -1274,6 +1301,16 @@ class Store:
 
     def has_patch(self, task_id: int) -> bool:
         return bool(self._q("select task_id from patches where task_id=?", (task_id,)))
+
+    def counts(self) -> dict:
+        """The numbers /metrics reports: tasks and agents by status, approvals waiting, sandbox runs by outcome."""
+        def by(sql: str) -> dict:
+            return {tuple(v for k, v in r.items() if k != "n"): r["n"] for r in self._q(sql)}
+        return {"tasks": {k[0]: n for k, n in by("select status, count(*) as n from tasks group by status").items()},
+                "agents": {k[0]: n for k, n in by("select status, count(*) as n from agents group by status").items()},
+                "approvals_pending": self._q("select count(*) as n from approvals where status='pending'")[0]["n"],
+                "sandbox_runs": by("select purpose, status, count(*) as n from sandbox_runs group by purpose, status"),
+                "sessions": len(self.list_sessions())}
 
     def recovery_report(self) -> dict:
         now = _now()
