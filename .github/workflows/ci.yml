@@ -14,7 +14,7 @@ jobs:
       SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
     strategy:
       matrix:
-        python: ["3.11", "3.13"]
+        python: ["3.10", "3.11", "3.13"]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,8 +29,8 @@ jobs:
         run: pylint agentcollab --fail-under=9.5
       - name: bandit (security)
         run: bandit -c pyproject.toml -r agentcollab -ll
-      - name: pip-audit (vulnerable dependencies)
-        run: pip-audit --skip-editable
+      - name: pip-audit (declared dependencies only)
+        run: pip-audit .
       - name: tests + coverage
         run: pytest -q --cov=agentcollab --cov-report=xml --cov-fail-under=75
       - name: SonarQube scan
