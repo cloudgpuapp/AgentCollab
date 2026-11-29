@@ -1,0 +1,19 @@
+# Candidate: Floci AZ (one container, many Azure services) under the same checks as the azure starter.
+services:
+  cloud:
+    image: floci/floci-az:latest
+    environment: {FLOCI_AZ_HOSTNAME: cloud}
+  cache:
+    image: redis:7-alpine
+  tests:
+    image: python:3.12-slim
+    working_dir: /work
+    volumes: [".:/work:ro"]
+    command: sleep infinity
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      AZURE_STORAGE_CONNECTION_STRING: "DefaultEndpointsProtocol=http;AccountName=sandbox;AccountKey=c2FuZGJveA==;BlobEndpoint=http://cloud:4577/sandbox;QueueEndpoint=http://cloud:4577/sandbox-queue;TableEndpoint=http://cloud:4577/sandbox-table;"
+      COSMOS_ENDPOINT: http://cloud:4577/sandbox-cosmos
+      COSMOS_KEY: c2FuZGJveA==
+      REDIS_URL: redis://cache:6379/0
+    depends_on: [cloud, cache]

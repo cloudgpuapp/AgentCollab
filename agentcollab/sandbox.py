@@ -28,10 +28,12 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import gitutil
 from .store import StoreError
 
 COMPOSE_FILES = ("compose.sandbox.yml", "compose.sandbox.yaml", "docker-compose.sandbox.yml",
                  "sandbox/compose.yml", "sandbox/docker-compose.yml")
+STARTERS = Path(__file__).parent / "starters"   # ready-made sandboxes: app, azure, aws, gcp
 RISKY_CAPS = {"ALL", "SYS_ADMIN", "SYS_MODULE", "SYS_PTRACE", "SYS_RAWIO", "NET_ADMIN", "DAC_READ_SEARCH"}
 LOCAL = ("127.0.0.1", "::1", "localhost")
 
@@ -61,7 +63,8 @@ def check_config(cfg: dict) -> dict:
         raise StoreError("sandbox.service must be the name of a service in the compose file")
     if service:
         out["service"] = service
-    out["required"] = bool(cfg.get("required", False))
+    out["required"] = bool(cfg.get("required", False))   # the author's worker must record a passing run
+    out["verify"] = bool(cfg.get("verify", False))       # the reviewing agent must run the change itself, too
     for key, default, low, high in (("timeout", 900, 10, 7200), ("up_timeout", 300, 10, 3600)):
         try:
             out[key] = min(high, max(low, int(cfg.get(key, default))))
@@ -70,9 +73,41 @@ def check_config(cfg: dict) -> dict:
     return out
 
 
-def project_name(workspace: str, task_id: int) -> str:
-    """Compose project for one task: its own containers, network and volumes."""
-    return ("ac-" + re.sub(r"[^a-z0-9]+", "-", workspace.lower()).strip("-"))[:40] + f"-t{task_id}"
+def starters() -> dict[str, dict]:
+    """The ready-made sandboxes shipped with AgentCollab: {name: {description, test, service, files}}."""
+    out = {}
+    for folder in sorted(p for p in STARTERS.iterdir() if (p / "starter.json").is_file()):
+        meta = json.loads((folder / "starter.json").read_text())
+        meta["files"] = sorted(f.relative_to(folder).as_posix() for f in folder.rglob("*")
+                               if f.is_file() and f.name != "starter.json" and "__pycache__" not in f.parts)
+        out[folder.name] = meta
+    return out
+
+
+def init_starter(name: str, repo: str, force: bool = False) -> dict:
+    """Copy a starter into a checkout. Files that already exist are kept unless `force`. Returns what was written
+    and kept, and the sandbox settings that go with the starter."""
+    known = starters()
+    if name not in known:
+        raise StoreError(f"no sandbox starter {name!r}: choose one of {', '.join(known)}")
+    written, kept = [], []
+    for rel in known[name]["files"]:
+        target = Path(repo) / rel
+        if target.exists() and not force:
+            kept.append(rel)
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((STARTERS / name / rel).read_bytes())
+        written.append(rel)
+    return {"written": written, "kept": kept,
+            "settings": {"test": known[name]["test"], "service": known[name]["service"]}}
+
+
+def project_name(workspace: str, task_id: int, tag: str = "") -> str:
+    """Compose project for one task: its own containers, network and volumes. `tag` keeps a second run of the
+    same task (the reviewer's) apart from the author's, even on one machine."""
+    return (("ac-" + re.sub(r"[^a-z0-9]+", "-", workspace.lower()).strip("-"))[:40] + f"-t{task_id}"
+            + (f"-{tag}" if tag else ""))
 
 
 def find_compose(worktree: str, cfg: dict) -> str | None:
@@ -245,16 +280,43 @@ class Sandbox:
                 "duration": round(time.monotonic() - (started_at or t0), 1)}
 
 
-def open_sandbox(worktree: str, cfg: dict, workspace: str, task_id: int) -> Sandbox | None:
+def open_sandbox(worktree: str, cfg: dict, workspace: str, task_id: int, tag: str = "") -> Sandbox | None:
     """The sandbox for a task, or None when the checkout has no sandbox compose file."""
     compose = find_compose(worktree, cfg)
-    return Sandbox(worktree, compose, project_name(workspace, task_id), cfg) if compose else None
+    return Sandbox(worktree, compose, project_name(workspace, task_id, tag), cfg) if compose else None
 
 
-def run_once(worktree: str, cfg: dict, workspace: str, task_id: int) -> dict:
+def verify_change(repo: str, change: dict, cfg: dict, workspace: str, task_id: int) -> dict:
+    """Run somebody else's change in a fresh sandbox, from a throwaway worktree of `repo`: the pull request's
+    head as pushed, or (internal merge request, nothing pushed yet) its diff applied to the commit it started
+    from. `change` is what the hub's diff endpoint returns. Always returns a record for the hub."""
+    def error(why: str) -> dict:
+        return {"status": "error", "command": "", "services": [], "logs": "", "duration": 0, "output": why,
+                "commit_sha": None}
+    wt, sha = None, None
+    try:
+        if change.get("source") == "mr":
+            if not change.get("base_sha"):
+                return error("the merge request does not say which commit it starts from")
+            wt = gitutil.checkout_detached(repo, change["base_sha"], f"verify-t{task_id}")
+            gitutil.apply_diff(wt, change.get("diff") or "")
+        elif change.get("branch") and change.get("source") in ("pr", "branch"):
+            wt = gitutil.checkout_detached(repo, f"origin/{change['branch']}", f"verify-t{task_id}")
+            sha = gitutil.git("rev-parse", "HEAD", cwd=wt)
+        else:
+            return error("there is no pushed branch or merge request to check out yet")
+        return {**run_once(wt, cfg, workspace, task_id, tag="review"), "commit_sha": sha}
+    except (RuntimeError, OSError) as exc:
+        return error(f"could not get the change into a worktree: {exc}")
+    finally:
+        if wt:
+            gitutil.remove_worktree(repo, wt)
+
+
+def run_once(worktree: str, cfg: dict, workspace: str, task_id: int, tag: str = "") -> dict:
     """Start, test, collect, remove: one complete sandbox run. Always returns a record for the hub."""
     t0 = time.monotonic()
-    box = open_sandbox(worktree, cfg, workspace, task_id)
+    box = open_sandbox(worktree, cfg, workspace, task_id, tag)
     if box is None:
         want = cfg.get("compose") or COMPOSE_FILES[0]
         return {"status": "error", "command": "", "services": [], "logs": "", "duration": 0,

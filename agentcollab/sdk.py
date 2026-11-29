@@ -138,9 +138,10 @@ class Client:
     def merge(self, task_id: int, method: str | None = None) -> dict:
         return self._call("POST", f"/api/tasks/{task_id}/merge", json={"method": method})
 
-    def mr(self, task_id: int, diff: str, summary: str = "") -> dict:
+    def mr(self, task_id: int, diff: str, summary: str = "", base_sha: str | None = None) -> dict:
         """Internal merge request: another agent reviews the unpushed diff before it goes to GitHub."""
-        return self._call("POST", f"/api/tasks/{task_id}/mr", json={"diff": diff, "summary": summary})
+        return self._call("POST", f"/api/tasks/{task_id}/mr", json={"diff": diff, "summary": summary,
+                                                                    "base_sha": base_sha})
 
     def sync(self, task_id: int) -> dict:
         return self._call("POST", f"/api/tasks/{task_id}/sync")

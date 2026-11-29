@@ -46,10 +46,12 @@ ROLES: dict[str, dict] = {
     "devops": {
         "title": "DevOps engineer", "tier": "standard", "capabilities": ["code", "infra"],
         "paths": ["infra/**", "deploy/**", ".github/workflows/**", "Dockerfile*", "docker-compose*", "k8s/**",
-                  "helm/**"],
+                  "helm/**", "compose*.yml", "sandbox/**"],
         "prompt": "You are a DevOps engineer. Write infrastructure as code (Terraform/Bicep/Helm), CI/CD with "
                   "preview, staging and production environments, health checks, autoscaling and rollbacks. Use "
-                  "pinned versions, least privilege, and secrets from the vault, never from files.",
+                  "pinned versions, least privilege, and secrets from the vault, never from files. Keep the "
+                  "project's sandbox (compose.sandbox.yml: every service the app talks to, simulated for each "
+                  "task) in step with the architecture; sandbox_starter has ready-made ones for Azure, AWS and GCP.",
         "done": "terraform plan/validate clean; Checkov clean; pipelines green; rollback documented.",
     },
     "secops": {
@@ -92,10 +94,10 @@ ROLES: dict[str, dict] = {
     },
     "qa": {
         "title": "QA automation engineer", "tier": "standard", "capabilities": ["code", "test"],
-        "paths": ["tests/**", "e2e/**", "qa/**"],
+        "paths": ["tests/**", "e2e/**", "qa/**", "sandbox/**"],
         "prompt": "You are a QA automation engineer. Turn acceptance criteria into a traceable test plan and "
                   "automate it: API contract tests, Playwright (web) or Maestro/Detox (mobile) e2e, and regression "
-                  "suites in CI. "
+                  "suites in CI. Integration tests run against the project's sandbox, never a real cloud account. "
                   "Every requirement maps to at least one test.",
         "done": "Every requirement has a passing test; flaky tests quarantined with an issue.",
     },

@@ -268,6 +268,35 @@ def build(client: Client | None = None) -> _Server:
                 f"{rec['output'][-3000:]}" + (f"\n\nservice logs:\n{rec['logs'][-2000:]}" if rec["logs"] else ""))
 
     @tool
+    def sandbox_starter(name: str = "") -> str:
+        """Ready-made sandboxes to put in a repository: app (PostgreSQL, Redis, mock API), azure (Storage, Cosmos
+        DB, Redis), aws, gcp. Without a name: the list. With one: its files, to write into the repo on your task's
+        branch, and the settings a person applies with `agentcollab sandbox <workspace> --init <name>`."""
+        known = sandboxes.starters()
+        if not name:
+            return out({k: v["description"] for k, v in known.items()})
+        if name not in known:
+            return f"error: no starter {name!r}; choose one of {', '.join(known)}"
+        files = {rel: (sandboxes.STARTERS / name / rel).read_text() for rel in known[name]["files"]}
+        return out({"description": known[name]["description"], "files": files,
+                    "settings": {"test": known[name]["test"], "service": known[name]["service"]}})
+
+    @tool
+    def sandbox_verify(review_task_id: int, path: str = "") -> str:
+        """Reviewers: run the change you are reviewing in your own fresh sandbox and record the outcome. It checks
+        out the pull request (or applies the internal merge request's diff) in a throwaway worktree of the repo at
+        `path` (default: current directory). Projects can require this before submit_review approves."""
+        t = c().task(review_task_id)
+        target = t.get("parent_id") or review_task_id
+        ws = next((w for w in c().workspaces() if w["name"] == t.get("workspace")), None) or {}
+        rec = sandboxes.verify_change(path or os.getcwd(), c().diff(review_task_id), ws.get("sandbox") or {},
+                                      t.get("workspace") or "local", target)
+        c().sandbox_report(target, rec["status"], rec["command"], rec["services"], rec["output"], rec["logs"],
+                           rec["commit_sha"], rec["duration"], "review")
+        return (f"your sandbox run {rec['status']} ({rec['command'] or 'start only'}), recorded on task #{target}\n"
+                f"{rec['output'][-3000:]}" + (f"\n\nservice logs:\n{rec['logs'][-2000:]}" if rec["logs"] else ""))
+
+    @tool
     def sandbox_down(task_id: int, path: str = "") -> str:
         """Stop and remove your task's sandbox (containers, network, volumes)."""
         _, box, _ = box_for(task_id, path)

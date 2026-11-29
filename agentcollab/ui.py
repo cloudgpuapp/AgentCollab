@@ -159,6 +159,7 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
         elif tab == "progress":
             from .sdlc import STAGE_KEYS
             ctx["p"] = store.progress(ws)
+            ctx["sandbox"] = store.sandbox_summary(ws)
             ctx["stage_keys"] = STAGE_KEYS
             ctx["stage"] = (await api(request, "GET", f"/api/workspaces/{ws}/stage"))[1] if ws else None
             ctx["deploys"] = store.list_deployments(ws)[:8]
@@ -358,10 +359,11 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
             return HTMLResponse(render("modal_text.html", title=f"Task #{tid} changes", text=err(status, d)))
         meta = f"{d['source']} · ⎇ {d.get('branch') or '-'} → {d.get('base') or '-'}" + (
             f" · PR #{d['pr']}" if d.get("pr") else "") + (f" · {d['note']}" if d.get("note") else "")
-        run = d.get("sandbox")
-        evidence = (f"Sandbox run {run['status']} ({ago(run['created_at'])}, by {run['agent']}): "
-                    f"{run['command'] or 'start only'} · {', '.join(run['services']) or 'no services'}\n\n"
-                    f"{run['output'][-3000:]}" if run else None)
+        evidence = [  # the author's sandbox run, then the reviewer's own
+            {"title": f"{who} sandbox run {run['status']} ({ago(run['created_at'])}, by {run['agent']}): "
+                      f"{run['command'] or 'start only'} · {', '.join(run['services']) or 'no services'}",
+             "output": run["output"][-3000:], "passed": run["status"] == "passed"}
+            for who, run in (("Sandbox:", d.get("sandbox")), ("Reviewer's own", d.get("sandbox_review"))) if run]
         return HTMLResponse(render("modal_text.html", title=f"Task #{tid} changes", meta=meta,
                                    html=diff_html(d["diff"]), evidence=evidence))
 

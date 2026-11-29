@@ -1,13 +1,23 @@
-# A sandbox for your project
+# Sandboxes for your project
 
-`compose.sandbox.yml` is a starting point: your app, PostgreSQL, Redis and a mock of an external API.
+Ready-made starting points ship with AgentCollab. Copy one into your repository and it runs as it is:
 
 ```bash
-cp -r examples/sandbox/compose.sandbox.yml examples/sandbox/sandbox  <your repo>/
-agentcollab sandbox <workspace> --test "pytest -q tests/integration" --required on
-agentcollab sandbox <workspace> --run <task id> --repo <your repo>     # one run by hand
+agentcollab sandbox-try --init azure --repo .        # try it here, no hub needed
+agentcollab sandbox <workspace> --init azure --repo . --required on --verify on   # and make it the project's rule
 ```
 
-Tests reach the services through `SANDBOX_<SERVICE>_PORT` (for example `SANDBOX_DB_PORT`,
-`SANDBOX_APP_PORT`), which point at `127.0.0.1`. With `--service app` the test command runs inside that
-container instead and uses the service names (`db:5432`).
+| Starter | Services |
+|---|---|
+| `app` | PostgreSQL, Redis, a mocked external HTTP API (WireMock) |
+| `azure` | Blob, Queue and Table Storage (Azurite), Cosmos DB (Microsoft's emulator), Azure Cache for Redis |
+| `aws` | S3, SQS, DynamoDB, Secrets Manager (MiniStack) |
+| `gcp` | Pub/Sub and Firestore (Google's emulators), Cloud Storage (fake-gcs-server) |
+
+Each brings a `compose.sandbox.yml`, and `sandbox/check.py` with one round trip per service through the official
+SDK. Add your own service to the compose file (`app: {build: .}`) and replace the check with your integration
+tests. `examples/azure-function` is a complete example: a Function app tested against Cosmos DB, Blob Storage
+and Redis.
+
+`candidates/` holds all-in-one emulators that are being evaluated under the same checks (see the `sandboxes`
+workflow); they are not part of the starters.

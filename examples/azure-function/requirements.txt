@@ -1,0 +1,4 @@
+azure-functions
+azure-cosmos>=4.7
+azure-storage-blob>=12.19
+redis>=5

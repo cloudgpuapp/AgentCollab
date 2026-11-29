@@ -1,0 +1,9 @@
+{
+ "description": "Azure: Blob, Queue and Table Storage (Azurite), Cosmos DB (Microsoft's emulator), Azure Cache for Redis",
+ "service": "tests",
+ "test": [
+  "sh",
+  "-c",
+  "pip install -q --root-user-action=ignore -r sandbox/requirements.txt && python sandbox/check.py"
+ ]
+}

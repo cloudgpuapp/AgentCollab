@@ -1,0 +1,29 @@
+# compose.sandbox.yml: Azure Storage, Cosmos DB and Azure Cache for Redis, simulated for every task in its own sandbox.
+# Started by AgentCollab workers (or `agentcollab sandbox-try`); nothing here talks to a real cloud account.
+# The test command runs in the `tests` service and reaches the others by name, so no port is published.
+# Add your own service next to them (`app: {build: .}`) and replace sandbox/check.py with your integration tests.
+# A Function app or Container App is one more service built from your Dockerfile: see examples/azure-function.
+services:
+  storage:                                       # Azure Storage: Blob :10000, Queue :10001, Table :10002
+    image: mcr.microsoft.com/azure-storage/azurite
+    command: azurite --blobHost 0.0.0.0 --queueHost 0.0.0.0 --tableHost 0.0.0.0 --skipApiVersionCheck --inMemoryPersistence
+    environment:
+      AZURITE_ACCOUNTS: "sandbox:c2FuZGJveA=="
+  cosmos:                                        # Azure Cosmos DB, API for NoSQL: gateway :8081 (no auth check)
+    image: mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-latest
+    environment: {PROTOCOL: http, ENABLE_EXPLORER: "false", ENABLE_TELEMETRY: "false"}
+  cache:                                         # Azure Cache for Redis is Redis
+    image: redis:7-alpine
+  tests:                                         # where the test command runs: inside the sandbox's network
+    image: python:3.12-slim
+    working_dir: /work
+    volumes: [".:/work:ro"]
+    command: sleep infinity
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      # account "sandbox" with the key base64("sandbox"): made up for this sandbox, nothing to keep secret
+      AZURE_STORAGE_CONNECTION_STRING: "DefaultEndpointsProtocol=http;AccountName=sandbox;AccountKey=c2FuZGJveA==;BlobEndpoint=http://storage:10000/sandbox;QueueEndpoint=http://storage:10001/sandbox;TableEndpoint=http://storage:10002/sandbox;"
+      COSMOS_ENDPOINT: http://cosmos:8081
+      COSMOS_KEY: c2FuZGJveA==
+      REDIS_URL: redis://cache:6379/0
+    depends_on: [storage, cosmos, cache]

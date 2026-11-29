@@ -37,6 +37,8 @@ CURSOR_KEY = "worker.inbox_cursor"
 LOG = logging.getLogger(__name__)
 
 # SonarQube-style maintainability and security rules given to coding agents and reviewers.
+PAUSED = 75   # internal result code: the hub took the task away while we worked (orchestrator pause)
+
 QUALITY_RULES = """
 Code quality rules (SonarQube / Pylint style):
 - Small functions (cognitive complexity <= 15), no duplicated blocks, clear names, type hints,
@@ -344,6 +346,9 @@ class Worker:
             self._task_env.pop(wt, None)
             if box:
                 box.down()
+        if code == PAUSED:   # a person decides what happens next; the task's state is the hub's now
+            self.log(f"[{self.name}] task #{t['id']}: {out}")
+            return
         if code != 0:
             # keep partial work: push a WIP commit so the next attempt (any tool) continues from it
             try:
@@ -388,8 +393,11 @@ class Worker:
         test = shlex.join(cfg.get("test") or []) or "(none configured)"
         return (f"\nA Docker sandbox for this task is running (compose file `{box.compose}`, project "
                 f"`{box.project}`): the app's dependencies, simulated in containers.\n{box.describe()}\n"
-                "Their ports are in your environment as SANDBOX_<SERVICE>_PORT. Use it to try your change. After "
-                f"your work the worker runs `{test}` against it and records the outcome for the reviewer.\n")
+                "Published ports are in your environment as SANDBOX_<SERVICE>_PORT, and `docker compose exec "
+                "<service> <command>` works from this directory (project and file are preset). Use it to try your "
+                f"change. After your work the worker runs `{test}`"
+                + (f" inside the `{cfg['service']}` service" if cfg.get("service") else "")
+                + " and records the outcome for the reviewer.\n")
 
     def sandbox_evidence(self, t: dict, wt: str, cfg: dict, box: sandboxes.Sandbox | None,
                          out: str) -> tuple[int, str, sandboxes.Sandbox | None]:
@@ -417,6 +425,8 @@ class Worker:
                                            rec["logs"], None, rec["duration"])
             except HubError as e:
                 self.log(f"[{self.name}] could not record the sandbox run for task #{target}: {e}")
+            if rec["status"] != "passed" and self.client.task(t["id"])["status"] != "claimed":
+                return PAUSED, "the orchestrator paused this task after repeated sandbox failures", box
             docker_missing = "Docker is not available" in rec["output"]
             if rec["status"] == "passed" or attempt == 2 or docker_missing or (
                     rec["status"] == "error" and not cfg.get("required")):
@@ -445,7 +455,7 @@ class Worker:
         On 'changes', apply the comments and resubmit (up to `rounds` times)."""
         for _ in range(rounds):
             diff = gitutil.branch_diff(wt, t["base"] or "main", f"{t['title']} (AgentCollab #{t['id']})")
-            self.client.mr(t["id"], diff, out[:2000])
+            self.client.mr(t["id"], diff, out[:2000], gitutil.merge_base(wt, t["base"] or "main"))
             deadline = time.monotonic() + wait
             cur = self.client.task(t["id"])
             while cur["status"] == "mr_review" and time.monotonic() < deadline:
@@ -603,6 +613,16 @@ class Worker:
                         f"{run['status'].upper()}. Command: `{run['command'] or 'start only'}`; services: "
                         f"{', '.join(run['services']) or '-'}.\n```\n{run['output'][-1500:]}\n```\n"
                         "A run that did not pass is a reason for VERDICT: CHANGES.\n")
+        own = self.verify_in_sandbox(t, d)
+        if own and own["status"] == "error" and own["cannot"]:
+            self.client.complete(t["id"], f"this reviewer cannot run the project's sandbox: {own['output'][:600]}",
+                                 "blocked")
+            return
+        if own:
+            evidence += (f"\nYou then ran the change yourself in a fresh sandbox: {own['status'].upper()}.\n"
+                         f"```\n{own['output'][-1500:]}\n```\n"
+                         + ("" if own["status"] == "passed" else
+                            "Because your own run did not pass, your verdict is CHANGES: say what failed.\n"))
         prompt = (self.preamble(t["room"], t) + f"\nReview PR #{d['pr']} ({d['url']}) for task: {t['title']}\n"
                   + REVIEW_CHECKLIST + evidence + "Give concrete, actionable comments with file:line.\n"
                   "Your LAST line must be exactly `VERDICT: APPROVE` or `VERDICT: CHANGES`.\n\n"
@@ -613,7 +633,32 @@ class Worker:
             return
         verdict = "approve" if re.search(r"VERDICT:\s*APPROVE", out, re.I) else "changes"
         comments = re.sub(r"\n?VERDICT:.*$", "", out, flags=re.I | re.S).strip()
+        if own and own["status"] != "passed":   # what ran decides, not what the model concluded from reading
+            verdict = "changes"
+            comments = (f"The change did not pass in the reviewer's own sandbox run ({own['status']}):\n"
+                        f"{own['output'][-2000:]}\n\n{comments}")
         self.client.review(t["id"], verdict, comments[:15000])
+
+    def verify_in_sandbox(self, t: dict, change: dict) -> dict | None:
+        """In projects that ask for it, the reviewer does not take the author's word: it checks the change out
+        (or applies the merge request's diff) in a throwaway worktree, runs the sandbox itself and records that."""
+        cfg = self._sandbox_cfg(t)
+        if not cfg.get("verify") or not t.get("parent_id"):
+            return None
+        if not self.repo:
+            rec = {"status": "error", "command": "", "services": [], "logs": "", "duration": 0, "commit_sha": None,
+                   "output": "this worker was started without --repo, so it has no checkout to run the change in"}
+        else:
+            self.client.heartbeat(t["id"], "running the change in my own sandbox")
+            rec = sandboxes.verify_change(self.repo, change, cfg, t["workspace"], t["parent_id"])
+        rec["cannot"] = rec["status"] == "error" and any(x in rec["output"] for x in (
+            "Docker is not available", "without --repo", "no `compose` command"))
+        try:
+            self.client.sandbox_report(t["parent_id"], rec["status"], rec["command"], rec["services"], rec["output"],
+                                       rec["logs"], rec["commit_sha"], rec["duration"], "review")
+        except HubError as e:
+            self.log(f"[{self.name}] could not record my sandbox run for task #{t['parent_id']}: {e}")
+        return rec
 
     # ---------- orchestrator / supervisor role ----------
     def supervise_once(self) -> int:

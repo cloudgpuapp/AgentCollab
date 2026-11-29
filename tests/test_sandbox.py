@@ -91,8 +91,8 @@ def test_compose_files_that_reach_the_host_are_refused(tmp_path):
 def test_settings_are_validated(admin, agent):
     admin.create_workspace("app", "mahi80/app")
     ws = admin.workspace_settings("app", sandbox={"test": "pytest -q 'tests/it one'", "required": 1, "timeout": 5})
-    assert ws["sandbox"] == {"test": ["pytest", "-q", "tests/it one"], "required": True, "timeout": 10,
-                             "up_timeout": 300}
+    assert ws["sandbox"] == {"test": ["pytest", "-q", "tests/it one"], "required": True, "verify": False,
+                             "timeout": 10, "up_timeout": 300}
     for bad in ({"compose": "../other/compose.yml"}, {"compose": "/etc/compose.yml"}, {"test": [1, 2]},
                 {"service": "db; rm -rf /"}, {"timeout": "soon"}):
         with pytest.raises(HubError, match="400"):
@@ -289,6 +289,198 @@ def test_without_docker_work_goes_on_unless_the_project_requires_the_sandbox(tmp
     assert task["pr_number"] is None and "Docker is not available" in task["progress"]
 
 
+# ---------------------------------------------------------------- the reviewer runs the change itself
+WHERE = [sys.executable, "-c", "import os; p = os.environ['SANDBOX_PROJECT']; "
+         "print('ran in', p, '| export.py', 'present' if os.path.exists('export.py') else 'missing')"]
+WRITE = [sys.executable, "-c", "open('export.py','w').write('x=1\\n'); print('done')", "{prompt}"]
+
+
+def approving_reviewer(tmp_path) -> tuple[list, Path]:
+    seen = tmp_path / "review-prompt.log"
+    return [sys.executable, "-c", "import sys; open(sys.argv[2],'w').write(sys.argv[1]); print('fine')\n"
+            "print('VERDICT: APPROVE')", "{prompt}", str(seen)], seen
+
+
+def test_the_reviewer_runs_the_pull_request_in_its_own_sandbox(tmp_path, monkeypatch, admin, agent, docker):
+    main = git_project(tmp_path, monkeypatch, {"compose.sandbox.yml": json.dumps(COMPOSE)})
+    admin.create_workspace("app", "mahi80/app", ci_required=False)
+    admin.workspace_settings("app", sandbox={"test": WHERE, "required": True, "verify": True})
+    coder = agent("qwen", "qwen-code", ["code"], workspaces=["app"])
+    reviewer = agent("claude-code", "claude-code", ["review"], workspaces=["app"])
+    t = admin.create_task("app", "Add export", requires=["code"])
+    Worker(client=coder, command=WRITE, repo=str(main), workspace="app", poll_wait=0, log=lambda *_: None).step(0)
+    assert admin.task(t["id"])["status"] == "review"
+    assert admin.gates(t["id"])["blockers"] == ["review not approved",
+                                                "no sandbox run by the reviewer since the author's last run"]
+    review = [x for x in admin.tasks() if x["kind"] == "review"][0]
+    reviewer.claim(task_id=review["id"])
+    with pytest.raises(HubError, match="the reviewer runs the change in a sandbox before approving"):
+        reviewer.review(review["id"], "approve", "looks fine to me")      # reading the diff is not enough here
+    reviewer.complete(review["id"], "handing back", "open")
+
+    cmd, seen = approving_reviewer(tmp_path)
+    Worker(client=reviewer, command=cmd, repo=str(main), workspace="app", poll_wait=0, log=lambda *_: None).step(0)
+    runs = admin.sandbox_runs(t["id"])
+    assert [(r["purpose"], r["agent"], r["status"]) for r in runs] == [("review", "claude-code", "passed"),
+                                                                       ("work", "qwen", "passed")]
+    head = subprocess.run(["git", "rev-parse", f"origin/{admin.task(t['id'])['branch']}"], cwd=main,
+                          capture_output=True, text=True, check=True).stdout.strip()
+    assert runs[0]["commit_sha"] == head                         # what was tested is the pull request's head
+    assert f"ran in ac-app-t{t['id']}-review | export.py present" in runs[0]["output"]   # its own compose project
+    assert "You then ran the change yourself in a fresh sandbox: PASSED" in seen.read_text()
+    assert admin.task(t["id"])["status"] == "approved" and admin.gates(t["id"])["blockers"] == []
+    shown = reviewer.diff(review["id"])
+    assert shown["sandbox"]["agent"] == "qwen" and shown["sandbox_review"]["agent"] == "claude-code"
+    worktrees = subprocess.run(["git", "worktree", "list"], cwd=main, capture_output=True, text=True).stdout
+    assert "verify-t" not in worktrees and docker()["projects"] == {}       # nothing of the check is left behind
+    assert admin.progress("app")["sandbox"] == {"runs": 2, "passed": 2, "failed": 0, "error": 0, "by_reviewers": 1}
+
+
+def test_a_change_that_fails_for_the_reviewer_is_sent_back_whatever_the_model_says(tmp_path, monkeypatch, admin,
+                                                                                    agent, docker):
+    main = git_project(tmp_path, monkeypatch, {"compose.sandbox.yml": json.dumps(COMPOSE)})
+    admin.create_workspace("app", "mahi80/app", ci_required=False)
+    works_on_my_machine = [sys.executable, "-c", "import os, sys; mine = not os.environ['SANDBOX_PROJECT']"
+                           ".endswith('-review'); print('ok' if mine else 'connection refused: cache'); "
+                           "sys.exit(0 if mine else 1)"]
+    admin.workspace_settings("app", sandbox={"test": works_on_my_machine, "verify": True})
+    coder = agent("qwen", "qwen-code", ["code"], workspaces=["app"])
+    reviewer = agent("claude-code", "claude-code", ["review"], workspaces=["app"])
+    t = admin.create_task("app", "Add export", requires=["code"])
+    Worker(client=coder, command=WRITE, repo=str(main), workspace="app", poll_wait=0, log=lambda *_: None).step(0)
+    cmd, seen = approving_reviewer(tmp_path)                               # the model would approve
+    Worker(client=reviewer, command=cmd, repo=str(main), workspace="app", poll_wait=0, log=lambda *_: None).step(0)
+    task = admin.task(t["id"])
+    assert task["status"] == "changes_requested" and task["review_verdict"] == "changes"
+    assert "your verdict is CHANGES" in seen.read_text()
+    fix = [x for x in admin.tasks() if x["kind"] == "fix"][0]
+    assert "did not pass in the reviewer's own sandbox run (failed)" in fix["detail"]
+    assert "connection refused: cache" in fix["detail"]                     # the author gets the failing output
+
+
+def test_a_reviewer_that_cannot_run_the_sandbox_does_not_approve(tmp_path, monkeypatch, admin, agent, docker):
+    main = git_project(tmp_path, monkeypatch, {"compose.sandbox.yml": json.dumps(COMPOSE)})
+    admin.create_workspace("app", "mahi80/app", ci_required=False)
+    admin.workspace_settings("app", sandbox={"test": WHERE, "verify": True})
+    coder = agent("qwen", "qwen-code", ["code"], workspaces=["app"])
+    reviewer = agent("claude-code", "claude-code", ["review"], workspaces=["app"])
+    t = admin.create_task("app", "Add export", requires=["code"])
+    Worker(client=coder, command=WRITE, repo=str(main), workspace="app", poll_wait=0, log=lambda *_: None).step(0)
+    cmd, _ = approving_reviewer(tmp_path)
+    Worker(client=reviewer, command=cmd, workspace="app", poll_wait=0, log=lambda *_: None).step(0)   # no --repo
+    review = [x for x in admin.tasks() if x["kind"] == "review"][0]
+    assert review["status"] == "blocked" and "started without --repo" in review["result"]
+    assert admin.task(t["id"])["status"] == "review"
+    assert admin.sandbox_runs(t["id"])[0]["status"] == "error"
+
+    # a person at a terminal can be the independent check: the pull request is fetched and run for them
+    with pytest.raises(SystemExit) as done:
+        cli.main(["--url", coder.url, "--token", ADMIN, "sandbox", "app", "--run", str(t["id"]), "--as-reviewer",
+                  "--repo", str(main)])
+    assert done.value.code == 0
+    mine = admin.sandbox_runs(t["id"])[0]
+    assert (mine["purpose"], mine["agent"], mine["status"]) == ("review", "mahi", "passed") and mine["commit_sha"]
+    assert "no sandbox run by the reviewer" not in " ".join(admin.gates(t["id"])["blockers"])
+
+
+def test_the_reviewer_tests_an_internal_merge_request_before_anything_is_pushed(tmp_path, monkeypatch, admin, agent,
+                                                                                docker):
+    import threading
+    import time
+    main = git_project(tmp_path, monkeypatch, {"compose.sandbox.yml": json.dumps(COMPOSE)})
+    remote = tmp_path / "remote.git"
+    admin.create_workspace("app", "mahi80/app", ci_required=False)
+    admin.workspace_settings("app", pre_push_review=True, sandbox={"test": WHERE, "required": True, "verify": True})
+    coder = agent("qwen", "qwen-code", ["code"], workspaces=["app"])
+    reviewer = agent("claude-code", "claude-code", ["review"], workspaces=["app"])
+    t = admin.create_task("app", "Add export", requires=["code"])
+    author = Worker(client=coder, command=WRITE, repo=str(main), workspace="app", poll_wait=0, mr_poll=0.2,
+                    log=lambda *_: None)
+    seen = {}
+
+    def review_when_raised():
+        for _ in range(400):
+            if admin.task(t["id"])["status"] == "mr_review":
+                break
+            time.sleep(0.05)
+        seen["remote_before"] = subprocess.run(["git", "ls-remote", "--heads", str(remote)], capture_output=True,
+                                               text=True, check=True).stdout
+        cmd, _ = approving_reviewer(tmp_path)
+        Worker(client=reviewer, command=cmd, repo=str(main), workspace="app", poll_wait=0,
+               log=lambda *_: None).step(0)
+        seen["runs"] = admin.sandbox_runs(t["id"])
+
+    th = threading.Thread(target=review_when_raised)
+    th.start()
+    author.step(0)
+    th.join(30)
+    assert "agent/qwen" not in seen["remote_before"]                       # nothing was on the remote yet…
+    mine = seen["runs"][0]
+    assert (mine["purpose"], mine["agent"], mine["status"], mine["commit_sha"]) == ("review", "claude-code", "passed",
+                                                                                   None)
+    assert f"ran in ac-app-t{t['id']}-review | export.py present" in mine["output"]   # …the diff was applied and run
+    done = admin.task(t["id"])
+    assert done["status"] == "approved" and done["pr_number"] == 1         # approved in the hub, then pushed
+    assert docker()["projects"] == {}
+
+
+# ---------------------------------------------------------------- the orchestrator watches the runs
+def test_the_orchestrator_pauses_a_task_whose_sandbox_keeps_failing(admin, agent):
+    admin.create_workspace("app", "mahi80/app", ci_required=False)
+    admin.workspace_settings("app", sandbox={"test": "pytest -q", "required": True, "verify": True},
+                             policy={"max_sandbox_failures": 2})
+    boss = agent("claude-desktop", "claude-desktop", ["orchestrate"], workspaces=["app"])
+    dev = agent("codex", "codex-cli", ["code"], workspaces=["app"])
+    t = admin.create_task("app", "Add export")
+    dev.claim(task_id=t["id"])
+    brief = dev.brief(task_id=t["id"])
+    assert "## Sandbox" in brief and "Test command: `pytest -q`" in brief
+    assert "A passing run is required" in brief and "The reviewer runs the change in its own sandbox" in brief
+
+    refused = "the sandbox compose file was refused: service db is privileged"
+    dev.sandbox_report(t["id"], "error", output=refused)
+    task = admin.task(t["id"])
+    assert task["status"] == "claimed"                                     # a finding, the agent may still fix it
+    assert [(v["rule"], v["severity"]) for v in task["violations"]] == [("sandbox-file", "warn")]
+    assert any("⚠️ Orchestrator (sandbox)" in m["text"] and "service db is privileged" in m["text"]
+               for m in admin.messages("app", limit=50))
+
+    dev.sandbox_report(t["id"], "failed", "pytest -q", output="collected 3 items\n1 failed, 2 passed")
+    task = admin.task(t["id"])
+    assert task["status"] == "blocked"                                     # two in a row: stop and ask a person
+    assert [v["rule"] for v in task["violations"]] == ["sandbox"]
+    assert "2 sandbox runs in a row did not pass; the last said: 1 failed, 2 passed" in task["violations"][0]["detail"]
+    pending = [a for a in admin.approvals("pending") if a["kind"] == "policy"]
+    assert len(pending) == 1 and pending[0]["task_id"] == t["id"]
+    assert any("🛑 Orchestrator paused task" in m["text"] and "(sandbox)" in m["text"]
+               for m in admin.messages("app", limit=50))
+    assert boss.me()["name"] == "claude-desktop"
+
+    admin.decide(pending[0]["id"], False, "fix the fixture first")         # sent back; a pass clears the finding
+    dev2 = admin.task(t["id"])
+    assert dev2["status"] in ("open", "claimed", "blocked")
+    admin.sandbox_report(t["id"], "passed", "pytest -q", output="3 passed")
+    assert admin.task(t["id"])["violations"] == []
+    assert admin.progress("app")["sandbox"] == {"runs": 3, "passed": 1, "failed": 1, "error": 1, "by_reviewers": 0}
+
+
+def test_a_paused_task_stops_the_worker_instead_of_burning_another_attempt(tmp_path, monkeypatch, admin, agent, docker):
+    main = git_project(tmp_path, monkeypatch, {"compose.sandbox.yml": json.dumps(COMPOSE)})
+    admin.create_workspace("app", "mahi80/app", ci_required=False)
+    admin.workspace_settings("app", sandbox={"test": [sys.executable, "-c", "raise SystemExit(1)"]},
+                             policy={"max_sandbox_failures": 1})
+    coder = agent("qwen", "qwen-code", ["code"], workspaces=["app"])
+    calls = tmp_path / "calls.log"
+    cli_ = [sys.executable, "-c", "import sys; open(sys.argv[2],'a').write('run\\n'); "
+            "open('export.py','w').write('x=1\\n'); print('done')", "{prompt}", str(calls)]
+    t = admin.create_task("app", "Add export", requires=["code"])
+    Worker(client=coder, command=cli_, repo=str(main), workspace="app", poll_wait=0, log=lambda *_: None).step(0)
+    task = admin.task(t["id"])
+    assert task["status"] == "blocked" and task["pr_number"] is None
+    assert calls.read_text().count("run") == 1                             # no fix attempt after the pause
+    assert len(admin.sandbox_runs(t["id"])) == 1 and docker()["projects"] == {}
+
+
 # ---------------------------------------------------------------- desktop agents (MCP) and the terminal
 def test_mcp_sandbox_tools_and_cli(tmp_path, hub, admin, agent, docker, capsys):
     wt = checkout(tmp_path)
@@ -331,6 +523,90 @@ def test_mcp_sandbox_tools_and_cli(tmp_path, hub, admin, agent, docker, capsys):
     assert "no sandbox configured" in capsys.readouterr().out
     cli.main(["--url", hub, "--token", ADMIN, "twin", "app"])
     assert "not connected" in capsys.readouterr().out
+
+
+def test_starters_ship_with_the_package_and_copy_into_a_checkout(tmp_path, hub, admin, agent, docker, capsys):
+    known = sandbox.starters()
+    assert set(known) == {"app", "azure", "aws", "gcp"}
+    for name, meta in known.items():
+        assert {"compose.sandbox.yml", "sandbox/check.py", "sandbox/requirements.txt"} <= set(meta["files"]), name
+        assert meta["service"] == "tests" and meta["test"][0] == "sh" and meta["description"]
+        text = (sandbox.STARTERS / name / "compose.sandbox.yml").read_text()
+        assert "privileged" not in text and "docker.sock" not in text and "ports:" not in text   # nothing published
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "compose.sandbox.yml").write_text("# mine\n")
+    done = sandbox.init_starter("azure", str(repo))
+    assert done["kept"] == ["compose.sandbox.yml"] and (repo / "compose.sandbox.yml").read_text() == "# mine\n"
+    assert "Cosmos DB: upsert, read, query" in (repo / "sandbox" / "check.py").read_text()
+    assert sandbox.init_starter("azure", str(repo), force=True)["kept"] == []
+    assert "cosmosdb/linux/azure-cosmos-emulator" in (repo / "compose.sandbox.yml").read_text()
+    with pytest.raises(Exception, match="choose one of app, aws, azure, gcp"):
+        sandbox.init_starter("oracle", str(repo))
+
+    admin.create_workspace("app", "mahi80/app")
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    cli.main(["--url", hub, "--token", ADMIN, "sandbox", "app", "--init", "gcp", "--repo", str(fresh),
+              "--required", "on", "--verify", "on"])
+    out = capsys.readouterr().out
+    assert "wrote compose.sandbox.yml" in out and (fresh / "sandbox" / "requirements.txt").exists()
+    ws = admin.workspaces()[0]["sandbox"]
+    assert ws["service"] == "tests" and ws["required"] and ws["verify"] and "sandbox/check.py" in ws["test"][-1]
+
+    server = build(agent("claude", "claude-desktop", workspaces=["app"]))
+
+    async def call(tool_, **args):
+        res = await server.call_tool(tool_, args)
+        if isinstance(res, tuple):
+            res = res[0]
+        return getattr(res, "content", res)[0].text
+
+    async def run():
+        assert set(json.loads(await call("sandbox_starter"))) == {"app", "azure", "aws", "gcp"}
+        aws = json.loads(await call("sandbox_starter", name="aws"))
+        assert "ministackorg/ministack" in aws["files"]["compose.sandbox.yml"] and aws["settings"]["service"] == "tests"
+        assert "choose one of" in await call("sandbox_starter", name="nope")
+    asyncio.run(run())
+
+    # without a hub: one run in a checkout, exit code says how it went
+    wt = checkout(tmp_path)
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as done:
+        cli.main(["sandbox-try", "--repo", wt, "--test", f"{sys.executable} -c \"print('it works')\""])
+    assert done.value.code == 0 and "sandbox run passed" in (out := capsys.readouterr().out) and "it works" in out
+    with pytest.raises(SystemExit) as done:
+        cli.main(["sandbox-try", "--repo", wt, "--test", "FAIL", "--service", "db"])
+    assert done.value.code == 1 and "service logs:" in capsys.readouterr().out
+    assert docker()["projects"] == {}
+
+
+def test_a_reviewer_on_a_desktop_app_verifies_through_mcp(tmp_path, monkeypatch, admin, agent, docker):
+    main = git_project(tmp_path, monkeypatch, {"compose.sandbox.yml": json.dumps(COMPOSE)})
+    admin.create_workspace("app", "mahi80/app", ci_required=False)
+    admin.workspace_settings("app", sandbox={"test": WHERE, "verify": True})
+    coder = agent("qwen", "qwen-code", ["code"], workspaces=["app"])
+    reviewer = agent("claude", "claude-desktop", ["review"], workspaces=["app"])
+    t = admin.create_task("app", "Add export", requires=["code"])
+    Worker(client=coder, command=WRITE, repo=str(main), workspace="app", poll_wait=0, log=lambda *_: None).step(0)
+    review = [x for x in admin.tasks() if x["kind"] == "review"][0]
+    reviewer.claim(task_id=review["id"])
+    server = build(reviewer)
+
+    async def call(name, **args):
+        res = await server.call_tool(name, args)
+        if isinstance(res, tuple):
+            res = res[0]
+        return getattr(res, "content", res)[0].text
+
+    async def run():
+        assert "in a sandbox before approving" in await call("submit_review", task_id=review["id"], verdict="approve")
+        ran = await call("sandbox_verify", review_task_id=review["id"], path=str(main))
+        assert "your sandbox run passed" in ran and f"ac-app-t{t['id']}-review | export.py present" in ran
+        await call("submit_review", task_id=review["id"], verdict="approve", comments="ran it myself")
+    asyncio.run(run())
+    assert admin.task(t["id"])["status"] == "approved"
+    assert admin.sandbox_runs(t["id"])[0]["agent"] == "claude"
 
 
 # ---------------------------------------------------------------- real Docker (CI)
@@ -390,13 +666,20 @@ def test_real_docker_two_tasks_do_not_share_anything(tmp_path):
 
 @docker_only
 @pytest.mark.docker
-def test_real_docker_accepts_the_example_file(tmp_path):
+@pytest.mark.parametrize("name", ["app", "azure", "aws", "gcp", "examples/azure-function",
+                                  "examples/sandbox/candidates/floci-az", "examples/sandbox/candidates/floci-gcp"])
+def test_real_docker_accepts_every_shipped_compose_file(tmp_path, name):
+    """Parsed and checked by the real `docker compose` (nothing is pulled or started here; the `sandboxes`
+    workflow starts them)."""
     import shutil
     wt = tmp_path / "project"
-    shutil.copytree(Path(__file__).parents[1] / "examples" / "sandbox", wt)
-    (wt / "Dockerfile").write_text("FROM scratch\n")
+    if "/" in name:
+        shutil.copytree(Path(__file__).parents[1] / name, wt)
+    else:
+        wt.mkdir()
+        sandbox.init_starter(name, str(wt))
     box = sandbox.open_sandbox(str(wt), {}, "ci", 31)
-    assert box.compose == "compose.sandbox.yml" and box.check() == []      # the documented starting point passes
+    assert box.compose == "compose.sandbox.yml" and box.check() == []
 
 
 @docker_only

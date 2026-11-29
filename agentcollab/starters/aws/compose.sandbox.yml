@@ -1,0 +1,19 @@
+# compose.sandbox.yml: AWS services, simulated for every task in its own sandbox.
+# Started by AgentCollab workers (or `agentcollab sandbox-try`); nothing here talks to a real cloud account.
+# The test command runs in the `tests` service and reaches the others by name, so no port is published.
+# Add your own service next to them (`app: {build: .}`) and replace sandbox/check.py with your integration tests.
+services:
+  cloud:                                         # AWS, emulated on :4566 (S3, SQS, SNS, DynamoDB, Secrets Manager…)
+    image: ministackorg/ministack
+  tests:                                         # where the test command runs: inside the sandbox's network
+    image: python:3.12-slim
+    working_dir: /work
+    volumes: [".:/work:ro"]
+    command: sleep infinity
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      AWS_ENDPOINT_URL: http://cloud:4566
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_DEFAULT_REGION: us-east-1
+    depends_on: [cloud]

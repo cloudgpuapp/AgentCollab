@@ -1,0 +1,5 @@
+azure-storage-blob>=12.19
+azure-storage-queue>=12.9
+azure-data-tables>=12.5
+azure-cosmos>=4.7
+redis>=5

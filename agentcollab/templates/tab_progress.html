@@ -7,7 +7,8 @@
 <div class="card"><div class="title">{{ p.workspace or 'All projects' }} — {{ p.percent_done }}% done</div><div class="bar"><div style="width:{{ p.percent_done }}%"></div></div>
   <div class="sub" style="margin-top:6px">{% for k, v in p.by_status.items() %}{{ k|replace('_', ' ') }} {{ v }}{% if not loop.last %} · {% endif %}{% else %}no tasks{% endfor %}</div>
   <div class="sub">done last 7d: {{ p.finished_last_7d }} · cycle median {{ p.cycle_time_hours.median or '-' }}h, p90 {{ p.cycle_time_hours.p90 or '-' }}h</div>
-  <div class="sub">first-time-right {{ p.quality.first_time_right }} · review rework {{ p.quality.review_rework }} · CI fixes {{ p.quality.ci_failures }}</div></div>
+  <div class="sub">first-time-right {{ p.quality.first_time_right }} · review rework {{ p.quality.review_rework }} · CI fixes {{ p.quality.ci_failures }}</div>
+  {% if sandbox and sandbox.runs %}<div class="sub">sandbox runs: {{ sandbox.runs }} · {{ sandbox.passed }} passed · {{ sandbox.failed }} failed · {{ sandbox.error }} could not run · {{ sandbox.by_reviewers }} by reviewers</div>{% endif %}</div>
 <div class="card"><div class="title">Tokens{% if p.tokens.estimated %} (estimated){% endif %}</div>
   <div class="sub">{{ '{:,}'.format(p.tokens.total_tokens) }} total · <span style="color:var(--warn)">{{ p.tokens.waste_pct }}% wasted</span> (failed runs, rework, lint-fix loops)</div>
   {% for n, a in p.tokens.agents.items() %}<div class="sub">{{ n }}: {{ '{:,}'.format(a.tokens) }} · {{ a.waste_pct }}% waste{% if a.cost_usd %} · ${{ a.cost_usd }}{% endif %}</div>{% endfor %}</div>

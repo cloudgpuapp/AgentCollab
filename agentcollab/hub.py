@@ -188,6 +188,7 @@ class SandboxRunIn(BaseModel):
 
 
 class MrIn(BaseModel):
+    base_sha: str | None = None       # the commit the diff applies to (lets a reviewer run the change itself)
     diff: str
     summary: str = ""
 
@@ -517,10 +518,24 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                     pass
             if ci not in ("success",):
                 out.append(f"CI is {ci or 'unknown'}")
-        missing = sandbox_blocker(t)
+        missing = sandbox_blocker(t) or verify_blocker(t)
         if missing:
             out.append(missing)
         return out
+
+    def verify_blocker(t: dict, reviewer: str | None = None) -> str | None:
+        """Projects where the reviewer tests the change too: a passing sandbox run by somebody other than the
+        author (by `reviewer`, when given), made after the author's last run."""
+        ws = store.get_workspace(t["workspace"]) if t["workspace"] else None
+        if not ws or not (ws["sandbox"] or {}).get("verify") or t["kind"] != "work":
+            return None
+        runs = store.list_sandbox_runs(t["id"])
+        last_work = next((r for r in runs if r["purpose"] == "work"), None)
+        own = next((r for r in runs if r["purpose"] == "review" and r["agent"] != t["claimed_by"]
+                    and reviewer in (None, r["agent"])), None)
+        if not own or (last_work and own["id"] < last_work["id"]):
+            return "no sandbox run by the reviewer since the author's last run"
+        return None if own["status"] == "passed" else f"the reviewer's own sandbox run {own['status']}"
 
     def sandbox_blocker(t: dict) -> str | None:
         """Projects that require sandbox evidence: the task's latest sandbox run must have passed."""
@@ -646,6 +661,20 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                      f"- Token budget per task: {pol['max_tokens_per_task']:,}.\n"
                      "- No secrets in code. Work only on your task's branch. Never merge; never edit CI config.")
         parts.append("## Code quality" + QUALITY_RULES)
+        box = (ws["sandbox"] if ws else None) or {}
+        if box:
+            parts.append(
+                "## Sandbox (the project's services, simulated in Docker for each task)\n"
+                f"- Compose file: `{box.get('compose') or sandboxes.COMPOSE_FILES[0]}` in the repository. Add what "
+                "your change talks to (database, queue, cloud emulator, mock API) there; publish ports only as "
+                "\"127.0.0.1::<port>\".\n"
+                f"- Test command: `{' '.join(box.get('test') or []) or 'none: the services must start healthy'}`"
+                + (f", run inside the `{box['service']}` service" if box.get("service") else "") + ".\n"
+                "- Integration tests talk to the sandbox, never to a real cloud account.\n"
+                + ("- A passing run is required before a merge request, a pull request and a merge (workers run it; "
+                   "otherwise use the sandbox_run tool).\n" if box.get("required") else "")
+                + ("- The reviewer runs the change in its own sandbox before approving (sandbox_verify).\n"
+                   if box.get("verify") else ""))
         decs = store.list_decisions(workspace)
         if decs:
             parts.append("## Decisions (binding)\n" + "\n".join(f"- D{d['id']}: {d['text']}" for d in decs[-30:]))
@@ -980,7 +1009,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
 
         from .policy import check_diff
         t = store.update_task(tid, live_diff=body.diff[:300000], live_diff_at=_t.time(), status="mr_review",
-                              mr_approved=0, lease_expires=None)
+                              mr_approved=0, lease_expires=None, mr_base=body.base_sha)
         t = await enforce(t, check_diff(body.diff, policy_for(t), t["paths"]), "internal MR")
         if t["status"] == "blocked":
             return t
@@ -1126,16 +1155,18 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         if source not in ("auto", "pr", "branch", "live", "mr"):
             raise StoreError("source must be auto, pr, branch, live or mr")
         found = _diff(t, target, source)
-        runs = store.list_sandbox_runs(target["id"])
-        found["sandbox"] = ({k: runs[0][k] for k in ("status", "command", "services", "output", "commit_sha",
-                                                     "duration", "agent", "created_at")} if runs else None)
+        for key, purpose in (("sandbox", "work"), ("sandbox_review", "review")):   # the author's run, the reviewer's
+            run = next((r for r in store.list_sandbox_runs(target["id"]) if r["purpose"] == purpose), None)
+            found[key] = ({k: run[k] for k in ("status", "command", "services", "output", "commit_sha", "duration",
+                                               "agent", "created_at")} if run else None)
         return found
 
     def _diff(t: dict, target: dict, source: str) -> dict:
         tid = t["id"]
         if source == "mr" or (source == "auto" and target["status"] == "mr_review" and target["live_diff"]):
             return {"task": tid, "pr": None, "url": None, "branch": target["branch"], "base": target["base"],
-                    "source": "mr", "at": target["live_diff_at"], "diff": target["live_diff"]}
+                    "source": "mr", "at": target["live_diff_at"], "diff": target["live_diff"],
+                    "base_sha": target["mr_base"]}
         base = {"task": tid, "pr": target["pr_number"], "url": target["pr_url"], "branch": target["branch"],
                 "base": target["base"]}
         if source == "live" or (source == "auto" and t["live_diff"] and t["status"] == "claimed"):
@@ -1184,6 +1215,9 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
             raise StoreError("verdict must be 'approve' or 'changes'")
         parent = store.require_task(r["parent_id"])
         ws = store.require_workspace(parent["workspace"])
+        if body.verdict == "approve" and me["kind"] != "human" and verify_blocker(parent, me["name"]):
+            raise StoreError("in this project the reviewer runs the change in a sandbox before approving: "
+                             + verify_blocker(parent, me["name"]), 409)
         store.complete_task(tid, r["claimed_by"] or me["name"], f"{body.verdict}: {body.comments}", "done",
                             is_human=True)
         await task_changed(store.require_task(tid))
@@ -1436,6 +1470,23 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         mark = {"passed": "🧪✅", "failed": "🧪❌"}.get(body.status, "🧪⚠️")
         await say(t["room"], f"{mark} sandbox {body.status} for task #{tid} ({body.purpose}, by {me['name']})"
                              + (f": {', '.join(body.services)}" if body.services else ""))
+        # the orchestrator watches the runs: a compose file that was refused is a finding, and a task whose
+        # runs keep failing is paused for a person instead of burning more attempts
+        streak = 0
+        for r in store.list_sandbox_runs(tid):
+            if r["status"] == "passed":
+                break
+            streak += 1
+        limit = policy_for(t).get("max_sandbox_failures") or 0
+        found = [v for v in t["violations"] if v["rule"] not in ("sandbox", "sandbox-file")]
+        if body.status == "error" and "compose file was refused" in body.output:
+            found.append({"rule": "sandbox-file", "severity": "warn", "detail": body.output[:300]})
+        if limit and streak >= limit:
+            found.append({"rule": "sandbox", "severity": "block", "detail":
+                          f"{streak} sandbox runs in a row did not pass; the last said: "
+                          + (body.output.strip().splitlines() or ["(no output)"])[-1][:200]})
+        if found != t["violations"]:
+            await enforce(store.require_task(tid), found, "sandbox")
         await task_changed(store.require_task(tid))
         return run
 
@@ -1711,7 +1762,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
 
     @app.get("/api/progress")
     async def progress(workspace: str | None = None, _: dict = Depends(principal)):
-        return store.progress(workspace)
+        return {**store.progress(workspace), "sandbox": store.sandbox_summary(workspace)}
 
     @app.get("/api/recovery")
     async def recovery(_: dict = Depends(principal)):

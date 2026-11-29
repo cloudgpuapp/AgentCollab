@@ -152,25 +152,36 @@ flowchart LR
 ```mermaid
 sequenceDiagram
   autonumber
-  participant W as Worker
-  participant D as Docker (worker's machine)
   participant A as Coder agent
-  participant Hub as AgentCollab
-  participant R as Reviewer agent
+  participant W as Author's worker
+  participant D as Docker (each worker's machine)
+  participant Hub as AgentCollab (orchestrator)
+  participant R as Reviewer's worker and agent
   W->>D: compose config → safety check
   W->>D: compose up --wait (project ac-<workspace>-t<id>)
-  W->>A: run with SANDBOX_<SERVICE>_PORT set
+  W->>A: run with the services up
   A-->>W: change made
   W->>D: up again (rebuild) · run the project's test command
-  alt failed
-    W->>A: output + service logs, one fix attempt
-    W->>D: up · test again
-  end
   W->>Hub: outcome (command, services, output, logs)
+  Hub->>Hub: findings · 3 failed runs in a row → pause the task, ask a person
   W->>D: compose down -v
-  Hub->>R: diff + recorded outcome
-  Note over Hub: required → no MR, PR or merge without a passing run
+  Hub->>R: review task: the diff and the author's recorded run
+  R->>D: throwaway worktree (PR head, or the MR's diff on its base) · own compose project · same tests
+  R->>Hub: its own outcome
+  alt the reviewer's run failed
+    Hub->>W: changes requested, with the failing output
+  else passed and approved
+    Note over Hub: merge request / pull request / merge may proceed
+  end
 ```
+
+| Setting | Effect |
+|---|---|
+| `required` | The author's worker must record a passing run before a merge request, a pull request and a merge |
+| `verify` | The reviewer runs the change in its own sandbox; no approval and no merge without that run, and a failing run forces "changes" |
+| `policy.max_sandbox_failures` (3) | That many runs in a row without a pass pause the task for a person |
+
+Starters (`agentcollab/starters`: `app`, `azure`, `aws`, `gcp`) are compose files with a `tests` container; nothing is published on the host, the test command runs inside the sandbox's network.
 
 ## 6. Deployment
 
@@ -244,7 +255,12 @@ health · token required · session cookie flags · UI served · CSRF refusal ·
 | Local compose stack: image build, hub + PostgreSQL 17 | CI on every push: smoke test, then PostgreSQL restart and hub restart with data intact |
 | Public compose stack: the same behind Caddy with HTTPS | CI on every push: smoke test through Caddy (its own certificate for `localhost`), HTTP→HTTPS redirect, HSTS |
 | Let's Encrypt certificate for a real domain | not covered: needs your domain and open ports 80/443 |
-| Sandboxes on real Docker (start, test, logs, cleanup, isolation, refusals) | CI on every push |
+| Sandboxes on real Docker (start, test, logs, cleanup, isolation, refusals, every shipped compose file parsed) | CI on every push |
+| The reviewer's own run (pull request head, internal MR diff), orchestrator pause | CI on every push, with a stand-in `docker` and real git |
+| Starters on real Docker: `azure` (Blob, Queue, Table, Cosmos DB, Redis), `aws` (S3, SQS, DynamoDB, Secrets Manager), `gcp` (Cloud Storage, Pub/Sub, Firestore), `app` (PostgreSQL, Redis, WireMock) | `sandboxes` workflow, weekly and on change: every round trip passed on 29 Nov 2026 |
+| Azure Function container with Cosmos DB, Blob Storage and Redis (`examples/azure-function`) | same workflow: both integration tests passed |
+| All-in-one candidates Floci AZ and floci-gcp | same workflow: passed the starters' round trips on that date; not part of the starters |
+| Azure Data Factory, Service Bus, Event Hubs, deployments, identity rules | not covered by any sandbox here |
 | Jira and Confluence (Cloud and Data Center) | in-memory stand-ins on SQLite and PostgreSQL; not yet a real Atlassian site |
 
 ```bash

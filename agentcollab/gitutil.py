@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess  # nosec B404
 from pathlib import Path
 
@@ -54,6 +55,36 @@ def prepare_worktree(repo: str, branch: str, base: str, root: str | None = None)
     start = f"origin/{branch}" if remote_has else f"origin/{base}"
     git("worktree", "add", "-B", branch, str(wt), start, cwd=str(repo_path))
     return str(wt)
+
+
+def merge_base(wt: str, base: str) -> str | None:
+    """The commit this branch started from on origin/base (what an internal merge request's diff applies to)."""
+    return git("merge-base", f"origin/{base}", "HEAD", cwd=wt, check=False) or None
+
+
+def checkout_detached(repo: str, ref: str, name: str) -> str:
+    """A throwaway worktree at ref with no branch: for running somebody else's change without touching theirs."""
+    repo_path = Path(repo).resolve()
+    wt = repo_path.parent / f".{repo_path.name}-worktrees" / name
+    git("fetch", "origin", "--prune", cwd=str(repo_path), check=False)
+    remove_worktree(repo, str(wt))
+    wt.parent.mkdir(parents=True, exist_ok=True)
+    git("worktree", "add", "--detach", str(wt), ref, cwd=str(repo_path))
+    return str(wt)
+
+
+def remove_worktree(repo: str, wt: str) -> None:
+    git("worktree", "remove", "--force", wt, cwd=repo, check=False)
+    shutil.rmtree(wt, ignore_errors=True)
+    git("worktree", "prune", cwd=repo, check=False)
+
+
+def apply_diff(wt: str, diff: str) -> None:
+    """Apply a diff (as `git diff` printed it) to a worktree."""
+    p = subprocess.run(["git", "apply", "--whitespace=nowarn", "-"], cwd=wt, input=diff + "\n",  # noqa: S603, S607 # nosec B603 B607
+                       capture_output=True, text=True, check=False)
+    if p.returncode != 0:
+        raise RuntimeError(f"the diff does not apply: {(p.stderr or p.stdout).strip()[:400]}")
 
 
 def branch_diff(wt: str, base: str, message: str = "work in progress") -> str:

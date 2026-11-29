@@ -140,6 +140,7 @@ create table if not exists tasks(
     merge_sha text,                               -- commit created by the merge (for cherry-picks)
     source_sha text,                              -- cherry-pick tasks: the commit to apply
     live_diff_at real,
+    mr_base text,                                 -- internal MR: the commit its diff applies to
     jira_key text,                                -- the Jira issue that mirrors this task (APP-12)
     jira_url text,
     created_at real not null,
@@ -1238,6 +1239,19 @@ class Store:
 
     def list_sandbox_runs(self, task_id: int) -> list[dict]:
         return [_row(r) for r in self._q("select * from sandbox_runs where task_id=? order by id desc", (task_id,))]
+
+    def sandbox_summary(self, workspace: str | None = None) -> dict:
+        """Sandbox runs at a glance (for progress reports): how many, how they ended, how many were a reviewer's."""
+        if workspace:
+            rows = self._q("select r.status, r.purpose from sandbox_runs r join tasks t on t.id = r.task_id"
+                           " where t.workspace=?", (workspace,))
+        else:
+            rows = self._q("select status, purpose from sandbox_runs")
+        out = {"runs": len(rows), "passed": 0, "failed": 0, "error": 0, "by_reviewers": 0}
+        for r in rows:
+            out[r["status"]] += 1
+            out["by_reviewers"] += r["purpose"] == "review"
+        return out
 
     def recovery_report(self) -> dict:
         now = _now()

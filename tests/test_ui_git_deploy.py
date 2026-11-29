@@ -53,8 +53,9 @@ def test_htmx_ui_pages_and_actions(hub, admin):
     assert "🧪" not in modal
     admin.sandbox_report(t["id"], "failed", "pytest -q", ["db (running)"], "1 failed: <test_export>")
     modal = c.get(f"/ui/diff/task/{t['id']}").text         # the reviewer sees the sandbox run above the diff
-    assert "🧪 Sandbox run failed" in modal and "pytest -q · db (running)" in modal
+    assert "🧪 Sandbox: sandbox run failed" in modal and "pytest -q · db (running)" in modal
     assert "1 failed: &lt;test_export&gt;" in modal and "<details class=\"card\" open>" in modal
+    assert "sandbox runs" in c.get("/ui/panel/progress?room=general").text
     r = c.post("/ui/agents", data={"name": "fe", "runtime": "codex-cli", "roles": "frontend"}, headers=hx)
     assert "registered" in r.text and "ac_" in r.text
     r = c.post("/ui/docs?room=general", headers=hx, data={"name": "Notes", "kind": "notes"},

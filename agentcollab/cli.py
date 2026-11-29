@@ -353,23 +353,64 @@ def cmd_sandbox(args) -> None:
     if ws is None:
         sys.exit(f"no workspace {args.workspace}")
     cfg = dict(ws.get("sandbox") or {})
+    repo = os.path.abspath(args.repo or ".")
     if args.off:
         cfg = {}
+    if args.init:   # copy a ready-made sandbox into this checkout and use its test command
+        try:
+            done = sandboxes.init_starter(args.init, repo)
+        except sandboxes.StoreError as e:
+            sys.exit(f"error: {e}")
+        cfg.update(done["settings"])
+        for rel in done["written"]:
+            print(f"  wrote {rel}")
+        for rel in done["kept"]:
+            print(f"  kept  {rel} (already there)")
     for flag, key in ((args.compose, "compose"), (args.test, "test"), (args.service, "service")):
         if flag is not None:
             cfg[key] = flag
-    if args.required is not None:
-        cfg["required"] = args.required == "on"
+    for flag, key in ((args.required, "required"), (args.verify, "verify")):
+        if flag is not None:
+            cfg[key] = flag == "on"
     if cfg != (ws.get("sandbox") or {}):
         cfg = c.workspace_settings(args.workspace, sandbox=cfg)["sandbox"]
     if args.run is None:
         print(json.dumps(cfg, indent=1) if cfg else "no sandbox configured for this project")
         return
-    rec = sandboxes.run_once(os.path.abspath(args.repo or "."), cfg, args.workspace, args.run)
-    c.sandbox_report(args.run, rec["status"], rec["command"], rec["services"], rec["output"], rec["logs"], None,
-                     rec["duration"])
+    if args.as_reviewer:   # you are the independent check: the change is fetched into a throwaway worktree
+        rec = sandboxes.verify_change(repo, c.diff(args.run), cfg, args.workspace, args.run)
+    else:
+        rec = {**sandboxes.run_once(repo, cfg, args.workspace, args.run), "commit_sha": None}
+    c.sandbox_report(args.run, rec["status"], rec["command"], rec["services"], rec["output"], rec["logs"],
+                     rec["commit_sha"], rec["duration"], "review" if args.as_reviewer else "work")
     print(f"sandbox run {rec['status']} in {rec['duration']}s ({', '.join(rec['services']) or 'no services'})\n"
           f"{rec['output'][-4000:]}")
+    sys.exit(0 if rec["status"] == "passed" else 1)
+
+
+def cmd_sandbox_try(args) -> None:
+    """Start a checkout's sandbox once, run its test command, print the outcome, remove it. No hub involved."""
+    from . import sandbox as sandboxes
+    repo = os.path.abspath(args.repo or ".")
+    cfg: dict = {}
+    if args.init:
+        try:
+            done = sandboxes.init_starter(args.init, repo)
+        except sandboxes.StoreError as e:
+            sys.exit(f"error: {e}")
+        cfg.update(done["settings"])
+        print(f"starter {args.init}: wrote {len(done['written'])} files, kept {len(done['kept'])}")
+    for flag, key in ((args.compose, "compose"), (args.test, "test"), (args.service, "service")):
+        if flag is not None:
+            cfg[key] = flag
+    try:
+        cfg = sandboxes.check_config({**cfg, "up_timeout": args.up_timeout}) if cfg else {"up_timeout": args.up_timeout}
+    except sandboxes.StoreError as e:
+        sys.exit(f"error: {e}")
+    rec = sandboxes.run_once(repo, cfg, "try", os.getpid() % 100000)
+    print(f"sandbox run {rec['status']} in {rec['duration']}s\nservices: {', '.join(rec['services']) or '-'}\n"
+          f"command:  {rec['command'] or '(start only)'}\n\n{rec['output'][-6000:]}"
+          + (f"\n\nservice logs:\n{rec['logs'][-6000:]}" if rec["logs"] else ""))
     sys.exit(0 if rec["status"] == "passed" else 1)
 
 
@@ -782,10 +823,26 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--test", help="command run against the sandbox, e.g. 'pytest -q tests/integration'")
     s.add_argument("--service", help="run the test inside this service instead of on the worker's machine")
     s.add_argument("--required", choices=["on", "off"], help="a passing run is needed for MR, PR and merge")
+    s.add_argument("--verify", choices=["on", "off"],
+                   help="the reviewing agent must run the change in its own sandbox before it can approve")
+    s.add_argument("--init", metavar="STARTER",
+                   help="copy a ready-made sandbox into the checkout: app, azure, aws, gcp")
     s.add_argument("--run", type=int, metavar="TASK", help="run the sandbox for this task now and record it")
+    s.add_argument("--as-reviewer", action="store_true",
+                   help="with --run: fetch the task's pull request (or merge request) and run that, as the reviewer")
     s.add_argument("--repo", help="checkout to run in (default: current directory)")
     s.add_argument("--off", action="store_true", help="remove the sandbox settings")
     s.set_defaults(fn=cmd_sandbox)
+
+    s = sub.add_parser("sandbox-try", help="start a checkout's sandbox once and run its tests (no hub needed)")
+    s.add_argument("--repo", help="checkout (default: current directory)")
+    s.add_argument("--init", metavar="STARTER", help="first copy a ready-made sandbox in: app, azure, aws, gcp")
+    s.add_argument("--compose", help="compose file (default compose.sandbox.yml)")
+    s.add_argument("--test", help="test command")
+    s.add_argument("--service", help="run the test inside this service")
+    s.add_argument("--up-timeout", type=int, default=600,
+                   help="seconds to wait for the services (image pulls included)")
+    s.set_defaults(fn=cmd_sandbox_try)
 
     s = sub.add_parser("approvals", help="list pending approvals")
     s.set_defaults(fn=cmd_approvals)

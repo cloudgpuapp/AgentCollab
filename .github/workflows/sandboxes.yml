@@ -1,0 +1,92 @@
+name: sandboxes
+# Starts the ready-made sandboxes on real Docker: the emulators are other people's software and change under us.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 1"
+  push:
+    branches: [main, "wip/**"]
+    paths:
+      - "agentcollab/starters/**"
+      - "agentcollab/sandbox.py"
+      - "examples/azure-function/**"
+      - "examples/sandbox/candidates/**"
+      - ".github/workflows/sandboxes.yml"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  starter:
+    name: "starter: ${{ matrix.starter }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        starter: [app, azure, aws, gcp]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -e .
+      - name: copy the starter into an empty project, start it, run its checks
+        run: |
+          mkdir "$RUNNER_TEMP/project"
+          agentcollab sandbox-try --init ${{ matrix.starter }} --repo "$RUNNER_TEMP/project" | tee result.txt
+      - name: summary
+        if: always()
+        run: |
+          { echo "### starter: ${{ matrix.starter }}"; echo '```'; grep -E "^(PASS|FAIL|sandbox run)" result.txt || tail -30 result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          test -z "$(docker ps -aq --filter label=com.docker.compose.project)"   # nothing left behind
+
+  example:
+    name: "example: Azure Function with Cosmos DB, Blob Storage and Redis"
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -e .
+      - name: build the Function app's container, start it with its emulators, run the integration tests
+        run: |
+          agentcollab sandbox-try --repo examples/azure-function --service tests \
+            --test "sh -c 'pip install -q --root-user-action=ignore -r sandbox/requirements.txt && python -m pytest -q -p no:cacheprovider sandbox'" | tee result.txt
+      - name: summary
+        if: always()
+        run: |
+          { echo "### example: Azure Function"; echo '```'; tail -25 result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  candidate:
+    name: "candidate: ${{ matrix.name }} (informational)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: floci-az, checks: azure}
+          - {name: floci-gcp, checks: gcp}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -e .
+      - name: the same checks as the starter, against the all-in-one emulator
+        run: |
+          cp -r agentcollab/starters/${{ matrix.checks }}/sandbox examples/sandbox/candidates/${{ matrix.name }}/
+          agentcollab sandbox-try --repo examples/sandbox/candidates/${{ matrix.name }} --service tests \
+            --test "sh -c 'pip install -q --root-user-action=ignore -r sandbox/requirements.txt && python sandbox/check.py'" | tee result.txt
+      - name: summary
+        if: always()
+        run: |
+          { echo "### candidate: ${{ matrix.name }}"; echo '```'; grep -E "^(PASS|FAIL|sandbox run)" result.txt || tail -30 result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
