@@ -568,6 +568,33 @@ def test_publishing_can_be_switched_off_per_project(admin, atlassian):
     assert atlassian.pages == {}
 
 
+def test_twin_from_the_terminal(hub, admin, atlassian, capsys):
+    from agentcollab import cli
+    base = ["--url", hub, "--token", ADMIN]
+    admin.create_workspace("app", "mahi80/app")
+    t = admin.create_task("app", "Add CSV export")
+    cli.main([*base, "twin", "app", "--jira-project", "app", "--import-label", "", "--confluence-space", "ENG",
+              "--confluence-parent", "77", "--sync"])
+    out = capsys.readouterr().out
+    assert "jira        https://acme.atlassian.net" in out and "sync: 1 created, 0 updated, 0 imported" in out
+    assert "APP-1" in out and f"task #{t['id']}: Add CSV export" in out
+    ws = admin.workspaces()[0]["twin"]
+    assert ws["jira"]["import_label"] == "" and ws["confluence"] == {"space": "ENG", "parent": "77", "publish": True}
+
+    key = atlassian.add_issue("Old ticket", "", "Task")
+    admin.workspace_settings("app", twin={"confluence": {"space": "ENG"}})     # Jira mirroring off for a moment
+    t2 = admin.create_task("app", "Docs")
+    pid = atlassian.add_page("Runbook", "<p>restart it</p>")
+    cli.main([*base, "twin", "app", "--link", str(t2["id"]), key, "--import-page", pid, "--kind", "notes"])
+    out = capsys.readouterr().out
+    assert "imported “Runbook” as document" in out and f"task #{t2['id']} ↔ {key}" in out
+    assert admin.artifacts("app")[0]["kind"] == "notes"
+    cli.main([*base, "twin", "app", "--off"])
+    assert "not set for this project" in capsys.readouterr().out and admin.workspaces()[0]["twin"] == {}
+    with pytest.raises(SystemExit, match="no workspace nope"):
+        cli.main([*base, "twin", "nope"])
+
+
 def test_twin_tab_in_the_ui(hub, admin, project, atlassian):
     c = httpx.Client(base_url=hub)
     c.post("/ui/login", data={"token": ADMIN})
