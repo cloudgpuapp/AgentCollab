@@ -29,7 +29,7 @@ jobs:
         run: pylint agentcollab --fail-under=9.5
       - name: bandit (security)
         run: bandit -c pyproject.toml -r agentcollab -ll
-      - name: pip-audit (this project's declared dependencies)
+      - name: pip-audit (declared dependencies only)
         run: pip-audit .
       - name: tests + coverage
         run: pytest -q --cov=agentcollab --cov-report=xml --cov-fail-under=75
