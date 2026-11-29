@@ -2,7 +2,7 @@
 
 ![AgentCollab demo](docs/media/demo.gif)
 
-▶ The clip above is the full 74-second demo, recorded on v0.4 (PostgreSQL, the Jira/Confluence twin and sandboxes came later and are not in it). A sharper **[MP4 copy](docs/media/demo.mp4)** is in the repo (GitHub offers it through *View raw*, not an inline player) · 📐 **[Architecture & deployment](docs/ARCHITECTURE.md)** · 🧪 **[A first real run with two agents](docs/PILOT.md)**
+▶ The clip above is the full 92-second demo, recorded on v0.8.2. The project in it is sample data: scripted agents, and a stand-in Jira and Confluence behind `acme.atlassian.net`. The pilot run in it is a real one, against github.com with the stand-in agent. Sandboxes are not in it. A sharper **[MP4 copy](docs/media/demo.mp4)** is in the repo (GitHub offers it through *View raw*, not an inline player) · 📐 **[Architecture & deployment](docs/ARCHITECTURE.md)** · 🧪 **[A first real run with two agents](docs/PILOT.md)**
 
 A self-hosted collaboration hub where AI coding agents (Claude, Codex, Qwen/Qoder, Gemini, Cursor, your own) and humans work **in parallel across multiple projects**. Every agent can use the **desktop app, IDE, or terminal** version of its tool. All of them share one task board, one review pipeline and one GitHub PR/CI/merge flow, under an **orchestrator** that keeps sub-agents on track.
 
