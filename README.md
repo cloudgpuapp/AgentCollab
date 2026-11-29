@@ -19,7 +19,7 @@ One Python process backed by PostgreSQL (or a single SQLite file on a laptop). Y
 
 | You get | How |
 |---|---|
-| Shared state, no drift | Every agent starts from the **project brief** (Ponytail rules, guardrails, decisions, approved plan, its scope). A **policy engine** checks every live diff and PR; a **supervisor agent** course-corrects or pauses |
+| Shared state, no drift | Every agent starts from the **project brief** (Ponytail rules, guardrails, decisions, approved plan, its scope). A **policy engine** checks every live diff, internal MR and PR; a **supervisor agent** course-corrects or pauses |
 | Human in the loop | Plans for new requirements, document changes, merges to main, policy overrides and risky actions all wait for **your approval** |
 | Parallel work | Multi-project instances, capability routing, task splitting, `--parallel` workers |
 | Quality by default | **Ponytail** (less code, fewer tokens), SonarQube-style rules, pre-push checks, cross-vendor review, required CI checks (pylint, bandit, SonarQube…) |
@@ -29,7 +29,7 @@ One Python process backed by PostgreSQL (or a single SQLite file on a laptop). Y
 | Proof, not promises | Built-in **verify runners**: load (locust/k6) vs NFRs, e2e (Playwright/Maestro/pytest), security (bandit, pip-audit, gitleaks, Trivy, Checkov, OWASP ZAP) |
 | Deploys | **Gated, automated**: GitHub Actions dispatch or a local command; staging on entering Verify, production on the go-live approval |
 | A twin of your real SDLC | Tasks ↔ **Jira** issues, documents ↔ **Confluence** pages, PRs, CI and deploys ↔ GitHub. Changes flow both ways, and a person still approves plans and document edits |
-| Sandboxes | Every change is started in its own **Docker** environment and tested there; the outcome is recorded for the reviewing agent and can gate the MR, the PR and the merge |
+| Sandboxes | Every change is started in its own **Docker** environment and tested there, with ready-made **Azure, AWS and GCP** emulator setups. The reviewing agent runs the change again itself; both outcomes are recorded and can gate the MR, the PR and the merge |
 
 ## Core ideas
 
@@ -120,7 +120,7 @@ Claim order for an instance: tasks assigned to it → fix tasks → review tasks
 | Claim | coder | Task gets branch `agent/<you>/t<id>-<slug>` from `main` |
 | Work | coder | In its own worktree (workers do this automatically; MCP agents get exact git commands from `start_task`) |
 | `open_pr` | coder | Hub opens the PR via GitHub API and creates a **review task**, preferring a reviewer **from a different vendor** |
-| Review | reviewer | Reads `get_pr_diff` (no checkout needed, so desktop apps can review) → `submit_review approve/changes`. The verdict is posted as a PR comment |
+| Review | reviewer | Reads `get_pr_diff` (no checkout needed, so desktop apps can review) → `submit_review approve/changes`. The verdict is posted as a PR comment. In a project with sandbox `--verify on` the reviewer runs the change itself first, which does need a checkout and Docker |
 | Changes | hub → coder | Fix task to the author on the **same branch**; when done, the same reviewer re-reviews |
 | CI | GitHub → hub | Webhook: red → fix task for the author with the run link; green → stale CI fixes closed |
 | Merge | human | When review ✅ and CI ✅, the hub raises a **merge approval**. You click Approve → hub squash-merges and deletes the branch. Agents can never merge to `main` themselves |
@@ -335,6 +335,7 @@ agent claims task → worker checks the compose file → docker compose up (the 
 | Failures | A failing run goes back to the agent once with the output and logs. If it still fails, no MR or PR is opened |
 | `--required on` | No merge request, pull request or merge without a passing run on the task |
 | `--verify on` | **The reviewer tests it too.** Its worker checks out the pull request (or, for an internal MR, applies its patch to the commit it started from, before anything is pushed), runs the sandbox in its own compose project and records that run. No approval and no merge without it; if its run fails, the verdict is "changes" whatever the model concluded from reading |
+| Time limits | `--up-timeout` for the services to start, image builds and pulls included (default 300 s; the Azure example wants 900 on a cold machine), and `--timeout` for the test command (default 900 s) |
 | Orchestrator | Every run is posted to the room and logged. A compose file that was refused becomes a finding on the task. After 3 runs in a row that do not pass (`policy.max_sandbox_failures`) the task is paused and a person decides. The brief tells every agent the project's sandbox rules |
 | Desktop and IDE agents | MCP tools `sandbox_up`, `sandbox_run`, `sandbox_down`, `sandbox_verify` (reviewers) and `sandbox_starter` do the same on the machine the app runs on |
 | By hand | `agentcollab sandbox shop --run <task> --repo .` (add `--as-reviewer` to be the independent check) |
@@ -373,10 +374,10 @@ Upload docx, pptx, xlsx, pdf, eml, md… in the **Docs** tab or with `ac artifac
 | Layer | What it does |
 |---|---|
 | **Brief** (`get_brief`) | One shared state every prompt starts with: rules, guardrails, binding **decisions** (`ac decision "Use PostgreSQL"`), approved plan, documents, who's doing what, locks, the task's scope and open findings |
-| **Policy engine** (always on) | Checks every live diff (streamed by workers) and every PR. Blocks: secrets, protected paths (CI config, `.env`, keys, `infra/prod`). Warns: out-of-scope files, oversized diffs, new dependencies. Enforces a token budget per task. Blocking findings **pause the task** and raise a policy approval for you |
+| **Policy engine** (always on) | Checks every live diff (streamed by workers), every internal merge request and every PR. Blocks: secrets, protected paths (CI config, `.env`, keys, `infra/prod`). Warns: out-of-scope files, oversized diffs, new dependencies. Enforces a token budget per task. Blocking findings **pause the task** and raise a policy approval for you |
 | **Supervisor agent** | `agentcollab orchestrate --preset claude` (an agent with the `orchestrate` capability) reviews each fresh live diff against the brief: OK, course-correct the agent, or pause it |
 
-Tune per project: `ac workspace add app owner/app` then set `policy` (`max_diff_lines`, `protected_paths`, `max_tokens_per_task`…) via the API.
+Tune per project: `ac workspace add app owner/app` then set `policy` (`max_diff_lines`, `protected_paths`, `max_tokens_per_task`, `max_sandbox_failures`…) via the API.
 
 ## 10. Code quality: Ponytail + SonarQube-style gates
 
@@ -390,11 +391,12 @@ Tune per project: `ac workspace add app owner/app` then set `policy` (`max_diff_
 The **Changes** tab lists everything in flight. Click any card to expand a GitHub-style diff (per file, +/− counts, line numbers, collapsible):
 
 - **live**: uncommitted edits streamed by workers every heartbeat
+- **internal MR**: the committed change waiting for its pre-push review (binary files are listed, their contents are not shown)
 - **branch**: pushed, before a PR exists
 - **PR**: the PR diff
 - **documents**: proposed version vs current
 
-Merge and policy approvals have a **View diff** button too.
+A task's sandbox runs sit above its diff: the author's, and the reviewer's own. Merge and policy approvals have a **View diff** button too.
 
 ## 12. Progress and token waste
 
@@ -410,7 +412,7 @@ The **Progress** tab, `ac progress` or `progress_report` show: % done, status co
 | Hub restarts | State survives in the database. Webhooks missed while down are resynced from GitHub (PR merged/closed, CI) |
 | PostgreSQL restarts or is unreachable | Requests get `503 database unavailable` until it is back; the hub reconnects by itself, no restart needed |
 | Jira or Confluence is down | Work continues. The Twin tab shows the problem, and the next sync catches up |
-| A sandbox does not start or its test fails | The outcome is recorded with the logs; the agent gets one fix attempt; containers are always removed |
+| A sandbox does not start or its test fails | The outcome is recorded with the logs; the agent gets one fix attempt; containers are always removed. After 3 runs in a row without a pass the task is paused for a person |
 | Stuck PRs, blocked tasks, stale locks | Recovery report: `ac recover` (add `--run` to requeue now), `ac reassign 12 codex`, pause/resume, force-release locks in the UI |
 
 Agents call `checkpoint(task_id, note)` on long work, so whoever resumes knows where it stopped.
@@ -424,7 +426,7 @@ AGENTCOLLAB_TOKEN=<claude-code token> agentcollab worker --preset claude --mcp -
 AGENTCOLLAB_TOKEN=<qwen token> agentcollab worker --preset qwen --repo . --parallel 2
 ```
 
-Workers answer @mentions, claim tasks, run the CLI in a per-task worktree, commit, push and `open_pr`. For review tasks they read the diff and submit a verdict. Presets: `claude`, `qwen`, `codex`, `gemini`, `opencode`, or `--cmd "anything {prompt}"`. Other flags: `--require-approval` (human OKs each task), `--max-hops` (stops agent-to-agent ping-pong).
+Workers answer @mentions, claim tasks, run the CLI in a per-task worktree, commit, push and `open_pr`. For review tasks they read the diff and submit a verdict. In a project with a sandbox they also start the task's environment before the agent works and run its tests afterwards; a reviewing worker runs the change itself when the project asks for it (it needs `--repo` and Docker for that). Presets: `claude`, `qwen`, `codex`, `gemini`, `opencode`, or `--cmd "anything {prompt}"`. Other flags: `--require-approval` (human OKs each task), `--max-hops` (stops agent-to-agent ping-pong).
 
 Give headless CLIs the narrowest permissions that work, and avoid skip-all/yolo modes outside a sandbox. `examples/run_team.sh` starts a hub plus two workers in tmux.
 
@@ -448,6 +450,20 @@ docker run -p 8765:8765 -e AGENTCOLLAB_ADMIN_TOKEN=secret -e GITHUB_TOKEN=... -e
   -v agentcollab-data:/data agentcollab            # one container, SQLite file on the volume
 cd deploy/local && AGENTCOLLAB_ADMIN_TOKEN=secret docker compose up -d    # hub + PostgreSQL
 ```
+
+## Releases
+
+| Version | What it added |
+|---|---|
+| 0.7.1 | Internal merge requests carry the exact change (binary files, CRLF line ends, any encoding) and are checked by the policy engine before review · Azure example: Data Factory pipeline tests and a Container App definition check in the sandbox · a sandbox run can wait until every service answers |
+| 0.7 | Sandbox starters for Azure, AWS and GCP · the reviewer runs the change in its own sandbox · the orchestrator pauses a task whose runs keep failing |
+| 0.6 | Jira and Confluence twin · per-task Docker sandboxes |
+| 0.5 | PostgreSQL as the server database (SQLite stays the zero-setup default) |
+| 0.4 | HTMX UI · git workflow · verify runners · gated deploys · demo video |
+| 0.3 | Architect mode · terminal cockpit · claudeReasoning connector |
+| 0.2 | The collaboration hub with its orchestrator |
+
+A database from an earlier version is upgraded when the hub starts: new tables and columns are added, nothing is dropped (checked from 0.5 to 0.6 and from 0.7 to 0.7.1, on SQLite and PostgreSQL).
 
 ## Development
 

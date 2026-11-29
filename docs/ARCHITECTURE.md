@@ -180,8 +180,11 @@ sequenceDiagram
 | `required` | The author's worker must record a passing run before a merge request, a pull request and a merge |
 | `verify` | The reviewer runs the change in its own sandbox; no approval and no merge without that run, and a failing run forces "changes" |
 | `policy.max_sandbox_failures` (3) | That many runs in a row without a pass pause the task for a person |
+| `timeout` (900 s) · `up_timeout` (300 s) | How long the test command may take, and how long the services may take to start (image builds and pulls included) |
 
 Starters (`agentcollab/starters`: `app`, `azure`, `aws`, `gcp`) are compose files with a `tests` container; nothing is published on the host, the test command runs inside the sandbox's network.
+
+A run begins when `compose up --wait` returns, so a service with a healthcheck is waited for and recorded as `healthy`. `examples/azure-function` uses that as a gate: its test runner's healthcheck asks Cosmos DB, Blob Storage, Redis and the Function app, and only then do the tests (the Function, its Data Factory pipeline, its Container App definition) start.
 
 ## 6. Deployment
 
