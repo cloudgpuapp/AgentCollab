@@ -9,6 +9,7 @@ import os
 import shlex
 import socket
 import sys
+import time
 from pathlib import Path
 
 from .sdk import Client, HubError
@@ -483,7 +484,6 @@ def cmd_diff(args) -> None:
 
 def cmd_watch(args) -> None:
     """Live feed of a room (or every room you're in) in the terminal; Ctrl-C to stop."""
-    import time
     c = _client(args)
     rooms = [args.room] if args.room else [r["name"] for r in c.rooms()]
     last = {r: (c.messages(r, limit=args.last) or [{"id": 0}]) for r in rooms}
@@ -606,9 +606,17 @@ def cmd_daemon(args) -> None:
     from . import gitutil
     from .daemon import Daemon
     c = _client(args)
-    if c.me()["kind"] != "human":
-        sys.exit("the daemon runs as the operator: give it the admin token (it gets each agent its own)")
-    known, repos = c.workspaces(), {}
+    here = c.machine_whoami()           # the laptop's own token says which laptop this is
+    if here:
+        if args.name and args.name != here["name"]:
+            sys.exit(f"this token is the laptop {here['name']}'s: leave --name out, or make a token for {args.name}")
+        laptop = here["name"]
+    else:
+        if c.me()["kind"] != "human":
+            sys.exit("the daemon reports with a laptop's token (Tokens and laptops in the web UI, or "
+                     "`agentcollab laptop add NAME`) or with yours; this is an agent's token")
+        laptop = args.name or socket.gethostname().split(".")[0] or "machine"
+    known, repos = c.machine_projects(laptop), {}
     for spec in args.repo or ["."]:
         name, _, path = spec.rpartition("=")
         path = os.path.abspath(path)
@@ -617,8 +625,97 @@ def cmd_daemon(args) -> None:
             sys.exit(f"{path}: not the clone of a project on this hub. Add it (agentcollab workspace add NAME "
                      "OWNER/REPO) or say which it is: --repo NAME=PATH")
         repos[name] = path
-    d = Daemon(c, repos, **({"name": args.name} if args.name else {}))
+    unknown = sorted(set(args.accept_in or []) - set(repos))
+    if unknown:
+        sys.exit(f"--accept-in {unknown[0]}: this daemon has no clone of it (it has: {', '.join(sorted(repos))})")
+    d = Daemon(c, repos, name=laptop, accept=args.accept, accept_in=tuple(args.accept_in or ()))
+    if not args.accept:
+        print(f"{DIM}[{laptop}] the hub starts no agents here by itself: say how many it may with --accept N"
+              f"{RESET}", flush=True)
     d.run(once=args.once)
+
+
+def cmd_people(args) -> None:
+    """Who is on this hub and what each may do; for an admin: invite, change access, remove."""
+    c = _client(args)
+    if args.invite:
+        i = c.invite(args.invite, args.access or "developer", args.person or "")
+        print(f"{i['email']} can sign in with Google now, as a {i['access']}. Send them: {c.url}")
+        return
+    if args.uninvite:
+        found = [i for i in c.invites()["invites"] if i["email"] == args.uninvite.lower()]
+        if not found:
+            sys.exit(f"{args.uninvite} is not invited")
+        print("no longer invited: " + c.uninvite(found[0]["id"])["removed"])
+        return
+    if args.remove:
+        c.remove_person(args.remove)
+        print(f"{args.remove} is removed: no sign-in and no token of theirs works; their agents stay, without one")
+        return
+    if args.person:
+        if not args.access:
+            sys.exit("say what they may do: --access developer | lead | admin")
+        p = c.set_access(args.person, args.access)
+        print(f"{p['name']} is a {p['access']} now")
+        return
+    people = c.people()
+    wide = max([len(p["name"]) for p in people] + [4])
+    for p in people:
+        gone = f"  {RED}removed{RESET}" if p["disabled"] else ""
+        has = ", ".join(x for x in (f"{len(p['agents'])} agents" if p["agents"] else "",
+                                    f"laptops: {', '.join(p['laptops'])}" if p["laptops"] else "") if x)
+        print(f"  {p['name']:{wide}}  {p['access']:9} {DIM}{', '.join(p.get('emails', []))}{RESET}"
+              + (f"  {has}" if has else "") + gone)
+    if any(p["name"] == c.me()["name"] and p["access"] == "admin" for p in people):
+        inv = c.invites()
+        for i in inv["invites"]:
+            state = f"signed in as {i['accepted_by']}" if i["accepted_at"] else "not signed in yet"
+            print(f"  {DIM}invited{RESET} {i['email']} as {i['access']}  {DIM}{state}{RESET}")
+        for i in inv["fixed"]:
+            print(f"  {DIM}listed in AGENTCOLLAB_GOOGLE_ALLOWED{RESET} {i['email']}")
+        if not inv["google"]:
+            print(f"{YELLOW}!{RESET} Google sign-in is not set up on this hub, so an invite lets nobody in yet")
+
+
+def cmd_token(args) -> None:
+    """Your own tokens for a terminal: list them, make one (shown once), revoke one."""
+    c = _client(args)
+    if args.action == "new":
+        t = c.new_token(args.name or "")
+        print(f"{t['token']}\n{DIM}shown this once. It is you, with your access: keep it like a password.{RESET}")
+    elif args.action == "revoke":
+        if not args.name or not args.name.isdigit():
+            sys.exit("say which: agentcollab token revoke ID (the IDs are in `agentcollab token`)")
+        c.revoke_token(int(args.name))
+        print(f"token {args.name} no longer works")
+    else:
+        for t in c.my_tokens():
+            used = time.strftime("%Y-%m-%d", time.localtime(t["last_used"])) if t["last_used"] else "never used"
+            print(f"  {t['id']:>4}  {t['name'] or '-':20} {DIM}made "
+                  f"{time.strftime('%Y-%m-%d', time.localtime(t['created_at']))}, last used: {used}{RESET}")
+
+
+def cmd_laptop(args) -> None:
+    """The laptops that run a daemon. `add NAME` makes that laptop's own token (shown once): its daemon can
+    report as it and get the tokens of the agents asked to run there, and nothing else."""
+    c = _client(args)
+    if args.action == "add":
+        if not args.name:
+            sys.exit("give the laptop a name: agentcollab laptop add NAME")
+        m = c.add_machine(args.name)
+        print(f"{m['token']}\n{DIM}shown this once. On that laptop, in a clone of the project:\n"
+              f"  agentcollab --url {c.url} --token <that token> daemon --accept 2{RESET}")
+    elif args.action == "remove":
+        if not args.name:
+            sys.exit("say which: agentcollab laptop remove NAME")
+        print("forgotten: " + c.remove_machine(args.name)["removed"])
+    else:
+        for m in c.machines():
+            state = f"{GREEN}online{RESET}" if m["online"] else f"{DIM}away{RESET}"
+            takes = (f"takes {m['accept']} of the hub's agents" + (f" in {', '.join(m['accept_in'])}"
+                     if m["accept_in"] else "")) if m["accept"] else "takes none of the hub's agents"
+            print(f"  {m['name']:16} {m['owner'] or '-':12} {state}  {m['running']} running, {takes}  "
+                  f"{DIM}{', '.join(m['clis'])}{RESET}")
 
 
 def cmd_team(args) -> None:
@@ -836,7 +933,7 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--human", default=None, help="operator name (env AGENTCOLLAB_HUMAN, default 'human')")
     s.set_defaults(fn=cmd_serve)
 
-    s = sub.add_parser("register", help="register an agent (needs the admin token)")
+    s = sub.add_parser("register", help="register an agent, which is then yours (needs a person's token)")
     s.add_argument("name")
     s.add_argument("--runtime", default="custom", help="claude-code, claude-desktop, qwen-code, qoder, codex, ...")
     s.add_argument("--cap", action="append", help="capability tag, repeatable (e.g. --cap code --cap review)")
@@ -1112,7 +1209,27 @@ def main(argv: list[str] | None = None) -> None:
                    help="a project's main clone here (repeatable; default: the current directory)")
     s.add_argument("--name", help="what this machine is called on the hub (default: its host name)")
     s.add_argument("--once", action="store_true", help="one round, then exit (workers keep running)")
+    s.add_argument("--accept", type=int, default=0, metavar="N",
+                   help="how many agents the hub may start here by itself (default 0: only the ones you start)")
+    s.add_argument("--accept-in", action="append", metavar="PROJECT",
+                   help="... only in this project (repeatable; default: every project this daemon has a clone of)")
     s.set_defaults(fn=cmd_daemon)
+    s = sub.add_parser("people", help="who is on this hub and what each may do; an admin invites, changes "
+                                      "access and removes")
+    s.add_argument("person", nargs="?", help="with --access: whose access to change")
+    s.add_argument("--access", choices=["developer", "lead", "admin"])
+    s.add_argument("--invite", metavar="EMAIL", help="let this address (or @domain) sign in with Google")
+    s.add_argument("--uninvite", metavar="EMAIL")
+    s.add_argument("--remove", metavar="PERSON", help="nothing they hold works any more")
+    s.set_defaults(fn=cmd_people)
+    s = sub.add_parser("token", help="your own tokens for a terminal: list | new [NAME] | revoke ID")
+    s.add_argument("action", nargs="?", choices=["list", "new", "revoke"], default="list")
+    s.add_argument("name", nargs="?")
+    s.set_defaults(fn=cmd_token)
+    s = sub.add_parser("laptop", help="the laptops that run a daemon: list | add NAME (its own token) | remove NAME")
+    s.add_argument("action", nargs="?", choices=["list", "add", "remove"], default="list")
+    s.add_argument("name", nargs="?")
+    s.set_defaults(fn=cmd_laptop)
     s = sub.add_parser("team", help="ready-made teams: list them, or register one and print how to start it")
     s.add_argument("team", nargs="?", help="pair, feature, product, platform, hardening or data-ai")
     s.add_argument("--workspace", help="the project its agents work in")

@@ -629,7 +629,8 @@ class Twin:
             link = self.store.add_link("confluence", "artifact", art["id"], page_id, page["url"], workspace,
                                        synced={"page_version": page["version"]})
             v = await self.save_version(art, f"{slug(name)}-confluence.md", self._page_text(page["body"]).encode(),
-                                        f"Imported from Confluence: {page['url']}", {"name": by, "kind": "human"},
+                                        f"Imported from Confluence: {page['url']}",
+                                        {"name": by, "kind": "human", "access": "lead"},    # a lead asked for it
                                         None)
             self.store.update_link(link["id"], synced={
                 "version": v["version"], "page_version": page["version"],

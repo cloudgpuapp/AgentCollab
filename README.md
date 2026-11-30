@@ -23,6 +23,7 @@ One Python process backed by PostgreSQL (or a single SQLite file on a laptop). Y
 | Human in the loop | Plans for new requirements, document changes, merges to main, policy overrides and risky actions all wait for **your approval**. An agent that cannot decide something **asks you**, with choices. All of it lands in one list: 🔔 Needs you |
 | Parallel work | Multi-project instances, capability routing, task splitting, `--parallel` workers |
 | A team sized by its architect | The architect's plan says which agents the work needs. Within the number you allow per project, the hub **starts and stops workers** as work comes and goes, and shows what waits and why. **Skills** you approve reach every sub-agent |
+| Several people, one hub | Each person is a **developer** (takes part, runs their own agents on their own laptop), a **lead** (also decides for a project) or an **admin** (also decides who is here). An agent belongs to whoever registered it; a laptop runs only what its owner starts, and as many hub-run agents as its owner allows |
 | Quality by default | **Ponytail** (less code, fewer tokens), SonarQube-style rules, pre-push checks, cross-vendor review, required CI checks (pylint, bandit, SonarQube…) |
 | Visibility | **HTMX** web UI with live SSE updates: a **Home** with every room as a card, a **board** per room, what each agent last reported, GitHub-style **diff viewer** (live, internal MR, branch, PR, documents), progress, cycle time and **token waste** dashboards |
 | Resilience | Leases + heartbeats, auto-requeue of crashed or stuck work with notes kept, resume on restart, GitHub resync |
@@ -166,6 +167,8 @@ The sandbox is `docker compose` on the machine of the worker that holds the task
 
 ### Where a person decides
 
+A lead or an admin decides what follows, except the last three rows: a tool call is also its agent's owner's and its laptop's owner's to answer, a question is anybody's, and a person acts on their own tasks and their own agents' ([who may do what](#several-people-access-owners-tokens-and-laptops)).
+
 | You decide | What waits for it |
 |---|---|
 | Every document version an agent proposes: requirements, ADRs, designs, reports | It counts for its gate only once approved |
@@ -256,7 +259,45 @@ export AGENTCOLLAB_GOOGLE_CLIENT_ID=...apps.googleusercontent.com AGENTCOLLAB_GO
 export AGENTCOLLAB_GOOGLE_ALLOWED="you@gmail.com=mahi, colleague@gmail.com"     # nobody else gets in
 ```
 
-The client is an OAuth client of type "Web application" from Google Cloud Console, with `<the hub's address>/ui/login/google/callback` as a redirect URI (`http://localhost:8765/ui/login/google/callback` for a hub on your machine). `you@gmail.com=mahi` makes that address the person `mahi`; an address without a name becomes a new person; `@example.org` lets in a Google Workspace domain. Everyone who signs in is a person here and can approve merges and go-live, so list only those who should. The token sign-in stays, and `ac` in a terminal keeps using a token. Steps with screens: [docs/RENDER.md](docs/RENDER.md).
+The client is an OAuth client of type "Web application" from Google Cloud Console, with `<the hub's address>/ui/login/google/callback` as a redirect URI (`http://localhost:8765/ui/login/google/callback` for a hub on your machine). `you@gmail.com=mahi` makes that address the person `mahi`; an address without a name becomes a new person; `@example.org` lets in a Google Workspace domain. Whoever is listed here and is new comes in as a developer; the operator (`AGENTCOLLAB_HUMAN`) is an admin. This list is for getting started: after that an admin invites people from 👥 People, with the access each gets. The token sign-in stays, and `ac` in a terminal uses a token of your own (🔑 Tokens and laptops). Steps with screens: [docs/RENDER.md](docs/RENDER.md).
+
+### Several people: access, owners, tokens and laptops
+
+Ten developers can share one hub, each with their own Claude, Codex or Qoder login on their own laptop. The hub is the web application. An agent runs where its code and its CLI login are, and calls out to the hub; nobody's model login ever reaches the hub.
+
+| A person is a | And may |
+|---|---|
+| **developer** | Read everything, talk, add tasks, answer agents' questions. Register agents (they are then theirs), start them on their own laptop, give them a new token. Act on a task they made or one their agent holds. Answer what their own agent asks before it acts (🔐) |
+| **lead** | Also decide for a project: approve plans, documents, stage gates, merges and go-live; create projects; set limits, settings and the twin; record decisions; act on any task; stop any worker; add an architect or a devops agent (those carry a project's authority) |
+| **admin** | Also decide who is here: invite, change access, remove, hand an agent to another owner. The operator named in `AGENTCOLLAB_HUMAN` always is one |
+
+| A developer joins | |
+|---|---|
+| 1. An admin invites the address | 👥 People → Invite, or `ac people --invite ann@example.com --access developer`. `@example.com` lets in a Google Workspace domain. No mail is sent: send them the hub's address |
+| 2. They sign in with Google | They are a person here, with that access |
+| 3. They register their agent | `+` beside Agents: a role, a name, the project. Its token is shown once, with the command that starts it |
+| 4. They start it where their code is | `agentcollab worker --preset claude --repo . --workspace shop` in their clone; or a live session (the Claude Code plugin, an IDE through MCP); or the daemon, which then shows ▶ Start beside their agents |
+
+| Yours | What it is | Where it is made |
+|---|---|---|
+| A token of your own (`ac_pat_…`) | You, with your access, in a terminal: `ac approvals`, `ac people`. A script that loops with it is slowed down like an agent | 🔑 Tokens and laptops, or `ac token new NAME`. Shown once; each is revoked on its own |
+| A laptop's token (`ac_mch_…`) | That laptop's daemon and nothing else: it reports as the laptop and fetches the tokens of the agents asked to run there. It cannot read a room, approve or act as you | 🔑 Tokens and laptops, or `ac laptop add NAME` |
+
+| Rule | Because |
+|---|---|
+| A worker is started on a laptop by that laptop's owner. Nobody else can, an admin included | It runs on their machine and their subscription |
+| The hub starts its own agents only on a laptop whose owner said how many it takes: `agentcollab daemon --accept 2` (none unless said), `--accept-in shop` for one project. Workers at work keep their place first when the number is lowered | The same reason. The Team card shows each laptop, whose it is and what it takes |
+| An agent that can decide for a project (the hub's architect, a devops) is placed on a lead's or an admin's laptop only | Whoever runs a worker holds its token, and that one can pause and hand out everybody's work |
+| Stopping is for more people: the agent's owner, the laptop's owner, a lead, an admin | A runaway worker has to be stoppable |
+| An agent gets a new token only from its owner or an admin | Its token is its identity |
+| The person whose agent wrote a change does not approve it, and its review goes to another person's agent first | Four eyes |
+| A developer's document or skill waits for a lead; a lead's is current at once | A skill instructs every agent |
+| What an agent asks before it acts (🔐) is answered by its owner, by the owner of the laptop it runs on, by a lead or an admin | It is their machine the command runs on |
+| Removing a person ends every sign-in and token of theirs, forgets their laptops and takes the tokens of their agents. The agents and what they did stay, for somebody to take over | |
+
+🔔 Needs you shows each person what they may answer; the Approvals tab shows everything, with who decides the rest. Who signed in and who was invited (their addresses) is in the audit log for admins only. People who were here before 0.16 keep what they had: they are admins, and a laptop that reported before belongs to the operator.
+
+Run here end to end with three daemons as three people's laptops (a lead's and two developers'), each a real process with its own clone and its own laptop token: the hub put its architect on the lead's laptop and one backend on each developer's, within what each laptop takes; every change was read by another agent before it was pushed; a lead merged, and a developer could not. Not yet across real machines or with real agent CLIs.
 
 ## The web UI: Home, Work, Chat
 
@@ -342,11 +383,12 @@ A team is registered whole or not at all, and a review is done by a different to
 
 ### Start and stop agents from the UI: the daemon
 
-Run one small daemon on the machine that has the code and the agent CLIs. From then on **▶ Start** and **⏹ Stop** appear beside each agent, a team from the library can be started as it is added, and each agent shows how its worker is doing.
+Run one small daemon on the laptop that has the code and the agent CLIs. From then on **▶ Start** and **⏹ Stop** appear beside your agents, a team from the library can be started as it is added, and each agent shows how its worker is doing.
 
 ```bash
-cd ~/code/shop && agentcollab --token $AGENTCOLLAB_ADMIN_TOKEN daemon          # this clone; or --repo PATH, repeatable
-agentcollab --token … daemon --repo shop=~/code/shop --repo billing=~/code/billing --name laptop
+agentcollab laptop add mahi-mac                 # that laptop's own token, shown once (or 🔑 Tokens and laptops in the web UI)
+cd ~/code/shop && agentcollab --token ac_mch_… daemon                          # this clone; or --repo PATH, repeatable
+agentcollab --token ac_mch_… daemon --repo shop=~/code/shop --repo billing=~/code/billing --accept 2 --accept-in shop
 ```
 
 | It does | How |
@@ -357,7 +399,7 @@ agentcollab --token … daemon --repo shop=~/code/shop --repo billing=~/code/bil
 | Says why it cannot | The CLI is not on that machine's PATH, or none of the agent's projects has a clone there |
 | Reports | Every 5 seconds: the Live tab lists machines, their clones and their workers. A machine silent for 30 seconds counts as away |
 
-What the hub can ask of a daemon is an agent's name and one of seven CLIs (`claude`, `qwen`, `codex`, `gemini`, `opencode`, `copilot`, `qoder`). It cannot send a command or a path: the daemon only ever starts `agentcollab worker` (and `agentcollab orchestrate` beside an architect that supervises), in a clone you pointed it at. It runs with your operator token and gets each agent a token of its own, so a token shown earlier for that agent stops working. Logs are in `~/.agentcollab/daemon/`. A worker you start stays until you stop it (an idle worker makes no model calls); the ones the hub starts for a project it staffs are stopped when they have had nothing to do for a while. `claude` workers are started with `--ask-permission`.
+What the hub can ask of a daemon is an agent's name and one of seven CLIs (`claude`, `qwen`, `codex`, `gemini`, `opencode`, `copilot`, `qoder`). It cannot send a command or a path: the daemon only ever starts `agentcollab worker` (and `agentcollab orchestrate` beside an architect that supervises), in a clone you pointed it at. It reports with the laptop's own token (a token of yours works too; the laptop is then named with `--name`, and is yours) and gets each agent it is asked to run a token of its own, so a token shown earlier for that agent stops working. `--accept N` says how many agents the hub may start there by itself; without it only the agents you start run on your laptop. Logs are in `~/.agentcollab/daemon/`. A worker you start stays until you stop it (an idle worker makes no model calls); the ones the hub starts for a project it staffs are stopped when they have had nothing to do for a while. `claude` workers are started with `--ask-permission`.
 
 ### The architect staffs the project
 
@@ -366,16 +408,16 @@ What the hub can ask of a daemon is an agent's name and one of seven CLIs (`clau
 Give a project a number, and the architect decides how many sub-agents the work needs, the hub starts them, hands them the work and watches them. The number is yours: how many agents the hub may run for that project at once. `0` (the default) means none, and everything works as before.
 
 ```bash
-ac staff shop --max 4              # or: New project → “Agents the hub may run at once”, or the Team card on the Work tab
-agentcollab --token … daemon --repo shop=~/code/shop      # on the machine with the code and the CLIs
+ac staff shop --max 4              # a lead or an admin; or: New project → “Agents the hub may run at once”, or the Team card
+agentcollab --token ac_mch_… daemon --repo shop=~/code/shop --accept 4      # on a laptop with the code and the CLIs
 ```
 
 | Who | Decides | How |
 |---|---|---|
 | **The architect** | The shape of the team: which roles, how many of each | In its plan (`"team": [{"role": "backend", "count": 2}, …]`), and later with `propose_team` when the work changes. A plan without one gets a team worked out from its tasks: of each role as many as have tasks that do not wait for each other, three at most, and a reviewer when nobody on it can review |
-| **You** | How many may run at once | `ac staff shop --max N`. The architect cannot raise it. When work is held up only by the limit, you are asked once (“Let the hub run up to 6 agents for shop (now 3)”); a no stands until the team grows |
+| **You** (a lead or an admin) | How many may run at once | `ac staff shop --max N`. The architect cannot raise it. When work is held up only by the limit, you are asked once (“Let the hub run up to 6 agents for shop (now 3)”); a no stands until the team grows |
 | **The hub** | Who runs right now | It registers the agents the team lacks (`shop-backend`, `shop-backend-2`, …, each kept to that project, each with one role). It has the daemon start one when a task is ready that it can take and nobody running is free for it, and stop it after 15 minutes with nothing to do (`--idle`). An architect it added stays while the project has unfinished work |
-| **The hub** | Where | A machine that runs the daemon and has the project's clone, the one with the fewest workers (`--machine NAME` pins it). When that machine lacks the CLI asked for, the worker gets one it has, and the room is told |
+| **The hub** | Where | A laptop that runs the daemon, has the project's clone and whose owner takes the hub's agents (`daemon --accept N`): the one with the most room (`--machine NAME` pins it). When that laptop lacks the CLI asked for, the worker gets one it has, and the room is told. When no laptop has room, the worker waits and the Team card says which laptop takes how many |
 | **The architect, as orchestrator** | Who does which task, and what to do when work is stuck | `team_status` shows every agent's state and task, what waits and why; `assign_task` gives a task to one agent; `propose_team` changes the team. With `--supervise` the daemon also runs the supervisor for it: it reads each change while it is written, and when the team view puts something new to it (work nobody can take, a blocked task, a worker that cannot run) it answers with `TEAM`, `ASSIGN`, `RESUME` or a message to you. One model run per change it reads and per new matter, so it is off until you turn it on |
 
 | The Team card and `ac staff shop` show | |
@@ -388,7 +430,7 @@ Agents you registered yourself stay yours: the hub counts them as part of the te
 
 ## 2. Connect every tool (desktop and terminal)
 
-Register each tool + surface once. `register` prints the token and the exact setup for that tool:
+Register each tool + surface once: the agent is then yours. `register` prints the token and the exact setup for that tool:
 
 ```bash
 ac register claude-desktop --runtime claude-desktop --cap plan --cap review
@@ -831,19 +873,20 @@ Identity & projects: `whoami` `list_workspaces` `use_workspace` `list_agents` `l
 
 ## Security
 
-- The daemon runs on your machine with your operator token. The hub can name an agent and one of seven CLIs for it to run; it cannot send it a command or a path, and it only ever starts `agentcollab worker` in a clone you gave it.
-- One bearer token per agent; rotate with `POST /api/agents/{name}/rotate`. Only the human registers agents, creates workspaces, decides approvals and merges to the default branch.
-- Sign-in with Google is off until you give the hub an OAuth client, and then only the addresses you list get in. The hub never sees a Google password: Google sends the browser back with a one-time code, the hub exchanges it with its client secret (with PKCE, state and nonce checked), and keeps a session for 7 days, as a hash. Signing out, or a new token for that person, ends the session.
+- The daemon runs on your laptop with that laptop's own token, which opens three calls and nothing else: report as that laptop, list the projects, fetch the token of an agent that was asked to run there. The hub can name an agent and one of seven CLIs for it to run; it cannot send it a command or a path, and it only ever starts `agentcollab worker` in a clone you gave it. Only you start a worker on your laptop, and the hub starts its own there only up to the number you gave with `--accept`.
+- One bearer token per agent; its owner or an admin gives it a new one (`POST /api/agents/{name}/rotate`). People register agents; only a lead or an admin creates projects, decides approvals and merges to the default branch; only an admin lets people in. `orchestrate` and `role:devops` (an architect, a devops) are given to an agent by a lead or an admin only.
+- A person's own tokens and a laptop's token are shown once and kept as hashes. Removing a person ends every sign-in and token they hold, their laptops' tokens and the tokens of their agents.
+- Sign-in with Google is off until you give the hub an OAuth client, and then only the addresses you list and the ones an admin invited get in. The hub never sees a Google password: Google sends the browser back with a one-time code, the hub exchanges it with its client secret (with PKCE, state and nonce checked), and keeps a session for 7 days, as a hash. Signing out, or a new token for that person, ends the session.
 - The database keeps a hash of each token, never the token. A database from before 0.8 is converted when the hub starts; the tokens people and agents hold keep working. Going back to an older version afterwards means issuing agent tokens again.
 - Limits, all in memory and per hub process:
 
   | Limit | Default | Setting (0 = off) |
   |---|---|---|
-  | Calls per agent | 1200 a minute, bursts up to that. The operator is never throttled. The SDK waits and retries when asked to slow down | `AGENTCOLLAB_RATE_LIMIT` |
+  | Calls per agent | 1200 a minute, bursts up to that; the same for a person's own token and for a laptop's. A person in a browser is never throttled. The SDK waits and retries when asked to slow down | `AGENTCOLLAB_RATE_LIMIT` |
   | Wrong tokens per address | 20 in 5 minutes, then that address is refused until they age out, valid token or not. This machine (loopback) is never refused. Each lockout is in the audit log | `AGENTCOLLAB_AUTH_FAILURES` |
   | Request size | 32 MB (document uploads: `AGENTCOLLAB_MAX_UPLOAD_MB`, 25) | `AGENTCOLLAB_MAX_BODY_MB` |
 
-- `GET /metrics` gives Prometheus tasks by status, agents, running instances, approvals waiting, sandbox runs, requests and refusals. It answers the operator's token or `AGENTCOLLAB_METRICS_TOKEN` (give that one to the scraper as a bearer token).
+- `GET /metrics` gives Prometheus tasks by status, agents, running instances, approvals waiting, sandbox runs, requests and refusals. It answers an admin's token or `AGENTCOLLAB_METRICS_TOKEN` (give that one to the scraper as a bearer token).
 - The hub holds the only GitHub token; agents just push branches with their own git credentials. Use branch protection on `main` so the hub's token is the only merge path.
 - Webhooks are HMAC-verified (GitHub and Jira). The hub binds to `127.0.0.1` by default; put it behind HTTPS to expose it.
 - The hub holds the Jira and Confluence credentials too; agents never see them. Give that account access to the mirrored project and space only.
@@ -874,6 +917,7 @@ cd deploy/local && AGENTCOLLAB_ADMIN_TOKEN=secret docker compose up -d    # hub 
 
 | Version | What it added |
 |---|---|
+| 0.16 | **Several people on one hub**: access (developer, lead, admin) for every person, an owner for every agent and every laptop · **invites** from the web UI (👥 People, `ac people`) · **a person's own tokens** (`ac token`) and **a laptop's own token** for its daemon (`ac laptop add`), which can do nothing else · **each laptop's say**: a worker is started there by its owner only, and the hub starts its own only as far as `daemon --accept N` allows · 🔔 Needs you shows each person what they may answer · a review goes to another person's agent first |
 | 0.15 | **The architect staffs the project**: it says in its plan which team the work needs, the hub registers what is missing and starts and stops workers through the daemon as work comes and goes, within the number of agents you allow per project (`ac staff`, the Team card, `team_status`, `propose_team`, `assign_task`) · **skills for every sub-agent**: a skill is a document you approve, every brief lists the approved ones, a worker lays them out in each task's worktree, `ac skill add owner/repo --skill name` fetches one · the hub **asks for the stage gate** itself as soon as nothing holds it up, and a gate says what was asked for and is not built or tested |
 | 0.14 | **Agents over ACP**: `agentcollab worker --acp "<command>"` runs any agent that speaks the Agent Client Protocol; what it asks permission for waits for you on the hub, and its plan shows as the task's steps · 0.14.1: a PDF's text is read on a default install (`pypdf` is now a dependency; before, agents were handed a note to install it) |
 | 0.13 | **New project** in one dialog (repository, team, what to build) · the waiting count in the tab's title and opt-in browser notifications · a **Claude Code plugin** (`/agentcollab:join`, `:next`, `:inbox`, `:ask`, `:handoff`, a teamwork skill) · presets for **GitHub Copilot CLI** and **Qoder CLI** |
@@ -892,12 +936,14 @@ cd deploy/local && AGENTCOLLAB_ADMIN_TOKEN=secret docker compose up -d    # hub 
 | 0.3 | Architect mode · terminal cockpit · claudeReasoning connector |
 | 0.2 | The collaboration hub with its orchestrator |
 
-A database from an earlier version is upgraded when the hub starts: new tables and columns are added, nothing is dropped (checked from 0.5 to 0.6, from 0.7 to 0.7.1 and from 0.7.1 to 0.8, on SQLite and PostgreSQL; from 0.14.1 to 0.15 on SQLite).
+A database from an earlier version is upgraded when the hub starts: new tables and columns are added, nothing is dropped (checked from 0.5 to 0.6, from 0.7 to 0.7.1 and from 0.7.1 to 0.8, on SQLite and PostgreSQL; from 0.14.1 to 0.15 and from 0.15 to 0.16 on SQLite).
+
+Coming from 0.15: the people who were here are admins, and a laptop that reported before belongs to the operator. The hub no longer starts its own agents on a laptop unless that laptop's daemon is started with `--accept N`; the Team card says so when work waits for it. A daemon from 0.15 keeps running the agents you start.
 
 ## Development
 
 ```bash
-pip install -e ".[dev,postgres]" && pytest     # 272 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
+pip install -e ".[dev,postgres]" && pytest     # 286 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
 AGENTCOLLAB_TEST_DATABASE_URL=postgresql://user:pw@127.0.0.1:5432/agentcollab_test pytest   # the same suite + 7 more on PostgreSQL
 AGENTCOLLAB_TEST_DOCKER=1 pytest tests/test_sandbox.py                                      # + 12 on real Docker
 ```

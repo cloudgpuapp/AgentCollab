@@ -1,6 +1,6 @@
 <h3 style="margin-top:0">Add agents</h3>
-<p class="sub">Pick a ready-made team or one agent. Each gets its role, a name and a token. {% if machines %}The daemon on {{ machines[0].name }} can start them for you.{% else %}You start it on the machine that has the code, or run <code>agentcollab daemon --repo .</code> there once and start agents from here.{% endif %}</p>
-<h4>A team</h4><div class="lib">{% for t in lib.teams %}<form class="card" hx-post="/ui/library/team" hx-target="#modal-body">
+<p class="sub">Pick a ready-made team or one agent. Each gets its role, a name and a token, and is yours: you start it, on your laptop. {% if machines %}The daemon on {{ machines[0].name }} can start them for you.{% else %}Start it on the laptop that has the code, or run <code>agentcollab daemon --repo .</code> there once (its token: 🔑 Tokens and laptops) and start agents from here.{% endif %}</p>
+<h4>A team</h4><div class="lib">{% for t in lib.teams %}{% set locked = not me.decides and (t.members|map(attribute='roles')|sum(start=[])|select('in', lead_roles)|list) %}<form class="card" hx-post="/ui/library/team" hx-target="#modal-body">
   <header><b>{{ t.title }}</b><span class="sub">{{ t.members|length }} agents</span></header>
   <p class="sub">{{ t.about }}</p>
   <ul class="members">{% for m in t.members %}<li><b>{{ m.name }}</b> <span class="sub">{{ m.roles|join(', ') }} on {{ m.preset }}</span></li>{% endfor %}</ul>
@@ -8,7 +8,7 @@
   <div class="row"><select name="ws" aria-label="Project"><option value="">Any project</option>{% for w in workspaces %}<option>{{ w.name }}</option>{% endfor %}</select>
   <input name="prefix" placeholder="Name prefix, e.g. shop-" aria-label="Name prefix" pattern="[A-Za-z0-9_.\-]*"></div>
   {% if machines %}<label class="check"><input type="checkbox" name="start" value="{{ machines[0].name }}" checked> Start them on {{ machines[0].name }}</label>{% endif %}
-  <div class="row"><button class="primary">Add this team</button></div></form>{% endfor %}</div>
+  <div class="row">{% if locked %}<span class="sub">🔒 It has {{ locked|unique|join(' and ') }}, which can decide for a project: a lead or an admin adds this team.</span>{% else %}<button class="primary">Add this team</button>{% endif %}</div></form>{% endfor %}</div>
 <h4>One agent</h4><div class="lib">{% for a in lib.agents %}<form class="card" hx-post="/ui/library/agent" hx-target="#modal-body">
   <header><b>{{ a.title }}</b><span class="pill">{{ a.tier }}</span></header>
   <p class="sub">{{ a.about }}</p><p class="sub">Done when: {{ a.done }}</p>
@@ -17,5 +17,5 @@
   <select name="preset" aria-label="CLI">{% for p in lib.presets %}<option{% if p == a.preset %} selected{% endif %}>{{ p }}</option>{% endfor %}</select>
   <select name="ws" aria-label="Project"><option value="">Any project</option>{% for w in workspaces %}<option>{{ w.name }}</option>{% endfor %}</select></div>
   {% if machines %}<label class="check"><input type="checkbox" name="start" value="{{ machines[0].name }}" checked> Start it on {{ machines[0].name }}</label>{% endif %}
-  <div class="row"><button class="primary">Add {{ a.role }}</button></div></form>{% endfor %}</div>
+  <div class="row">{% if not me.decides and a.role in lead_roles %}<span class="sub">🔒 It can decide for a project: a lead or an admin adds it.</span>{% else %}<button class="primary">Add {{ a.role }}</button>{% endif %}</div></form>{% endfor %}</div>
 <p class="sub">A tool that is not a hands-off worker (Claude Desktop, an IDE)? <a hx-get="/ui/modal/new-agent" hx-target="#modal-body">Register it by hand</a>.</p>

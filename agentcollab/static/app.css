@@ -246,3 +246,12 @@ a.btn.primary { background: var(--accent); color: var(--on-accent); border-color
   .answer { flex-wrap: wrap; }
 }
 @media (prefers-reduced-motion: reduce) { aside { transition: none; } }
+
+/* ---- people, their tokens and laptops ---- */
+.said { color: var(--ok); border-left: 3px solid var(--ok); background: #e8f5ec; padding: 8px 10px; border-radius: 4px; font-weight: 700; }
+.card.once { background: #fff6dc; border-color: #e6cf8f; }
+.card.once pre { white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; background: var(--panel); }
+tr.gone td { color: var(--muted); }
+form.inline select { width: auto; padding: 3px 6px; }
+form.invite { display: grid; grid-template-columns: minmax(0, 2fr) auto minmax(0, 1fr) auto; gap: 6px; }
+@media (max-width: 700px) { form.invite { grid-template-columns: 1fr; } }

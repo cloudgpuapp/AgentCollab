@@ -1,0 +1,23 @@
+<h3 style="margin-top:0">🔑 Tokens and laptops</h3>
+{% if error %}<p class="error">⚠️ {{ error }}</p>{% endif %}
+{% if made and made.kind == 'token' %}<div class="card once"><p><b>Your new token{% if made.name %} “{{ made.name }}”{% endif %}</b>, shown this once:</p><pre>{{ made.token }}</pre>
+  <p class="sub">It is you, with your access ({{ me.access }}): keep it like a password. In a terminal:</p>
+  <pre>export AGENTCOLLAB_URL={{ url }} AGENTCOLLAB_TOKEN={{ made.token }}
+agentcollab approvals</pre></div>
+{% elif made %}<div class="card once"><p><b>The token of the laptop “{{ made.name }}”</b>, shown this once:</p><pre>{{ made.token }}</pre>
+  <p class="sub">On that laptop, in a clone of the project (or with <code>--repo NAME=PATH</code>, repeatable):</p>
+  <pre>agentcollab --url {{ url }} --token {{ made.token }} daemon --accept 2</pre>
+  <p class="sub">This token can report as that laptop and fetch the tokens of the agents asked to run there. It cannot approve, read rooms or act as you. <code>--accept 2</code>: the hub may start two agents there by itself; leave it out and only the agents you start run there.</p></div>{% endif %}
+<h4>Your tokens</h4>
+<p class="sub">For <code>agentcollab</code> in a terminal. Each one is you, with your access.</p>
+{% for t in tokens %}<div class="rule"><b>{{ t.name or 'token ' ~ t.id }}</b> <span class="sub">made {{ t.created_at|since }}, {{ 'last used ' ~ (t.last_used|since) if t.last_used else 'never used' }}</span>
+  <button class="quiet" hx-post="/ui/tokens/{{ t.id }}/revoke" hx-target="#modal-body" hx-confirm="Revoke this token? What uses it stops working.">Revoke</button></div>
+{% else %}<p class="sub">None yet.</p>{% endfor %}
+<form class="answer" hx-post="/ui/tokens" hx-target="#modal-body"><input name="name" placeholder="What is it for? e.g. laptop terminal" aria-label="What the token is for" maxlength="60"><button class="primary">New token</button></form>
+<h4 style="margin-top:18px">Your laptops</h4>
+<p class="sub">A laptop that runs <code>agentcollab daemon</code> starts your agents when you press ▶ Start, and as many of the hub's agents as you allow with <code>--accept N</code>. Agents run with the CLI logins on that laptop.</p>
+{% for m in laptops %}<div class="rule"><span class="dot {{ 'online' if m.online else '' }}"></span> <b>{{ m.name }}</b> <span class="sub">{{ 'reporting' if m.online else ('last heard from ' ~ (m.last_seen|since)) if m.last_seen else 'has not reported yet' }} · {% if m.accept %}takes {{ m.accept }} of the hub’s agents{% if m.accept_in %} in {{ m.accept_in|join(', ') }}{% endif %}{% else %}takes none of the hub’s agents{% endif %} · {{ m.running }} running{% if m.clis %} · {{ m.clis|join(', ') }}{% endif %}</span>
+  <button class="quiet" hx-post="/ui/laptops/{{ m.name|urlencode }}/remove" hx-target="#modal-body" hx-confirm="Forget {{ m.name }}? Its token stops working and what runs there is no longer asked for.">Forget</button></div>
+{% else %}<p class="sub">None yet.</p>{% endfor %}
+<form class="answer" hx-post="/ui/laptops" hx-target="#modal-body"><input name="name" placeholder="A name for the laptop, e.g. mahi-mac" aria-label="Laptop name" required pattern="[A-Za-z0-9_.\-]+" maxlength="64"><button class="primary">Token for a laptop</button></form>
+<p class="sub">Asking again for a laptop you have replaces its token.</p>

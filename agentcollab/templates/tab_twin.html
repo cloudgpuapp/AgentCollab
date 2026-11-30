@@ -6,7 +6,7 @@
   <div class="sub">Jira: {% if twin.jira.connected %}{{ twin.jira.site }} · {% if j %}project <b>{{ j.project }}</b>{% if j.import_label %} · issues labelled <b>{{ j.import_label }}</b> become tasks{% endif %}{% else %}no project set{% endif %}{% else %}not connected (start the hub with JIRA_URL, JIRA_EMAIL, JIRA_TOKEN){% endif %}</div>
   <div class="sub">Confluence: {% if twin.confluence.connected %}{{ twin.confluence.site }} · {% if c %}space <b>{{ c.space }}</b>{% if c.parent %} under page {{ c.parent }}{% endif %}{% else %}no space set{% endif %}{% else %}not connected{% endif %}</div>
   {% if twin.last %}<div class="sub">Last sync {{ twin.last.at|ago }}: {{ twin.last.created }} created, {{ twin.last.updated }} updated, {{ twin.last.imported }} imported{% for e in twin.last.errors %}<br><span style="color:var(--bad)">{{ e }}</span>{% endfor %}</div>{% endif %}
-  {% if me.kind == 'human' %}<form hx-post="/ui/workspace/{{ ws }}/twin?room={{ room|urlencode }}" hx-target="#panel" hx-swap="outerHTML" style="margin-top:10px">
+  {% if me.decides %}<form hx-post="/ui/workspace/{{ ws }}/twin?room={{ room|urlencode }}" hx-target="#panel" hx-swap="outerHTML" style="margin-top:10px">
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
       <label class="sub">Jira project key<input name="jira_project" placeholder="APP" value="{{ j.project or '' }}" style="width:100%"></label>
       <label class="sub">Issues with this label become tasks<input name="import_label" placeholder="(none)" value="{{ j.import_label if j else 'agent-ready' }}" style="width:100%"></label>

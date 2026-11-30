@@ -15,6 +15,7 @@ import time
 from typing import Any
 
 from .db import add_missing_columns, connect, schema_columns
+from .people import ACCESS, MACHINE_TOKEN, PERSON_TOKEN
 from .permissions import DECISIONS, SAID, allows, denies
 
 # runtime -> (vendor, surface). Desktop and terminal versions of one tool are separate agents.
@@ -62,7 +63,29 @@ create table if not exists agents(
     token text unique not null,                   -- its hash (sha256:…), never the token itself
     status text not null default 'offline',
     last_seen real,
-    created_at real not null
+    created_at real not null,
+    owner text not null default '',               -- an agent: the person who registered it ('agentcollab': the hub)
+    access text not null default '',              -- a person: developer | lead | admin
+    disabled integer not null default 0           -- a person who was removed: no sign-in, no token works
+);
+create table if not exists person_tokens(       -- a person's own tokens, for a terminal: made and revoked by them
+    id integer primary key,
+    person text not null,
+    name text not null default '',                -- what the person called it ("laptop")
+    token text not null,                          -- its hash (sha256:…), never the token itself
+    created_at real not null,
+    last_used real
+);
+create index if not exists ix_person_tokens_token on person_tokens(token);
+create table if not exists invites(             -- who an admin let in: an address, or '@domain', and with which access
+    id integer primary key,
+    email text not null,
+    access text not null default 'developer',
+    name text not null default '',                -- the person this address is here, if the admin said
+    invited_by text not null,
+    created_at real not null,
+    accepted_at real,
+    accepted_by text
 );
 create table if not exists rooms(
     id integer primary key,
@@ -219,7 +242,11 @@ create table if not exists machines(            -- a daemon on somebody's comput
     repos text not null default '{}',             -- project -> where its clone is on that machine
     report text not null default '[]',            -- per worker: agent, project, state, since, restarts, error
     clis text not null default '[]',              -- the agent CLIs found on that machine's PATH
-    last_seen real not null
+    last_seen real not null,
+    owner text not null default '',               -- the person whose laptop it is: who first reported as it
+    token text not null default '',               -- the hash of the laptop's own token, when it was given one
+    accept integer not null default 0,            -- how many agents the hub may start here by itself (0: none)
+    accept_in text not null default '[]'          -- ... and for which projects ([]: every project it has a clone of)
 );
 create table if not exists permission_rules(    -- a person's standing answer to an agent's permission requests
     id integer primary key,
@@ -383,7 +410,7 @@ def _row(r: dict | None) -> dict[str, Any] | None:
         return None
     d = dict(r)
     for k in ("capabilities", "mentions", "depends_on", "requires", "workspaces", "required_checks", "paths",
-              "violations", "roles", "options", "report", "clis"):
+              "violations", "roles", "options", "report", "clis", "accept_in"):
         if k in d and isinstance(d[k], str):
             d[k] = json.loads(d[k])
     if d.get("plan"):
@@ -396,7 +423,7 @@ def _row(r: dict | None) -> dict[str, Any] | None:
     if isinstance(d.get("services"), str):
         d["services"] = json.loads(d["services"])
     for k in ("ci_required", "review_required", "pre_push_review", "has_live_diff", "ask_permission", "managed",
-              "supervise"):
+              "supervise", "disabled"):
         if k in d:
             d[k] = bool(d[k])
     d.pop("token", None)
@@ -471,10 +498,16 @@ class Store:
     def register_agent(
         self, name: str, runtime: str = "custom", capabilities: list[str] | None = None, kind: str = "agent",
         token: str | None = None, workspaces: list[str] | None = None, roles: list[str] | None = None,
+        owner: str = "", access: str = "",
     ) -> tuple[dict, str]:
+        """An agent (with the person it belongs to), or a person (with their access: developer unless said)."""
         check_name(name, "agent name")
         if kind not in ("agent", "human"):
             raise StoreError("kind must be 'agent' or 'human'")
+        access = (access or "developer") if kind == "human" else ""
+        if access and access not in ACCESS:
+            raise StoreError(f"access must be one of {', '.join(ACCESS)}")
+        owner = owner if kind == "agent" else ""
         vendor, surface = RUNTIMES.get(runtime, ("custom", "terminal"))
         token = token or "ac_" + secrets.token_urlsafe(24)
         for w in workspaces or []:
@@ -488,10 +521,10 @@ class Store:
         try:
             self._x(
                 "insert into agents(name, kind, runtime, vendor, surface, capabilities, workspaces, roles, token,"
-                " created_at) values(?,?,?,?,?,?,?,?,?,?)",
+                " created_at, owner, access) values(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (name, kind, runtime, vendor, surface, json.dumps(sorted(set(capabilities or []))),
                  json.dumps(sorted(set(workspaces or []))), json.dumps(sorted(set(roles or []))), _kept(token),
-                 _now()),
+                 _now(), owner, access),
             )
         except self.db.integrity_error as exc:
             raise StoreError(f"agent {name!r} already exists", 409) from exc
@@ -529,11 +562,138 @@ class Store:
         return token
 
     def agent_by_token(self, token: str) -> dict | None:
+        """Who presents this token: an agent, or a person (the operator's token, a sign-in, or one of the tokens
+        they made for a terminal). Nothing a removed person holds is worth anything. A laptop's token is not
+        looked up here: it is no agent and no person (see machine_by_token)."""
+        scripted = False
         r = self._q("select * from agents where token=?", (_kept(token),))
         if not r and token.startswith(LOGIN_PREFIX):              # a browser session started by signing in
             live = self._q("select agent from logins where token=? and expires_at > ?", (_kept(token), _now()))
             r = self._q("select * from agents where name=? and kind='human'", (live[0]["agent"],)) if live else []
-        return _row(r[0]) if r else None
+        elif not r and token.startswith(PERSON_TOKEN):            # one a person made for their terminal
+            own = self._q("select id, person, last_used from person_tokens where token=?", (_kept(token),))
+            r = self._q("select * from agents where name=? and kind='human'", (own[0]["person"],)) if own else []
+            if r and (own[0]["last_used"] or 0) < _now() - 60:    # when it was last used, to the minute
+                self._x("update person_tokens set last_used=? where id=?", (_now(), own[0]["id"]))
+            scripted = True
+        a = _row(r[0]) if r else None
+        if a and scripted:
+            a["scripted"] = True        # a token in a terminal or a script, not a browser: the hub may slow it down
+        return None if a and a["disabled"] else a
+
+    # ---------- people: their access, their own tokens, who was let in ----------
+    def people(self) -> list[dict]:
+        return [_row(r) for r in self._q("select * from agents where kind='human' order by name")]
+
+    def require_person(self, name: str) -> dict:
+        a = self.get_agent(name)
+        if not a or a["kind"] != "human":
+            raise StoreError(f"no person {name!r} here", 404)
+        return a
+
+    def set_access(self, name: str, access: str) -> dict:
+        if access not in ACCESS:
+            raise StoreError(f"access must be one of {', '.join(ACCESS)}")
+        self.require_person(name)
+        self._x("update agents set access=?, disabled=0 where name=?", (access, name))
+        return self.get_agent(name)
+
+    def upgrade_people(self, operator: str) -> None:
+        """People from before there was access keep what they had (everything), and the operator is an admin."""
+        self._x("update agents set access='admin' where kind='human' and access=''")
+        self._x("update agents set access='admin', disabled=0 where name=? and kind='human'", (operator,))
+        self._x("update machines set owner=? where owner=''", (operator,))     # only the operator ran daemons then
+
+    def remove_person(self, name: str) -> dict:
+        """Nothing this person holds works any more: sign-ins, their own tokens, their laptops' tokens and the
+        tokens of the agents they own. The agents stay, for somebody else to take over; what they did stays too."""
+        self.require_person(name)
+        self._x("update agents set disabled=1, token=? where name=?",
+                (_kept("ac_" + secrets.token_urlsafe(24)), name))
+        self._x("delete from logins where agent=?", (name,))
+        self._x("delete from person_tokens where person=?", (name,))
+        for m in self._q("select name from machines where owner=?", (name,)):
+            self.remove_machine(m["name"])
+        for a in self._q("select name from agents where kind='agent' and owner=?", (name,)):
+            self.rotate_token(a["name"])
+        return self.get_agent(name)
+
+    def emails_of(self, name: str) -> list[str]:
+        return sorted({r["email"] for r in self._q("select email from identities where agent=?", (name,))
+                       if r["email"]})
+
+    def set_owner(self, agent: str, owner: str) -> dict:
+        a = self.get_agent(agent)
+        if not a or a["kind"] != "agent":
+            raise StoreError(f"no agent {agent!r}", 404)
+        if owner:
+            self.require_person(owner)
+        self._x("update agents set owner=? where name=?", (owner, agent))
+        return self.get_agent(agent)
+
+    MAX_PERSON_TOKENS = 20
+
+    def add_person_token(self, person: str, name: str = "") -> tuple[dict, str]:
+        """A token of this person's own, for `ac` in a terminal. Shown once; only its hash is kept."""
+        self.require_person(person)
+        if len(self.list_person_tokens(person)) >= self.MAX_PERSON_TOKENS:
+            raise StoreError(f"{self.MAX_PERSON_TOKENS} tokens already: revoke one you no longer use", 409)
+        token = PERSON_TOKEN + secrets.token_urlsafe(32)
+        tid = self._insert("insert into person_tokens(person, name, token, created_at) values(?,?,?,?)",
+                           (person, (name or "").strip()[:60], _kept(token), _now()))
+        return next(t for t in self.list_person_tokens(person) if t["id"] == tid), token
+
+    def list_person_tokens(self, person: str) -> list[dict]:
+        return [dict(r) for r in self._q("select id, person, name, created_at, last_used from person_tokens"
+                                         " where person=? order by id", (person,))]
+
+    def remove_person_token(self, person: str, tid: int) -> None:
+        if not self._q("select id from person_tokens where id=? and person=?", (tid, person)):
+            raise StoreError(f"no token {tid} of {person}", 404)
+        self._x("delete from person_tokens where id=?", (tid,))
+
+    def add_invite(self, email: str, access: str, by: str, name: str = "") -> dict:
+        """Let an address (or everybody at '@domain') sign in, with this access when they first do."""
+        email = (email or "").strip().lower()
+        if access not in ACCESS:
+            raise StoreError(f"access must be one of {', '.join(ACCESS)}")
+        if not re.match(r"^([^@\s,;=]+)?@[^@\s,;=]+\.[^@\s,;=]+$", email):
+            raise StoreError("give an address (ann@example.com) or a whole domain (@example.com)")
+        if name:
+            if email.startswith("@"):
+                raise StoreError("a whole domain cannot be one person: leave the name out")
+            check_name(name, "person's name")
+            a = self.get_agent(name)
+            if a and a["kind"] != "human":
+                raise StoreError(f"{name!r} is an agent here, not a person", 409)
+        if self._q("select id from invites where email=?", (email,)):
+            raise StoreError(f"{email} is invited already", 409)
+        iid = self._insert("insert into invites(email, access, name, invited_by, created_at) values(?,?,?,?,?)",
+                           (email, access, name or "", by, _now()))
+        return dict(self._q("select * from invites where id=?", (iid,))[0])
+
+    def list_invites(self) -> list[dict]:
+        return [dict(r) for r in self._q("select * from invites order by id")]
+
+    def remove_invite(self, iid: int) -> dict:
+        r = self._q("select * from invites where id=?", (iid,))
+        if not r:
+            raise StoreError(f"no invite {iid}", 404)
+        if r[0]["accepted_at"] and not r[0]["email"].startswith("@"):
+            raise StoreError(f"{r[0]['email']} has signed in as {r[0]['accepted_by']}: remove the person instead", 409)
+        self._x("delete from invites where id=?", (iid,))
+        return dict(r[0])
+
+    def invite_for(self, email: str, domain: str = "") -> dict | None:
+        """The invite that lets this address in: its own first, then one for its Google Workspace domain."""
+        r = self._q("select * from invites where email=?", (email.lower(),))
+        if not r and domain and email.lower().endswith("@" + domain.lower()):
+            r = self._q("select * from invites where email=?", ("@" + domain.lower(),))
+        return dict(r[0]) if r else None
+
+    def accept_invite(self, iid: int, person: str) -> None:
+        self._x("update invites set accepted_at=?, accepted_by=? where id=? and accepted_at is null",
+                (_now(), person, iid))
 
     # ---------- sign-in: a person's browser session, and which outside account is which person ----------
     def start_login(self, agent: str, via: str, email: str = "", seconds: float = LOGIN_SECONDS) -> str:
@@ -560,21 +720,22 @@ class Store:
                 (provider, subject, email, agent, _now()))
         return self.identity(provider, subject)
 
-    def person_for(self, wanted: str | None, email: str) -> dict:
+    def person_for(self, wanted: str | None, email: str, access: str = "developer") -> dict:
         """The person a newly seen account becomes. `wanted` is the name the operator gave that address: an
         existing person of that name is that person. Without one, a new person is made, named after the
-        address, and never an existing one: a name that happens to match is not a reason to hand over an account."""
+        address, and never an existing one: a name that happens to match is not a reason to hand over an account.
+        `access` is what a new person gets; somebody who is here already keeps theirs."""
         if wanted:
             a = self.get_agent(check_name(wanted, "person's name"))
             if a and a["kind"] != "human":
                 raise StoreError(f"{wanted!r} is an agent here, not a person", 409)
-            return a or self.register_agent(wanted, runtime="web", kind="human")[0]
+            return a or self.register_agent(wanted, runtime="web", kind="human", access=access)[0]
         base = re.sub(r"[^A-Za-z0-9_.-]+", "-", email.split("@")[0]).strip("-.")[:56] or "person"
         name, n = base, 1
         while self.get_agent(name):
             n += 1
             name = f"{base}-{n}"
-        return self.register_agent(name, runtime="web", kind="human")[0]
+        return self.register_agent(name, runtime="web", kind="human", access=access)[0]
 
     def get_agent(self, name: str) -> dict | None:
         r = self._q("select * from agents where name=?", (name,))
@@ -599,15 +760,19 @@ class Store:
         return names
 
     def pick_reviewer(self, author: str) -> str:
-        """Best reviewer for an author's PR: an agent with the 'review' capability, preferring a different vendor
-        (a second model family catches different mistakes) and someone online. 'any' if nobody fits."""
-        a = self.get_agent(author) or {"vendor": ""}
+        """Best reviewer for an author's PR: an agent with the 'review' capability, preferring one that belongs
+        to another person than the author does (four eyes), then a different vendor (a second model family
+        catches different mistakes) and someone online. 'any' if nobody fits."""
+        a = self.get_agent(author) or {"vendor": "", "owner": ""}
         cands = [x for x in self.list_agents()
                  if x["kind"] == "agent" and x["name"] != author and "review" in x["capabilities"]]
         if not cands:
             return "any"
         rank = {"online": 0, "idle": 0, "busy": 1, "offline": 2}
-        cands.sort(key=lambda x: (x["vendor"] == a["vendor"], rank.get(x["status"], 2), x["name"]))
+        from .people import HUB
+        own = a["owner"] if a["owner"] not in ("", HUB) else None       # the hub's own agents are nobody's pair
+        cands.sort(key=lambda x: (own is not None and x["owner"] == own, x["vendor"] == a["vendor"],
+                                  rank.get(x["status"], 2), x["name"]))
         return cands[0]["name"]
 
     # ---------- rooms ----------
@@ -1545,19 +1710,67 @@ class Store:
         self._x("delete from fleet where agent=?", (agent,))
 
     def machine_seen(self, name: str, host: str, version: str, repos: dict, report: list,
-                     clis: list[str] | None = None) -> dict:
+                     clis: list[str] | None = None, owner: str = "", accept: int = 0,
+                     accept_in: list[str] | None = None) -> dict:
+        """A laptop's daemon reported. Whose laptop it is and its token stay as they are; a laptop nobody owns
+        yet becomes `owner`'s. `accept`: how many agents the hub may start there by itself, in which projects."""
         check_name(name, "machine name")
-        self._x("delete from machines where name=?", (name,))
-        self._x("insert into machines(name, host, version, repos, report, clis, last_seen) values(?,?,?,?,?,?,?)",
-                (name, host[:200], version[:40], json.dumps(repos), json.dumps(report),
-                 json.dumps(sorted({str(c)[:40] for c in clis or []})), _now()))
-        return self.list_machines()[[m["name"] for m in self.list_machines()].index(name)]
+        said = (host[:200], version[:40], json.dumps(repos), json.dumps(report),
+                json.dumps(sorted({str(c)[:40] for c in clis or []})), _now(), max(0, int(accept)),
+                json.dumps(sorted({str(w)[:64] for w in accept_in or []})))
+        if self.get_machine(name):
+            self._x("update machines set host=?, version=?, repos=?, report=?, clis=?, last_seen=?, accept=?,"
+                    " accept_in=? where name=?", (*said, name))
+            if owner:
+                self._x("update machines set owner=? where name=? and owner=''", (owner, name))
+        else:
+            self._x("insert into machines(host, version, repos, report, clis, last_seen, accept, accept_in, name,"
+                    " owner) values(?,?,?,?,?,?,?,?,?,?)", (*said, name, owner))
+        return self.get_machine(name)
+
+    def get_machine(self, name: str) -> dict | None:
+        return next((m for m in self.list_machines() if m["name"] == name), None)
 
     def list_machines(self) -> list[dict]:
         out = [_row(r) for r in self._q("select * from machines order by name")]
         for m in out:
             m["online"] = _now() - m["last_seen"] < self.MACHINE_ALIVE
         return out
+
+    def claim_machine(self, name: str, owner: str) -> tuple[dict, str]:
+        """A token for this laptop's daemon. The laptop becomes `owner`'s if it is nobody's; a token it had
+        stops working. Only its hash is kept."""
+        check_name(name, "machine name")
+        m = self.get_machine(name)
+        if m and m["owner"] and m["owner"] != owner:
+            raise StoreError(f"the laptop {name!r} is {m['owner']}'s: pick another name", 409)
+        token = MACHINE_TOKEN + secrets.token_urlsafe(32)
+        if m:
+            self._x("update machines set owner=?, token=? where name=?", (owner, _kept(token), name))
+        else:       # known before it ever reported: last seen never
+            self._x("insert into machines(name, last_seen, owner, token) values(?,?,?,?)",
+                    (name, 0, owner, _kept(token)))
+        return self.get_machine(name), token
+
+    def reserve_machine(self, name: str, owner: str) -> dict:
+        """A laptop that has not reported yet, named by the person who will run its daemon: theirs from now."""
+        check_name(name, "machine name")
+        if not self.get_machine(name):
+            self._x("insert into machines(name, last_seen, owner) values(?,?,?)", (name, 0, owner))
+        return self.get_machine(name)
+
+    def machine_by_token(self, token: str) -> dict | None:
+        if not token or not token.startswith(MACHINE_TOKEN):
+            return None
+        r = self._q("select name from machines where token=?", (_kept(token),))
+        return self.get_machine(r[0]["name"]) if r else None
+
+    def remove_machine(self, name: str) -> None:
+        """Forget a laptop: its token stops working, and what was asked to run there is no longer asked for
+        (the hub finds another laptop for the workers it runs itself)."""
+        self._x("update fleet set machine='', desired='stop' where machine=? and managed=1", (name,))
+        self._x("delete from fleet where machine=? and managed=0", (name,))
+        self._x("delete from machines where name=?", (name,))
 
     def fleet_view(self) -> dict:
         """Who is asked to run where, and how each worker is doing as its machine last said."""

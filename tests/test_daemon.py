@@ -152,7 +152,7 @@ def test_start_and_stop_in_the_ui(machine, hub, admin, agent):
     assert c.post("/ui/login", data={"token": ADMIN}).status_code == 303
     assert "▶ Start" not in c.get("/").text                               # no machine: nothing to start on
     r = c.post("/ui/fleet/qwen/start", headers=HX)
-    assert "No machine has a daemon running" in r.text
+    assert "None of your laptops runs the daemon" in r.text
     assert "agentcollab daemon --repo ." in c.get("/ui/panel/live?room=general").text
     machine.step()
     side = c.get("/ui/sidebar").text
@@ -187,7 +187,7 @@ def test_start_and_stop_in_the_ui(machine, hub, admin, agent):
 def test_the_daemon_command_finds_its_project_or_says_what_to_do(hub, admin, agent, tmp_path, monkeypatch, capsys):
     admin.create_workspace("shop", "mahi80/shop")
     worker = agent("qwen", "qwen-code")
-    with pytest.raises(SystemExit, match="runs as the operator"):
+    with pytest.raises(SystemExit, match="this is an agent's token"):
         cli.main(["--url", hub, "--token", worker.token, "daemon", "--repo", str(tmp_path)])
     with pytest.raises(SystemExit, match="not the clone of a project on this hub"):
         cli.main(["--url", hub, "--token", ADMIN, "daemon", "--repo", str(tmp_path)])

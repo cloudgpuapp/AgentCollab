@@ -10,6 +10,6 @@
   {% for v in t.violations %}<div class="sub" style="color:var(--warn)">⚠️ {{ v.rule }}: {{ v.detail }}</div>{% endfor %}
   {% if t.detail %}<div class="result">{{ t.detail }}</div>{% endif %}{% if t.result %}<div class="result">{{ t.result }}</div>{% endif %}
   <div class="row">{% if t.branch or t.live_diff_at %}<button hx-get="/ui/diff/task/{{ t.id }}" hx-target="#modal-body">🔍 View changes</button>{% endif %}
-  {% if me.kind == 'human' and t.status == 'claimed' %}<button hx-post="/ui/task/{{ t.id }}/pause?room={{ room|urlencode }}&back={{ back|default('tasks') }}" hx-prompt="Why pause?" hx-target="#panel" hx-swap="outerHTML">Pause</button>{% endif %}
-  {% if me.kind == 'human' and t.status == 'blocked' %}<button hx-post="/ui/task/{{ t.id }}/resume?room={{ room|urlencode }}&back={{ back|default('tasks') }}" hx-target="#panel" hx-swap="outerHTML">Resume</button>{% endif %}
-  {% if t.status in ('claimed', 'failed', 'blocked') %}<button hx-post="/ui/task/{{ t.id }}/reopen?room={{ room|urlencode }}&back={{ back|default('tasks') }}" hx-target="#panel" hx-swap="outerHTML">Reopen</button>{% endif %}</div></div>
+  {% set mine = me.decides or t.created_by == me.name or (t.claimed_by and t.claimed_by in me.mine) %}{% if mine and t.status == 'claimed' %}<button hx-post="/ui/task/{{ t.id }}/pause?room={{ room|urlencode }}&back={{ back|default('tasks') }}" hx-prompt="Why pause?" hx-target="#panel" hx-swap="outerHTML">Pause</button>{% endif %}
+  {% if mine and t.status == 'blocked' %}<button hx-post="/ui/task/{{ t.id }}/resume?room={{ room|urlencode }}&back={{ back|default('tasks') }}" hx-target="#panel" hx-swap="outerHTML">Resume</button>{% endif %}
+  {% if mine and t.status in ('claimed', 'failed', 'blocked') %}<button hx-post="/ui/task/{{ t.id }}/reopen?room={{ room|urlencode }}&back={{ back|default('tasks') }}" hx-target="#panel" hx-swap="outerHTML">Reopen</button>{% endif %}</div></div>

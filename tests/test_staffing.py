@@ -44,7 +44,8 @@ def machine(admin, hub, tmp_path, monkeypatch):
         def as_agent(self, name):
             """The agent as its worker on this machine would talk to the hub."""
             return Client(hub, self.tokens[name], workspace="shop", client="worker:test", instance=f"laptop:{name}")
-    d = Fake(admin, {"shop": str(tmp_path / "shop")}, name="laptop", log_dir=tmp_path / "logs", log=lambda *_: None)
+    d = Fake(admin, {"shop": str(tmp_path / "shop")}, name="laptop", log_dir=tmp_path / "logs", log=lambda *_: None,
+             accept=16)
     d.started, d.has = started, has
     yield d
     d.shutdown()
@@ -176,9 +177,9 @@ def test_a_team_beyond_the_limit_is_put_to_a_person_once(admin, agent, hub):
     lead = Client(hub, admin.register("lead", "claude-code", roles=["architect"], workspaces=["shop"])["token"])
     coder = agent("coder", "qwen-code", workspaces=["shop"])
     team = [{"role": "backend", "count": 2}, {"role": "qa"}]
-    with pytest.raises(HubError, match="only a person or an orchestrator of shop"):
+    with pytest.raises(HubError, match="only a lead, an admin or an orchestrator of shop"):
         coder.propose_team("shop", team)
-    with pytest.raises(HubError, match="only a person or an orchestrator of blog"):
+    with pytest.raises(HubError, match="only a lead, an admin or an orchestrator of blog"):
         lead.propose_team("blog", team)
     with pytest.raises(HubError, match="no role 'wizard'"):
         lead.propose_team("shop", [{"role": "wizard"}])
@@ -237,7 +238,7 @@ def test_the_orchestrator_hands_out_the_projects_work(admin, agent, hub):
     agent("other", "codex-cli", workspaces=[])
     t = admin.create_task("shop", "Orders API", requires=["role:backend"])
     loose = admin.create_task("general", "Tidy the wiki")
-    with pytest.raises(HubError, match="only a person or an orchestrator of shop"):
+    with pytest.raises(HubError, match="only a lead, an admin or an orchestrator of shop"):
         be.reassign(t["id"], "be")
     with pytest.raises(HubError, match="other is not on the team of shop"):
         lead.reassign(t["id"], "other")
@@ -273,7 +274,8 @@ def test_a_machine_gets_a_cli_it_has_and_work_waits_for_a_machine(machine, admin
     said = [m["text"] for m in admin.messages("shop", limit=50)]
     assert f"▶️ Starting shop-backend for #{t['id']} on laptop, with claude (qwen is not on that machine)" in said
     view = admin.team("shop")
-    assert view["machines"] == [{"name": "laptop", "online": True, "clis": ["claude"], "has_clone": True}]
+    assert view["machines"] == [{"name": "laptop", "online": True, "clis": ["claude"], "has_clone": True,
+                                 "owner": "mahi", "accept": 16, "takes": True, "load": 1}]
     assert "machine" not in {a["kind"] for a in view["attention"]}
     assert admin.set_staffing("shop", machine="laptop")["machine"] == "laptop"
 
@@ -575,7 +577,7 @@ def test_the_team_on_the_work_tab(machine, admin, hub):
     machine.has.clear()                                                         # the machine lost its CLIs
     admin.machine_heartbeat("laptop", "laptop", "0.15.0", machine.repos, [
         {"agent": "shop-backend", "workspace": "", "command": "worker", "state": "cannot run", "restarts": 0,
-         "error": "`qwen` is not on this machine's PATH"}], [])
+         "error": "`qwen` is not on this machine's PATH"}], [], accept=16)
     card = c.get("/ui/panel/work?room=shop").text.split('<article class="card team">')[1]
     assert '<li class="cannot-run"><span class="dot bad"></span>' in card
     assert "⚠️ cannot run: `qwen` is not on this machine&#39;s PATH" in card

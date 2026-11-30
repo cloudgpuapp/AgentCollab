@@ -15,7 +15,7 @@
     <select name="assignee" aria-label="Who"><option value="any">Anyone who fits</option>{% for a in agents if a.kind == 'agent' %}<option>{{ a.name }}</option>{% endfor %}</select>
     <select name="how" aria-label="How"><option value="task">As one task</option><option value="plan">Plan it first</option></select>
     <button class="primary">Assign</button></div></form></section>
-<section><h3>Rooms{% if me.kind == 'human' %} <button hx-get="/ui/modal/new-project" hx-target="#modal-body">New project</button>{% endif %}</h3><div class="wall">{% for r in cards %}<a class="roomcard{{ ' waiting' if r.waiting else '' }}" href="/?room={{ r.name|urlencode }}">
+<section><h3>Rooms{% if me.decides %} <button hx-get="/ui/modal/new-project" hx-target="#modal-body">New project</button>{% endif %}</h3><div class="wall">{% for r in cards %}<a class="roomcard{{ ' waiting' if r.waiting else '' }}" href="/?room={{ r.name|urlencode }}">
   <header><b>#{{ r.name }}</b>{% if r.workspace %}<span class="pill">project{% if r.stage %}, {{ r.stage }}{% endif %}</span>{% endif %}</header>
   {% if r.waiting %}<p class="wait">🔔 Needs your input <span class="badge">{{ r.waiting }}</span></p>{% endif %}
   {% if r.total %}<div class="bar" role="img" aria-label="{{ r.done }} of {{ r.total }} tasks done"><div style="width:{{ (100 * r.done / r.total)|round|int }}%"></div></div>

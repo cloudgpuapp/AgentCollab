@@ -22,6 +22,7 @@ from .atlassian import Confluence, Jira
 from .db import DatabaseUnavailable, is_postgres
 from .github import GitHub, GitHubError, verify_signature
 from .limits import Failures, Gate, Rate, retry_after
+from .people import decides, is_admin, is_person, may_decide, may_run, owns, trusted, who_decides
 from .signin import Google
 from .staffing import MAX_RUNNING, Staffing, check_team, team_for
 from .staffing import words as team_words
@@ -40,10 +41,33 @@ class AgentIn(BaseModel):
     workspaces: list[str] = Field(default_factory=list)
     roles: list[str] = Field(default_factory=list)
     kind: str = "agent"
+    access: str = ""                                     # a person's: developer | lead | admin (an admin says)
 
 
 class CapsIn(BaseModel):
     capabilities: list[str]
+
+
+class OwnerIn(BaseModel):
+    owner: str = ""                                      # the person an agent belongs to ('' = nobody)
+
+
+class AccessIn(BaseModel):
+    access: str                                          # developer | lead | admin
+
+
+class InviteIn(BaseModel):
+    email: str                                           # an address, or '@domain' for a Google Workspace domain
+    access: str = "developer"
+    name: str = ""                                       # the person this address is here, if it should be one
+
+
+class TokenIn(BaseModel):
+    name: str = Field(default="", max_length=60)         # what its owner calls it ("laptop")
+
+
+class MachineNewIn(BaseModel):
+    name: str
 
 
 class AgentWorkspacesIn(BaseModel):
@@ -306,6 +330,8 @@ class MachineIn(BaseModel):
     repos: dict[str, str] = Field(default_factory=dict)  # project -> where its clone is on that machine
     agents: list[dict] = Field(default_factory=list, max_length=200)    # how each worker is doing
     clis: list[str] = Field(default_factory=list, max_length=20)        # the agent CLIs on that machine's PATH
+    accept: int = Field(default=0, ge=0, le=MAX_RUNNING)  # agents the hub may start here by itself (0: none)
+    accept_in: list[str] = Field(default_factory=list, max_length=50)   # ... in these projects ([]: all it has)
 
 
 class TeamIn(BaseModel):
@@ -424,9 +450,10 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         raise RuntimeError(f"the admin token already belongs to {holder['name']!r} in this database: start with "
                            f"AGENTCOLLAB_HUMAN={holder['name']}, or use a different AGENTCOLLAB_ADMIN_TOKEN")
     if store.get_agent(human_name) is None:
-        store.register_agent(human_name, runtime="web", kind="human", token=admin_token)
+        store.register_agent(human_name, runtime="web", kind="human", token=admin_token, access="admin")
     else:
         store.set_human_token(human_name, admin_token)
+    store.upgrade_people(human_name)        # whoever was here before there was access keeps what they had
     if not store.get_room("general"):
         store.create_room("general", "Default room", human_name)
 
@@ -540,6 +567,8 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
     app.state.failures, app.state.counts = failures, counts
     app.state.store = store
     app.state.staffing = staffing
+    app.state.operator = human_name
+    app.state.can_decide = lambda me, a: can_decide(me, a)      # the pages ask the same question the API does
     app.state.events = events
     app.state.github = gh
     app.state.jira, app.state.confluence = jira, confluence
@@ -595,8 +624,9 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         agent = known(presented(authorization, x_agent_token), request.client.host if request.client else "")
         if not agent:
             raise HTTPException(401, "missing or invalid token")
-        if agent["kind"] != "human":      # the operator's own UI is never throttled; a runaway agent loop is
-            wait = rate.wait(agent["name"])
+        # A person in a browser is never throttled; a runaway loop is: an agent's, or a script with a person's token
+        if agent["kind"] != "human" or agent.get("scripted"):
+            wait = rate.wait(agent["name"] if agent["kind"] != "human" else "token:" + agent["name"])
             if wait:
                 counts[("refused", "rate")] += 1
                 raise HTTPException(429, f"{agent['name']} is calling too fast (limit {rate.limit} a minute)",
@@ -620,8 +650,71 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
 
     def human(me: dict = Depends(principal)) -> dict:
         if me["kind"] != "human":
-            raise HTTPException(403, "only a human operator can do this")
+            raise HTTPException(403, "only a person can do this")
         return me
+
+    def lead(me: dict = Depends(human)) -> dict:
+        """Somebody who decides for a project (people.py says who may do what)."""
+        if not decides(me):
+            raise HTTPException(403, "only a lead or an admin can do this")
+        return me
+
+    def admin(me: dict = Depends(human)) -> dict:
+        if not is_admin(me):
+            raise HTTPException(403, "only an admin can do this")
+        return me
+
+    def over(me: dict, t: dict) -> bool:
+        """May this caller act on a task that somebody else holds? A lead or an admin may, on any task. Another
+        person may on a task they made, or one that an agent of theirs holds."""
+        if decides(me):
+            return True
+        if not is_person(me):
+            return False
+        return t.get("created_by") == me["name"] or bool(
+            t.get("claimed_by") and owns(me, store.get_agent(t["claimed_by"])))
+
+    def laptop_of(agent: str) -> str:
+        """Whose laptop this agent's worker is asked to run on ('' when it is on none)."""
+        f = store.get_fleet(agent)
+        m = store.get_machine(f["machine"]) if f and f["machine"] else None
+        return m["owner"] if m else ""
+
+    def can_decide(me: dict, a: dict) -> bool:
+        """May this person answer this approval, question or permission request?"""
+        if a["kind"] != "permission":
+            return may_decide(me, a)
+        return may_decide(me, a, store.get_agent(a["requester"]), laptop_of(a["requester"]))
+
+    def machine_of(name: str, request: Request, authorization: str | None = Header(default=None),
+                   x_agent_token: str | None = Header(default=None)) -> dict:
+        """Who reports as this laptop: its own token, or a person whose laptop it is (or now becomes). A
+        laptop's token is no person and no agent: it opens only the three calls a daemon makes."""
+        token, address = presented(authorization, x_agent_token) or "", request.client.host if request.client else ""
+        may_try(address)
+        check_name(name, "machine name")
+        m = store.machine_by_token(token)
+        if m:
+            owner = store.get_agent(m["owner"])
+            if m["name"] != name:
+                raise HTTPException(403, f"this token is the laptop {m['name']}'s, not {name}'s")
+            if not owner or owner["disabled"] or owner["kind"] != "human":
+                raise HTTPException(401, "missing or invalid token")
+            wait = rate.wait("machine:" + name)
+            if wait:
+                counts[("refused", "rate")] += 1
+                raise HTTPException(429, f"{name} is calling too fast", headers=retry_after(wait))
+            return {"machine": name, "owner": m["owner"], "by": "machine"}
+        me = known(token, address)
+        if not me:
+            raise HTTPException(401, "missing or invalid token")
+        if me["kind"] != "human":
+            raise HTTPException(403, "a laptop reports with its own token, or with its owner's")
+        have = store.get_machine(name)
+        if have and have["owner"] and have["owner"] != me["name"]:
+            raise HTTPException(409, f"the laptop {name!r} is {have['owner']}'s: start the daemon with --name "
+                                     "and another name")
+        return {"machine": name, "owner": me["name"], "by": "person"}
 
     async def log(actor: str, action: str, target: str = "", detail: dict | None = None) -> None:
         store.audit(actor, action, target, detail)
@@ -638,11 +731,12 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
 
     # ---------- staffing: the architect sizes the team, the hub runs it within the limit a person set ----------
     def may_lead(me: dict, ws_name: str) -> None:
-        """People, and a project's own orchestrator agents, shape its team and hand out its work."""
-        if me["kind"] == "human":
+        """Leads and admins, and a project's own orchestrator agents, shape its team and hand out its work."""
+        if decides(me):
             return
-        if "orchestrate" not in me["capabilities"] or (me["workspaces"] and ws_name not in me["workspaces"]):
-            raise HTTPException(403, f"only a person or an orchestrator of {ws_name} can do this")
+        if is_person(me) or "orchestrate" not in me["capabilities"] or (
+                me["workspaces"] and ws_name not in me["workspaces"]):
+            raise HTTPException(403, f"only a lead, an admin or an orchestrator of {ws_name} can do this")
 
     async def staff(ws_name: str) -> dict:
         """One staffing round for a project, told to the people who watch it."""
@@ -1011,10 +1105,37 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         return {**me, "rooms": store.rooms_of(me["name"]),
                 "rooms_in_scope": store.rooms_in_scope(me["name"], me["scope"]) if me["scoped"] else None}
 
+    def may_grant(me: dict, capabilities: list[str], had: list[str] | None = None) -> None:
+        """Only a lead or an admin gives an agent what carries a project's authority."""
+        new = [c for c in trusted(capabilities) if c not in (had or [])]
+        if new and not decides(me):
+            raise HTTPException(403, f"only a lead or an admin gives an agent {' and '.join(new)}: it can then "
+                                     "decide for a project (pause and hand out work, record decisions, deploy)")
+
+    def its_manager(me: dict, name: str) -> dict:
+        """The agent, when this person may change it: its owner, an admin, or a lead for one that is nobody's."""
+        a = store.get_agent(name)
+        if not a or a["kind"] != "agent":
+            raise HTTPException(404, f"no agent {name}")
+        if not may_run(me, a):
+            whose = f"{a['owner']}'s" if a["owner"] not in ("", HUB) else "the hub's" if a["owner"] else "nobody's"
+            raise HTTPException(403, f"{name} is {whose}: its owner or an admin can do this")
+        return a
+
     @app.post("/api/agents")
     async def register(body: AgentIn, me: dict = Depends(human)):
+        """A person registers an agent, which is theirs from then on. An admin can also add a person."""
+        from .roles import ROLES, role_capabilities
+        if body.kind == "human":
+            if not is_admin(me):
+                raise HTTPException(403, "only an admin adds a person")
+            agent, token = store.register_agent(body.name, "web", [], "human", access=body.access)
+            await log(me["name"], "person.add", body.name, {"access": agent["access"]})
+            await events.emit("agent", agent)
+            return {"agent": agent, "token": token}
+        may_grant(me, body.capabilities + role_capabilities([r for r in body.roles if r in ROLES]))
         agent, token = store.register_agent(body.name, body.runtime, body.capabilities, body.kind,
-                                            workspaces=body.workspaces, roles=body.roles)
+                                            workspaces=body.workspaces, roles=body.roles, owner=me["name"])
         for w in body.workspaces:  # join each allowed project's room
             if store.get_room(w):
                 store.join_room(w, body.name)
@@ -1024,17 +1145,24 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
 
     @app.put("/api/agents/{name}/capabilities")
     async def set_caps(name: str, body: CapsIn, me: dict = Depends(human)):
-        if not store.get_agent(name):
-            raise HTTPException(404, f"no agent {name}")
+        had = its_manager(me, name)["capabilities"]
+        may_grant(me, body.capabilities, had)
         a = store.update_capabilities(name, body.capabilities)
         await log(me["name"], "agent.capabilities", name, {"capabilities": a["capabilities"]})
         await events.emit("agent", a)
         return a
 
+    @app.put("/api/agents/{name}/owner")
+    async def set_agent_owner(name: str, body: OwnerIn, me: dict = Depends(admin)):
+        """Hand an agent to another person (or to nobody). Its token stays: give it a new one if it should not."""
+        a = store.set_owner(name, body.owner)
+        await log(me["name"], "agent.owner", name, {"owner": body.owner})
+        await events.emit("agent", a)
+        return a
+
     @app.put("/api/agents/{name}/workspaces")
     async def set_agent_workspaces(name: str, body: AgentWorkspacesIn, me: dict = Depends(human)):
-        if not store.get_agent(name):
-            raise HTTPException(404, f"no agent {name}")
+        its_manager(me, name)
         a = store.update_workspaces(name, body.workspaces)
         await log(me["name"], "agent.workspaces", name, {"workspaces": a["workspaces"]})
         await events.emit("agent", a)
@@ -1047,9 +1175,90 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
 
     @app.post("/api/agents/{name}/rotate")
     async def rotate(name: str, me: dict = Depends(human)):
+        """A new token for an agent; the one it had stops working. For its owner or an admin."""
+        target = store.get_agent(name)
+        if target and target["kind"] == "human":
+            raise HTTPException(409, f"{name} is a person: people make and revoke their own tokens (Tokens)")
+        its_manager(me, name)
         token = store.rotate_token(name)
         await log(me["name"], "agent.rotate_token", name)
         return {"token": token}
+
+    # ---------- people: who is here, with which access, and how they get in ----------
+    def person_view(p: dict, me: dict) -> dict:
+        out = {"name": p["name"], "access": p["access"], "disabled": p["disabled"], "status": p["status"],
+               "last_seen": p["last_seen"], "operator": p["name"] == human_name,
+               "agents": sorted(a["name"] for a in store.list_agents() if a["owner"] == p["name"]),
+               "laptops": sorted(m["name"] for m in store.list_machines() if m["owner"] == p["name"])}
+        if is_admin(me) or p["name"] == me["name"]:      # an address is its owner's business, and an admin's
+            out["emails"] = store.emails_of(p["name"])
+        return out
+
+    @app.get("/api/people")
+    async def people_(me: dict = Depends(human)):
+        return [person_view(p, me) for p in store.people()]
+
+    @app.put("/api/people/{name}")
+    async def set_access(name: str, body: AccessIn, me: dict = Depends(admin)):
+        """Change what a person may do here, or let a removed person back in."""
+        if name == human_name:
+            raise HTTPException(409, f"{name} is this hub's operator and stays an admin")
+        if name == me["name"]:
+            raise HTTPException(409, "somebody else changes your access, not you")
+        p = store.set_access(name, body.access)
+        await log(me["name"], "person.access", name, {"access": body.access})
+        await events.emit("agent", p)
+        return person_view(p, me)
+
+    @app.delete("/api/people/{name}")
+    async def remove_person(name: str, me: dict = Depends(admin)):
+        """Nothing the person holds works any more; their agents stay, without a working token."""
+        if name == human_name:
+            raise HTTPException(409, f"{name} is this hub's operator and cannot be removed")
+        if name == me["name"]:
+            raise HTTPException(409, "you cannot remove yourself")
+        p = store.remove_person(name)
+        await log(me["name"], "person.remove", name)
+        await events.emit("agent", p)
+        return person_view(p, me)
+
+    @app.get("/api/invites")
+    async def invites_(_: dict = Depends(admin)):
+        google = app.state.google
+        fixed = [{"email": e, "name": n or "", "access": "developer", "fixed": True} for e, n in
+                 sorted(google.people.items())] + [{"email": "@" + d, "name": "", "access": "developer",
+                                                    "fixed": True} for d in sorted(google.domains)]
+        return {"google": google.enabled, "invites": store.list_invites(), "fixed": fixed}
+
+    @app.post("/api/invites")
+    async def invite(body: InviteIn, me: dict = Depends(admin)):
+        """Let an address (or a whole Google Workspace domain) sign in with Google, with this access."""
+        i = store.add_invite(body.email, body.access, me["name"], body.name.strip())
+        await log(me["name"], "person.invite", i["email"], {"access": i["access"]})
+        return i
+
+    @app.delete("/api/invites/{iid}")
+    async def uninvite(iid: int, me: dict = Depends(admin)):
+        i = store.remove_invite(iid)
+        await log(me["name"], "person.uninvite", i["email"])
+        return {"removed": i["email"]}
+
+    @app.get("/api/me/tokens")
+    async def my_tokens(me: dict = Depends(human)):
+        return store.list_person_tokens(me["name"])
+
+    @app.post("/api/me/tokens")
+    async def new_token(body: TokenIn, me: dict = Depends(human)):
+        """A token of your own, for `ac` in a terminal. It is you, with your access; it is shown once."""
+        t, token = store.add_person_token(me["name"], body.name)
+        await log(me["name"], "token.new", f"token:{t['id']}", {"name": t["name"]})
+        return {**t, "token": token}
+
+    @app.delete("/api/me/tokens/{tid}")
+    async def revoke_token(tid: int, me: dict = Depends(human)):
+        store.remove_person_token(me["name"], tid)
+        await log(me["name"], "token.revoke", f"token:{tid}")
+        return {"revoked": tid}
 
     @app.get("/api/agents")
     async def agents(_: dict = Depends(principal)):
@@ -1114,7 +1323,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         return store.list_workspaces()
 
     @app.post("/api/workspaces")
-    async def create_workspace(body: WorkspaceIn, me: dict = Depends(human)):
+    async def create_workspace(body: WorkspaceIn, me: dict = Depends(lead)):
         ws = store.create_workspace(body.name, body.repo, body.default_branch, body.ci_required,
                                     body.review_required, body.merge_method, body.required_checks, body.rules,
                                     body.policy)
@@ -1163,7 +1372,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         before = store.require_task(tid)
         if before["workspace"] and before["kind"] == "work" and body.status == "done" and before["pr_number"]:
             raise StoreError("this task has a PR: it finishes when the PR is merged", 409)
-        t = store.complete_task(tid, me["name"], body.result, body.status, is_human=me["kind"] == "human")
+        t = store.complete_task(tid, me["name"], body.result, body.status, is_human=over(me, before))
         await log(me["name"], f"task.{body.status}", f"task:{tid}")
         await task_changed(t)
         icon = {"done": "✅", "failed": "❌", "blocked": "⛔", "open": "↩️"}[body.status]
@@ -1186,7 +1395,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
     async def open_pr(tid: int, body: PrIn, me: dict = Depends(principal)):
         """Open (or register) the pull request for a task's branch. The agent must have pushed the branch."""
         t = store.require_task(tid)
-        if t["claimed_by"] != me["name"] and me["kind"] != "human":
+        if t["claimed_by"] != me["name"] and not over(me, t):
             raise HTTPException(403, f"task {tid} is claimed by {t['claimed_by']}")
         if not t["workspace"] or not t["branch"]:
             raise StoreError("task has no workspace/branch; create it with workspace=...")
@@ -1234,7 +1443,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         """Internal merge request: the author's committed-but-unpushed diff goes to another agent for review.
         Only after approval does the author push and open the GitHub PR."""
         t = store.require_task(tid)
-        if t["claimed_by"] != me["name"] and me["kind"] != "human":
+        if t["claimed_by"] != me["name"] and not over(me, t):
             raise HTTPException(403, f"task {tid} is claimed by {t['claimed_by']}")
         diff = body.diff
         if body.patch:   # what is read, what the rules check and what a reviewer runs all come from these bytes
@@ -1298,8 +1507,8 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
     @app.post("/api/tasks/{tid}/cherry-pick")
     async def cherry_pick(tid: int, body: CherryPickIn, me: dict = Depends(principal)):
         """Apply a merged change to another branch (hotfix → release/x): a cherry-pick task + PR to that branch."""
-        if me["kind"] != "human" and "role:devops" not in me["capabilities"]:
-            raise HTTPException(403, "humans and devops agents cherry-pick")
+        if not decides(me) and "role:devops" not in me["capabilities"]:
+            raise HTTPException(403, "a lead, an admin or a devops agent cherry-picks")
         src = store.require_task(tid)
         if src["status"] != "merged" or not src["merge_sha"]:
             raise StoreError(f"task {tid} has no merged commit to cherry-pick", 409)
@@ -1313,7 +1522,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         return k
 
     @app.put("/api/workspaces/{name}")
-    async def workspace_settings(name: str, body: WorkspaceSettingsIn, me: dict = Depends(human)):
+    async def workspace_settings(name: str, body: WorkspaceSettingsIn, me: dict = Depends(lead)):
         fields = {k: v for k, v in body.model_dump().items() if v is not None}
         if "merge_method" in fields and fields["merge_method"] not in ("merge", "squash", "rebase"):
             raise StoreError("merge_method must be merge, squash or rebase")
@@ -1390,11 +1599,12 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
 
     @app.post("/api/workspaces/{name}/deploy")
     async def deploy(name: str, body: DeployIn, me: dict = Depends(principal)):
-        """Preview/staging: humans and devops agents. Production: humans only (or the go-live gate)."""
-        if body.environment == "production" and me["kind"] != "human":
-            raise HTTPException(403, "production deploys need the human (approve the go-live gate)")
-        if me["kind"] != "human" and "role:devops" not in me["capabilities"]:
-            raise HTTPException(403, "humans and devops agents deploy")
+        """Preview/staging: leads, admins and devops agents. Production: a lead or an admin only (or the
+        go-live gate, which one of them approves)."""
+        if body.environment == "production" and not decides(me):
+            raise HTTPException(403, "production deploys need a lead or an admin (approve the go-live gate)")
+        if not decides(me) and "role:devops" not in me["capabilities"]:
+            raise HTTPException(403, "a lead, an admin or a devops agent deploys")
         return await run_deploy(name, body.environment, me["name"], body.ref)
 
     @app.get("/api/tasks/{tid}/diff")
@@ -1456,8 +1666,8 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
             me = known(token, address)
             if not me:
                 raise HTTPException(401, "missing or invalid token")
-            if me["kind"] != "human":
-                raise HTTPException(403, "metrics are for the operator or the metrics token")
+            if not is_admin(me):
+                raise HTTPException(403, "metrics are for an admin or the metrics token")
         return PlainTextResponse(metrics.render(store, counts, __version__),
                                  media_type="text/plain; version=0.0.4; charset=utf-8")
 
@@ -1486,13 +1696,17 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         r = store.require_task(tid)
         if r["kind"] != "review" or not r["parent_id"]:
             raise StoreError(f"task {tid} is not a review task")
-        if r["claimed_by"] != me["name"] and me["kind"] != "human":
+        if r["claimed_by"] != me["name"] and not is_person(me):
             raise HTTPException(403, f"claim review task {tid} first")
         if body.verdict not in ("approve", "changes"):
             raise StoreError("verdict must be 'approve' or 'changes'")
         parent = store.require_task(r["parent_id"])
         ws = store.require_workspace(parent["workspace"])
-        if body.verdict == "approve" and me["kind"] != "human" and verify_blocker(parent, me["name"]):
+        author = store.get_agent(parent["claimed_by"] or "")
+        if body.verdict == "approve" and is_person(me) and not decides(me) and owns(me, author):
+            # four eyes: the person whose agent wrote a change is not the one who passes it
+            raise HTTPException(403, f"{author['name']} is your agent: somebody else approves what it wrote")
+        if body.verdict == "approve" and not decides(me) and verify_blocker(parent, me["name"]):
             raise StoreError("in this project the reviewer runs the change in a sandbox before approving: "
                              + verify_blocker(parent, me["name"]), 409)
         store.complete_task(tid, r["claimed_by"] or me["name"], f"{body.verdict}: {body.comments}", "done",
@@ -1555,7 +1769,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         import hashlib
 
         from .extract import extract_text
-        human_author = me["kind"] == "human"
+        human_author = decides(me)       # a lead's or an admin's version is current at once; others' wait
         d = files_root / str(art["id"])
         d.mkdir(parents=True, exist_ok=True)
         tmp_n = len(art.get("versions") or []) + 1
@@ -1774,7 +1988,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         return {**twin.status(name), "report": report}
 
     @app.post("/api/workspaces/{name}/twin/pages")
-    async def twin_import_page(name: str, body: PageIn, me: dict = Depends(human)):
+    async def twin_import_page(name: str, body: PageIn, me: dict = Depends(lead)):
         store.require_workspace(name)
         need_twin("confluence")
         art = await twin.import_page(name, body.page, body.kind, me["name"], body.artifact)
@@ -1782,7 +1996,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         return art
 
     @app.post("/api/tasks/{tid}/jira")
-    async def twin_link_issue(tid: int, body: IssueIn, me: dict = Depends(human)):
+    async def twin_link_issue(tid: int, body: IssueIn, me: dict = Depends(lead)):
         need_twin("jira")
         t = await twin.link_issue(tid, body.key)
         await log(me["name"], "twin.link_issue", f"task:{tid}", {"key": t["jira_key"]})
@@ -1813,7 +2027,8 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
             raise StoreError("purpose must be work or review")
         working = {t["claimed_by"]} | {c["claimed_by"] for c in store.list_tasks(parent_id=tid)
                                        if c["kind"] in ("fix", "review") and c["status"] == "claimed"}
-        if me["kind"] != "human" and me["name"] not in working:
+        mine = is_person(me) and any(owns(me, store.get_agent(w)) for w in working if w)
+        if not decides(me) and not mine and me["name"] not in working:
             raise HTTPException(403, f"only the agents working on task {tid} record its sandbox runs")
         run = store.add_sandbox_run(tid, me["name"], body.status, body.command, body.services, body.output,
                                     body.logs, body.commit_sha, body.duration, body.purpose)
@@ -1869,7 +2084,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         t = store.require_task(tid)
         if t["kind"] != "plan":
             raise StoreError(f"task {tid} is not a plan task")
-        if t["claimed_by"] != me["name"] and me["kind"] != "human":
+        if t["claimed_by"] != me["name"] and not over(me, t):
             raise HTTPException(403, f"claim plan task {tid} first")
         tasks = store.validate_plan(body.tasks)
         plan: dict = {"summary": body.summary, "tasks": tasks}
@@ -1925,25 +2140,118 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         from .roles import PRESET_RUNTIME
         if body.preset not in PRESET_RUNTIME:
             raise StoreError(f"unknown CLI {body.preset!r}; known: {', '.join(PRESET_RUNTIME)}")
-        row = store.set_fleet(agent, body.machine, body.preset, me["name"], body.parallel, body.ask_permission,
+        if body.managed and not decides(me):
+            raise HTTPException(403, "only a lead or an admin has the hub run an agent")
+        machine = body.machine
+        if body.desired == "run":
+            # A worker runs on somebody's laptop and subscription: its owner starts it there, nobody else.
+            its_manager(me, agent)
+            if machine:
+                m = store.get_machine(machine) or store.reserve_machine(machine, me["name"])
+                if m["owner"] != me["name"]:
+                    raise HTTPException(403, f"{machine} is {m['owner']}'s laptop: a worker is started on a "
+                                             "laptop by its owner")
+        else:
+            may_stop(me, agent)
+            row = store.get_fleet(agent)
+            machine = row["machine"] if row else machine       # stopping does not move it
+        row = store.set_fleet(agent, machine, body.preset, me["name"], body.parallel, body.ask_permission,
                               body.desired, managed=body.managed)
-        await log(me["name"], f"fleet.{body.desired}", agent, {"machine": body.machine, "preset": body.preset})
+        await log(me["name"], f"fleet.{body.desired}", agent, {"machine": machine, "preset": body.preset})
         await events.emit("agent", store.get_agent(agent))
         return row
 
+    def may_stop(me: dict, agent: str) -> None:
+        """Stopping is for more people than starting: the agent's owner, the owner of the laptop it runs on,
+        a lead or an admin."""
+        a, row = store.get_agent(agent), store.get_fleet(agent)
+        if not a or a["kind"] != "agent":
+            raise HTTPException(404, f"no agent {agent}")
+        on = store.get_machine(row["machine"]) if row and row["machine"] else None
+        if not (may_run(me, a) or decides(me) or (on and on["owner"] == me["name"])):
+            raise HTTPException(403, f"{agent} is not yours to stop: its owner, the owner of its laptop, a lead "
+                                     "or an admin can")
+
     @app.delete("/api/fleet/{agent}")
     async def unset_fleet(agent: str, me: dict = Depends(human)):
+        may_stop(me, agent)
         store.remove_fleet(agent)
         await log(me["name"], "fleet.remove", agent)
         await events.emit("agent", {"name": agent})
         return {"removed": agent}
 
+    # ---------- laptops: whose each is, its own token, and what its daemon may ask ----------
+    def laptop_view(m: dict) -> dict:
+        return {"name": m["name"], "owner": m["owner"], "online": m["online"], "last_seen": m["last_seen"],
+                "host": m["host"], "version": m["version"], "clis": m["clis"], "projects": sorted(m["repos"]),
+                "accept": m["accept"], "accept_in": m["accept_in"],
+                "running": sum(1 for f in store.list_fleet(m["name"]) if f["desired"] == "run")}
+
+    @app.get("/api/machines")
+    async def machines_(_: dict = Depends(principal)):
+        return [laptop_view(m) for m in store.list_machines()]
+
+    @app.post("/api/machines")
+    async def add_machine(body: MachineNewIn, me: dict = Depends(human)):
+        """A token for the daemon on one of your laptops. It can report as that laptop and get the tokens of
+        the agents asked to run there, and nothing else. Shown once; asking again replaces it."""
+        m, token = store.claim_machine(body.name, me["name"])
+        await log(me["name"], "laptop.token", m["name"])
+        return {**laptop_view(m), "token": token}
+
+    @app.delete("/api/machines/{name}")
+    async def remove_machine(name: str, me: dict = Depends(human)):
+        m = store.get_machine(name)
+        if not m:
+            raise HTTPException(404, f"no laptop {name}")
+        if m["owner"] != me["name"] and not is_admin(me):
+            raise HTTPException(403, f"{name} is {m['owner'] or 'nobody'}'s laptop: its owner or an admin forgets it")
+        store.remove_machine(name)
+        await log(me["name"], "laptop.remove", name)
+        await events.emit("agent", {"machine": name})
+        return {"removed": name}
+
+    @app.get("/api/machine")
+    async def machine_whoami(request: Request, authorization: str | None = Header(default=None),
+                             x_agent_token: str | None = Header(default=None)):
+        """Which laptop a laptop's token is. A daemon asks this first; any other token is told it is not one."""
+        token, address = presented(authorization, x_agent_token) or "", request.client.host if request.client else ""
+        may_try(address)
+        m = store.machine_by_token(token)
+        if not m:
+            if not known(token, address):
+                raise HTTPException(401, "missing or invalid token")
+            raise HTTPException(404, "this is not a laptop's token")
+        return {"name": m["name"], "owner": m["owner"]}
+
+    @app.get("/api/machines/{name}/projects")
+    async def machine_projects(_: dict = Depends(machine_of)):
+        """The projects of this hub and their repositories: a daemon matches its clones to them."""
+        return [{"name": w["name"], "repo": w["repo"]} for w in store.list_workspaces()]
+
+    @app.post("/api/machines/{name}/agents/{agent}/token")
+    async def machine_agent_token(name: str, agent: str, who: dict = Depends(machine_of)):
+        """The token a worker runs with, for an agent that was asked to run on this laptop and for no other.
+        The one the agent had stops working: only this laptop holds it now."""
+        f = store.get_fleet(agent)
+        if not f or f["machine"] != name or f["desired"] != "run":
+            raise HTTPException(403, f"{agent} is not asked to run on {name}")
+        a = store.get_agent(agent)
+        if trusted(a["capabilities"]) and not decides(store.get_agent(who["owner"])) and a["owner"] != who["owner"]:
+            # whoever runs a worker holds its token: one that can decide for a project is not a developer's to hold
+            raise HTTPException(403, f"{agent} can decide for a project: it runs on a lead's or an admin's laptop")
+        token = store.rotate_token(agent)
+        await log(who["owner"], "agent.rotate_token", agent, {"laptop": name, "by": who["by"]})
+        return {"token": token}
+
     @app.post("/api/machines/{name}/heartbeat")
-    async def machine_heartbeat(name: str, body: MachineIn, me: dict = Depends(human)):
-        """A daemon says how its workers are doing and learns which ones it should be running. It runs as the
-        operator, on the operator's machine; what it is told to run is a preset's name, never a command."""
+    async def machine_heartbeat(name: str, body: MachineIn, who: dict = Depends(machine_of)):
+        """A daemon says how its workers are doing and learns which ones it should be running. It reports with
+        the laptop's own token or its owner's; what it is told to run is a preset's name, never a command. It
+        also says how many agents the hub may start there by itself: none, unless its owner said a number."""
         before = {(m["name"], json.dumps(m["report"], sort_keys=True)) for m in store.list_machines() if m["online"]}
-        m = store.machine_seen(name, body.host, body.version, body.repos, body.agents[:200], body.clis)
+        m = store.machine_seen(name, body.host, body.version, body.repos, body.agents[:200], body.clis,
+                               owner=who["owner"], accept=body.accept, accept_in=body.accept_in)
         if (name, json.dumps(m["report"], sort_keys=True)) not in before:   # only a change is news
             await events.emit("agent", {"machine": name})
         for ws_name in sorted(body.repos):      # the work may have changed since this machine last asked
@@ -1953,7 +2261,10 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                     await staff(ws_name)
             except Exception as e:      # the machine still has to learn what it should run
                 print(f"staffing {ws_name}: {e!r}", flush=True)
-        return {"agents": store.list_fleet(name), "interval": 5}
+        wanted = store.list_fleet(name)
+        for f in wanted:        # which of this laptop's clones each agent may work in
+            f["workspaces"] = (store.get_agent(f["agent"]) or {}).get("workspaces", [])
+        return {"agents": wanted, "interval": 5, "owner": m["owner"]}
 
     @app.get("/api/workspaces/{name}/team")
     async def team_status(name: str, _: dict = Depends(principal)):
@@ -1961,7 +2272,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         return staffing.view(name)
 
     @app.put("/api/workspaces/{name}/staffing")
-    async def set_staffing(name: str, body: StaffingIn, me: dict = Depends(human)):
+    async def set_staffing(name: str, body: StaffingIn, me: dict = Depends(lead)):
         """A person's part of staffing: how many agents the hub may run for this project at once (0: none)."""
         staffing.configure(name, body.max_agents, body.machine, body.supervise, body.idle_minutes)
         await log(me["name"], "team.limit", name, {k: v for k, v in body.model_dump().items() if v is not None})
@@ -1981,7 +2292,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         store.require_workspace(name)
         may_lead(me, name)
         team, _ = check_team(body.team)
-        return await propose_team(name, team, me["name"], body.reason, asks=me["kind"] != "human")
+        return await propose_team(name, team, me["name"], body.reason, asks=not is_person(me))
 
     @app.get("/api/library")
     async def library_(_: dict = Depends(principal)):
@@ -1991,10 +2302,12 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
 
     @app.post("/api/library/team")
     async def add_team(body: TeamIn, me: dict = Depends(human)):
-        """Register a ready-made team: one agent per member, each with its roles. Tokens are shown this once."""
-        from .roles import PRESET_RUNTIME, TEAMS
+        """Register a ready-made team: one agent per member, each with its roles. Tokens are shown this once.
+        The agents are the person's who adds them; a team with an architect or a devops is a lead's to add."""
+        from .roles import PRESET_RUNTIME, TEAMS, role_capabilities
         if body.team not in TEAMS:
             raise StoreError(f"no team {body.team!r}; known: {', '.join(TEAMS)}", 404)
+        may_grant(me, role_capabilities([r for _, roles, _ in TEAMS[body.team]["members"] for r in roles]))
         if body.workspace:
             store.require_workspace(body.workspace)
         unknown = sorted(set(body.presets.values()) - set(PRESET_RUNTIME))
@@ -2008,7 +2321,8 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         for (member, roles, default), name in zip(TEAMS[body.team]["members"], names):   # noqa: B905  same length
             preset = body.presets.get(member, default)
             agent, token = store.register_agent(name, PRESET_RUNTIME[preset], [], "agent",
-                                                workspaces=[body.workspace] if body.workspace else [], roles=roles)
+                                                workspaces=[body.workspace] if body.workspace else [], roles=roles,
+                                                owner=me["name"])
             if body.workspace and store.get_room(body.workspace):
                 store.join_room(body.workspace, name)
             await events.emit("agent", agent)
@@ -2070,7 +2384,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                                                 for t in tasks], "blockers": blockers}
 
     @app.post("/api/workspaces/{name}/start")
-    async def start_architect(name: str, body: StartIn, me: dict = Depends(human)):
+    async def start_architect(name: str, body: StartIn, me: dict = Depends(lead)):
         """Architect mode: requirement in, then discovery → … → operate with you approving each gate."""
         ws = store.require_workspace(name)
         if ws["stage"]:
@@ -2174,10 +2488,13 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
 
     @app.post("/api/tasks/{tid}/reassign")
     async def reassign(tid: int, body: ReassignIn, me: dict = Depends(principal)):
-        """Give a task to somebody else, or back to anyone who fits. A person may; so may the orchestrator of the
-        task's project, to an agent on that project's team."""
+        """Give a task to somebody else, or back to anyone who fits. A lead or an admin may, and a person for
+        a task of their own or one their agent holds; so may the orchestrator of the task's project, to an agent
+        on that project's team."""
         before = store.require_task(tid)
-        if me["kind"] != "human":
+        if is_person(me) and not over(me, before):
+            raise HTTPException(403, f"task {tid} is not yours to hand out: a lead or an admin can")
+        if not is_person(me):
             if not before["workspace"]:
                 raise HTTPException(403, "only a person hands out a task that belongs to no project")
             may_lead(me, before["workspace"])
@@ -2225,21 +2542,23 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
 
     @app.post("/api/decisions")
     async def add_decision(body: DecisionIn, me: dict = Depends(principal)):
-        if me["kind"] != "human" and "orchestrate" not in me["capabilities"]:
-            raise HTTPException(403, "only humans and orchestrator agents record decisions")
+        if not decides(me) and (is_person(me) or "orchestrate" not in me["capabilities"]):
+            raise HTTPException(403, "only a lead, an admin or an orchestrator agent records a decision")
         d = store.add_decision(body.workspace, body.text, me["name"])
         await log(me["name"], "decision", f"decision:{d['id']}", {"text": body.text[:200]})
         await say(body.workspace or "general", f"📌 Decision D{d['id']}: {body.text}", sender=me["name"])
         return d
 
-    def can_supervise(me: dict) -> None:
-        if me["kind"] != "human" and "orchestrate" not in me["capabilities"]:
-            raise HTTPException(403, "only humans and orchestrator agents can pause or resume tasks")
+    def can_supervise(me: dict, t: dict) -> None:
+        if is_person(me) and not over(me, t):
+            raise HTTPException(403, f"task {t['id']} is not yours to pause or resume: a lead or an admin can")
+        if not is_person(me) and "orchestrate" not in me["capabilities"]:
+            raise HTTPException(403, "only people and orchestrator agents can pause or resume tasks")
 
     @app.post("/api/tasks/{tid}/pause")
     async def pause(tid: int, body: PauseIn, me: dict = Depends(principal)):
-        can_supervise(me)
         t = store.require_task(tid)
+        can_supervise(me, t)
         store.note(tid, f"{me['name']} paused: {body.reason}")
         t = await task_changed(store.update_task(tid, status="blocked", lease_expires=None))
         await log(me["name"], "task.pause", f"task:{tid}", {"reason": body.reason})
@@ -2249,8 +2568,8 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
 
     @app.post("/api/tasks/{tid}/resume")
     async def resume_task(tid: int, body: PauseIn, me: dict = Depends(principal)):
-        can_supervise(me)
         t = store.require_task(tid)
+        can_supervise(me, t)
         if t["status"] != "blocked":
             raise StoreError(f"task {tid} is {t['status']}, not blocked", 409)
         store.note(tid, f"{me['name']} resumed: {body.reason}")
@@ -2275,7 +2594,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         return store.recovery_report()
 
     @app.post("/api/recovery/run")
-    async def recovery_run(me: dict = Depends(human)):
+    async def recovery_run(me: dict = Depends(lead)):
         changed = await recover_once()
         synced = await reconcile_github()
         await log(me["name"], "recovery.run", "", {"requeued": len(changed), "synced": synced})
@@ -2287,7 +2606,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         branch off the parent's branch; its PR targets the parent branch and merges automatically once
         reviewed and green. The parent PR to main keeps the human merge gate."""
         p = store.require_task(tid)
-        if p["claimed_by"] != me["name"] and me["kind"] != "human":
+        if p["claimed_by"] != me["name"] and not over(me, p):
             raise HTTPException(403, f"task {tid} is claimed by {p['claimed_by']}")
         if not body.subtasks:
             raise StoreError("give at least one subtask")
@@ -2307,7 +2626,8 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
 
     @app.post("/api/tasks/{tid}/merge")
     async def merge(tid: int, body: MergeIn | None = None, me: dict = Depends(principal)):
-        """Ask to merge. Agents get a human approval request; a human merges directly once gates are green."""
+        """Ask to merge. A lead or an admin merges directly once the gates are green; for anybody else the
+        hub asks one of them."""
         t = store.require_task(tid)
         if body and body.method:
             if body.method not in ("merge", "squash", "rebase"):
@@ -2316,7 +2636,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         blockers = merge_blockers(t)
         if blockers:
             raise StoreError("not ready to merge: " + "; ".join(blockers), 409)
-        if me["kind"] == "human":
+        if decides(me):
             return await do_merge(t, me["name"])
         a = await request_merge(t, me["name"])
         return {"approval": a}
@@ -2415,15 +2735,21 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
 
     @app.delete("/api/locks")
     async def unlock(resource: str, me: dict = Depends(principal)):
-        ok = store.release_lock(resource, me["name"], force=me["kind"] == "human")
+        held = next((x["holder"] for x in store.list_locks() if x["resource"] == resource), "")
+        # a lock is taken away from its holder by a lead or an admin, or by the person whose agent holds it
+        ok = store.release_lock(resource, me["name"], force=decides(me) or owns(me, store.get_agent(held)))
         await log(me["name"], "lock.release", resource)
         await events.emit("locks", store.list_locks())
         return {"released": ok}
 
     # ---------- approvals ----------
     @app.get("/api/approvals")
-    async def approvals(status: str | None = None, _: dict = Depends(principal)):
-        return store.list_approvals(status)
+    async def approvals(status: str | None = None, mine: bool = False, me: dict = Depends(principal)):
+        """What was asked of people. Each says whether the caller may answer it; `mine`: only those."""
+        out = store.list_approvals(status)
+        for a in out:
+            a["can_decide"] = can_decide(me, a)
+        return [a for a in out if a["can_decide"]] if mine else out
 
     @app.post("/api/approvals")
     async def request_approval(body: ApprovalIn, me: dict = Depends(principal)):
@@ -2478,6 +2804,10 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
 
     @app.post("/api/permissions/{aid}/decide")
     async def decide_permission(aid: int, body: PermissionDecideIn, me: dict = Depends(human)):
+        asked = store.get_approval(aid)
+        if asked and not can_decide(me, asked):
+            raise HTTPException(403, f"{asked['requester']} is not your agent and does not run on your laptop: "
+                                     f"{who_decides(asked)} answers this")
         a, rule = store.decide_permission(aid, me["name"], body.decision, body.message)
         await log(me["name"], f"permission.{body.decision}", f"approval:{aid}", {"rule": rule["id"] if rule else None})
         await events.emit("approval", a)
@@ -2493,6 +2823,10 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
 
     @app.delete("/api/permissions/rules/{rid}")
     async def remove_permission_rule(rid: int, me: dict = Depends(human)):
+        rule = next((r for r in store.list_rules() if r["id"] == rid), None)
+        if rule and rule["created_by"] != me["name"] and not decides(me):
+            raise HTTPException(403, f"{rule['created_by']} gave this standing answer: they, a lead or an admin "
+                                     "remove it")
         store.delete_rule(rid)
         await log(me["name"], "permission.rule_removed", f"rule:{rid}")
         await events.emit("approval", {"rule": rid})
@@ -2514,6 +2848,8 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
     @app.post("/api/approvals/{aid}/decide")
     async def decide(aid: int, body: DecideIn, me: dict = Depends(human)):
         pending = store.get_approval(aid)
+        if pending and not can_decide(me, pending):
+            raise HTTPException(403, f"{who_decides(pending)} decides this, not a developer")
         plan_tasks = None
         if pending and pending["kind"] == "plan" and pending["status"] == "pending" and body.approve:
             pt = store.require_task(pending["task_id"])
@@ -2601,8 +2937,15 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
 
     # ---------- audit ----------
     @app.get("/api/audit")
-    async def audit(limit: int = Query(200, le=1000), _: dict = Depends(principal)):
-        return store.list_audit(limit=limit)
+    async def audit(limit: int = Query(200, le=1000), me: dict = Depends(principal)):
+        """What was done here, by whom. Who signed in and who was invited (their addresses) is for an admin."""
+        return audit_for(me, store.list_audit(limit=limit))
+
+    def audit_for(me: dict, entries: list[dict]) -> list[dict]:
+        if is_admin(me):
+            return entries
+        return [e for e in entries if not e["action"].startswith(("signin", "person.invite", "person.uninvite"))]
+    app.state.audit_for = audit_for
 
     # ---------- websocket ----------
     @app.websocket("/ws")

@@ -4,4 +4,5 @@
   <select name="kind">{% for k in ['brd','review','email','notes','slides','spec','doc','skill','other'] %}<option>{{ k }}</option>{% endfor %}</select>
   <input type="file" name="file" required><input name="summary" placeholder="summary (optional)">
   <button class="primary">Upload</button></form>
+{% if me and not me.decides %}<p class="sub">⏳ What you add waits for a lead or an admin to approve it; until then the agents work by what was there before.</p>{% endif %}
 <p class="sub">🧩 A skill is a SKILL.md: instructions the agents load when their work calls for them. It is named by the <code>name</code> at its top, and every brief lists it once it is here.</p>

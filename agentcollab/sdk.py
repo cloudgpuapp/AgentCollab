@@ -72,9 +72,11 @@ class Client:
         return self._call("GET", "/api/agents")
 
     def register(self, name: str, runtime: str = "custom", capabilities: list[str] | None = None,
-                 kind: str = "agent", workspaces: list[str] | None = None, roles: list[str] | None = None) -> dict:
+                 kind: str = "agent", workspaces: list[str] | None = None, roles: list[str] | None = None,
+                 access: str = "") -> dict:
+        """An agent of yours; or, for an admin, a person (kind='human') with `access`."""
         return self._call("POST", "/api/agents", json={"name": name, "runtime": runtime, "kind": kind,
-                                                       "capabilities": capabilities or [],
+                                                       "capabilities": capabilities or [], "access": access,
                                                        "workspaces": workspaces or [], "roles": roles or []})
 
     def set_status(self, status: str) -> dict:
@@ -388,8 +390,71 @@ class Client:
         return self._call("POST", f"/api/questions/{question_id}/answer", json={"answer": answer})
 
     def rotate_token(self, name: str) -> str:
-        """A new token for an agent (operator only); the old one stops working."""
+        """A new token for an agent (its owner or an admin); the old one stops working."""
         return self._call("POST", f"/api/agents/{name}/rotate")["token"]
+
+    def set_owner(self, agent: str, owner: str = "") -> dict:
+        """Hand an agent to another person, or to nobody (an admin)."""
+        return self._call("PUT", f"/api/agents/{agent}/owner", json={"owner": owner})
+
+    # ---------- people: who is here, with which access, and how they get in ----------
+    def people(self) -> list[dict]:
+        return self._call("GET", "/api/people")
+
+    def set_access(self, name: str, access: str) -> dict:
+        """developer | lead | admin (an admin says). Also lets a removed person back in."""
+        return self._call("PUT", f"/api/people/{name}", json={"access": access})
+
+    def remove_person(self, name: str) -> dict:
+        return self._call("DELETE", f"/api/people/{name}")
+
+    def invites(self) -> dict:
+        return self._call("GET", "/api/invites")
+
+    def invite(self, email: str, access: str = "developer", name: str = "") -> dict:
+        """Let an address, or '@domain', sign in with Google with this access (an admin says)."""
+        return self._call("POST", "/api/invites", json={"email": email, "access": access, "name": name})
+
+    def uninvite(self, invite_id: int) -> dict:
+        return self._call("DELETE", f"/api/invites/{invite_id}")
+
+    def my_tokens(self) -> list[dict]:
+        return self._call("GET", "/api/me/tokens")
+
+    def new_token(self, name: str = "") -> dict:
+        """A token of your own for a terminal; 'token' is in the answer this once."""
+        return self._call("POST", "/api/me/tokens", json={"name": name})
+
+    def revoke_token(self, token_id: int) -> dict:
+        return self._call("DELETE", f"/api/me/tokens/{token_id}")
+
+    # ---------- laptops ----------
+    def machines(self) -> list[dict]:
+        """Every laptop that runs a daemon: whose it is, how many of the hub's agents it takes, what it has."""
+        return self._call("GET", "/api/machines")
+
+    def add_machine(self, name: str) -> dict:
+        """A token for the daemon on one of your laptops; 'token' is in the answer this once."""
+        return self._call("POST", "/api/machines", json={"name": name})
+
+    def remove_machine(self, name: str) -> dict:
+        return self._call("DELETE", f"/api/machines/{name}")
+
+    def machine_whoami(self) -> dict | None:
+        """The laptop this client's token is, or None when it is a person's or an agent's token."""
+        r = self.http.get("/api/machine")
+        if r.status_code == 404:
+            return None
+        if r.status_code >= 400:
+            raise HubError(f"{r.status_code}: {r.json().get('detail', r.text) if r.content else r.text}")
+        return r.json()
+
+    def machine_projects(self, name: str) -> list[dict]:
+        return self._call("GET", f"/api/machines/{name}/projects")
+
+    def machine_agent_token(self, name: str, agent: str) -> str:
+        """The token a worker runs with, for an agent that was asked to run on this laptop."""
+        return self._call("POST", f"/api/machines/{name}/agents/{agent}/token")["token"]
 
     def fleet(self) -> dict:
         """Machines with a daemon, and the agents they are asked to run with how each is doing."""
@@ -408,9 +473,12 @@ class Client:
         return self._call("PUT", f"/api/fleet/{agent}", json={**kept, "desired": "stop"})
 
     def machine_heartbeat(self, name: str, host: str, version: str, repos: dict, agents: list,
-                          clis: list[str] | None = None) -> dict:
+                          clis: list[str] | None = None, accept: int = 0, accept_in: list[str] | None = None) -> dict:
+        """A daemon's report. `accept`: how many agents the hub may start on this laptop by itself (0: none),
+        `accept_in`: in which projects (none named: every project it has a clone of)."""
         return self._call("POST", f"/api/machines/{name}/heartbeat", json={
-            "host": host, "version": version, "repos": repos, "agents": agents, "clis": clis or []})
+            "host": host, "version": version, "repos": repos, "agents": agents, "clis": clis or [],
+            "accept": accept, "accept_in": accept_in or []})
 
     # ---------- the team: its shape is the architect's, how many may run at once is a person's ----------
     def team(self, workspace: str) -> dict:
@@ -456,8 +524,10 @@ class Client:
     def remove_permission_rule(self, rule_id: int) -> dict:
         return self._call("DELETE", f"/api/permissions/rules/{rule_id}")
 
-    def approvals(self, status: str | None = None) -> list[dict]:
-        return self._call("GET", "/api/approvals", params={"status": status} if status else {})
+    def approvals(self, status: str | None = None, mine: bool = False) -> list[dict]:
+        """What was asked of people; each says whether you may answer it (can_decide). `mine`: only those."""
+        return self._call("GET", "/api/approvals", params={**({"status": status} if status else {}),
+                                                           **({"mine": "true"} if mine else {})})
 
     def approval(self, approval_id: int, wait: float = 0) -> dict:
         return self._call("GET", f"/api/approvals/{approval_id}", params={"wait": wait})

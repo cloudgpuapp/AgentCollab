@@ -262,6 +262,20 @@ Files: `deploy/public/docker-compose.yml`, `deploy/public/Caddyfile`, `deploy/pu
 | Database outage | requests get `503`, `/healthz` fails, the hub reconnects by itself |
 | Least privilege | hub holds the only GitHub token; branch protection on `main` |
 
+### People, owners and laptops
+
+Several people share a hub; each has their own agent logins on their own laptop (`people.py` holds the rules, the hub
+asks them before it acts and the web UI before it shows a button).
+
+| | Who | What the hub does |
+|---|---|---|
+| Access | A person is a developer (takes part), a lead (also decides for a project) or an admin (also decides who is here). An admin invites and changes it | Every action a person takes is checked against it; 🔔 Needs you lists for each person what they may answer |
+| An agent's owner | The person who registered it; the hub itself for the agents it adds to a team | Its owner or an admin starts it, gives it a new token and changes what it may do. A lead or an admin gives an agent `orchestrate` or `role:devops` |
+| A laptop's owner | The person whose token it first reported with (its own token is made by that person) | A worker is started there by its owner only. The hub places its own agents there only up to the number the owner gave (`daemon --accept N`), busy workers keeping their place first; one that can decide for a project (an architect, a devops) only on a lead's or an admin's laptop, because whoever runs a worker holds its token |
+| A laptop's token | Its daemon | Opens three calls: report as that laptop, list projects, fetch the token of an agent that was asked to run there. It is no person and no agent to every other call |
+| A person's own token | That person, in a terminal | Shown once, kept as a hash, revoked alone; slowed down like an agent when a script loops |
+| Four eyes | | A review goes to another person's agent before the author's owner's own; that person cannot approve the change themselves; a merge is a lead's or an admin's |
+
 ### What has been verified
 
 `deploy/smoke.sh` runs 9 checks against any running deployment:
@@ -290,6 +304,7 @@ health · token required · session cookie flags · UI served · CSRF refusal ·
 | The daemon: start, stop, a change of what is wanted, a worker that keeps dying (longer waits each time), what cannot run and why | CI on every push, with real child processes in place of workers. By hand, once: it started a real `agentcollab worker`, which claimed a task and ran a stand-in CLI in the task's worktree. Not tried: the real agent CLIs under it, Windows |
 | Staffing: a team in a plan or worked out from it, the limit, starting on demand, stopping when idle, a machine without the CLI, an agent a person runs beside the hub's, the question about the limit, the orchestrator's decisions | CI on every push, with a daemon whose workers are real child processes and a stand-in CLI for the orchestrator. By hand, once (0.15): a real daemon and real `agentcollab worker` processes on stand-in CLIs took a requirement through plan with a team, two backends side by side, review, merge and idle stop. Not tried: real agent CLIs, whose model decides how good the team it asks for is; more than one machine |
 | The hub requesting a stage gate; what a gate says is not built or tested | CI on every push |
+| Several people: what each access may do, owners of agents and laptops, a person's own tokens, a laptop's token and what it cannot do, placement within what each laptop takes, invites and removal, the pages each person sees | CI on every push (14 tests, with daemons that start real child processes and a stand-in for Google). By hand, once (0.16): three `agentcollab daemon` processes as three people's laptops (a lead's, two developers'), each with its own clone and laptop token, real workers on stand-in CLIs: the architect placed on the lead's laptop and a backend on each developer's, each change read by another agent before it was pushed, merged by a lead. A 0.15 database upgraded by hand on SQLite. 15 browser checks in Chromium as an admin, a lead and a developer. Not tried: separate machines, real agent CLIs |
 | Skills: what counts as one, a person's upload and an agent's proposal, the brief, loading by name and by file, laying out in a worktree without reaching a commit, finding them on GitHub and in a folder | CI on every push, against a stand-in for GitHub's API and real git. By hand, once (0.15): the folder finder over a clone of `vercel-labs/agent-skills` (9 skills, the largest 156 files), and the GitHub path against GitHub itself on this repository's own `teamwork` skill. Not tried: a real agent CLI following a skill |
 | Permission requests: what “always” reaches, standing answers, the answer Claude Code's `--permission-prompt-tool` reads | CI on every push, against the documented form of that answer. Not tried: a real `claude` started with `--ask-permission` |
 | Limits, token hashing, metrics, lean task rows | CI on every push (SQLite, PostgreSQL 15 and 18); a 0.7.1 database upgraded by hand on both |

@@ -8,9 +8,10 @@ the operator listed come in.
     AGENTCOLLAB_GOOGLE_CLIENT_SECRET  with <this hub's address>/ui/login/google/callback as a redirect URI
     AGENTCOLLAB_GOOGLE_ALLOWED        "ann@example.com=ann, bob@example.com, @example.org"
         an address, optionally with the name of the person it is here; `@domain` lets in a whole Google
-        Workspace domain. Empty: nobody signs in with Google.
+        Workspace domain. Empty: only the people an admin invited sign in with Google.
 
-Everyone who signs in is a person here, and a person can approve merges, plans and go-live: list only those who should.
+An admin also lets people in from the web UI (People), with the access each gets: developer, lead or admin. Who
+is listed here and is new becomes a developer; the operator named in AGENTCOLLAB_HUMAN is an admin.
 """
 
 from __future__ import annotations
@@ -92,9 +93,11 @@ class Google:
             "scope": "openid email profile", "state": kept["state"], "nonce": kept["nonce"],
             "code_challenge": challenge, "code_challenge_method": "S256", "prompt": "select_account"}), kept
 
-    def finish(self, code: str, state: str, kept: dict) -> dict:
-        """Exchange the code Google sent back. Returns {'subject', 'email', 'name', 'wanted'} for an account
-        that may come in; raises SignInError for every other outcome."""
+    def finish(self, code: str, state: str, kept: dict, strict: bool = True) -> dict:
+        """Exchange the code Google sent back. Returns {'subject', 'email', 'name', 'wanted', 'listed', 'domain'}
+        for an account that may come in; raises SignInError for every other outcome. `listed`: the operator's
+        list lets it in. With strict=False an account that is not listed is returned too (listed False), for
+        the caller to look it up among the people an admin invited, and to refuse it if it is not there."""
         if not kept or not state or not hmac.compare_digest(str(kept.get("state", "")), state):
             raise SignInError("This sign-in was not started from this browser. Start again.")
         try:
@@ -121,19 +124,20 @@ class Google:
         if not email or claims.get("email_verified") not in (True, "true") or not claims.get("sub"):
             raise SignInError("That Google account has no verified email address.")
         domain = str(claims.get("hd") or "").lower()      # set by Google for an account of a Workspace domain
+        wanted, listed = None, True
         if email in self.people:
             wanted = self.people[email]
-        elif domain and domain in self.domains and email.endswith("@" + domain):
-            wanted = None
-        else:
-            raise NotListed(email)
+        elif not (domain and domain in self.domains and email.endswith("@" + domain)):
+            if strict:
+                raise NotListed(email)
+            listed = False
         return {"subject": str(claims["sub"]), "email": email, "name": str(claims.get("name") or ""),
-                "wanted": wanted}
+                "wanted": wanted, "listed": listed, "domain": domain}
 
 
 class NotListed(SignInError):
     """A real Google account, but not one the operator let in."""
 
-    def __init__(self, email: str):
-        super().__init__(f"{email} is not on this hub's list. Ask its operator to add the address.")
+    def __init__(self, email: str, why: str = ""):
+        super().__init__(why or f"{email} is not on this hub's list. Ask an admin of it to invite the address.")
         self.email = email

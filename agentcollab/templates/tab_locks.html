@@ -1,3 +1,3 @@
 {% for l in locks %}<div class="card"><div class="title">{{ l.resource }}</div><span class="sub">held by {{ l.holder }}</span>
-  {% if me.kind == 'human' %}<div class="row"><button hx-post="/ui/unlock?resource={{ l.resource|urlencode }}&room={{ room|urlencode }}" hx-target="#panel" hx-swap="outerHTML">Force release</button></div>{% endif %}</div>
+  {% if me.decides or l.holder in me.mine %}<div class="row"><button hx-post="/ui/unlock?resource={{ l.resource|urlencode }}&room={{ room|urlencode }}" hx-target="#panel" hx-swap="outerHTML">Force release</button></div>{% endif %}</div>
 {% else %}<p class="sub">No locks held.</p>{% endfor %}

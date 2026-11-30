@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 import time
 
+from .people import decides, trusted
 from .roles import PRESET_RUNTIME, ROLES, TIER_PRESET, role_of_task
 from .store import Store, StoreError
 
@@ -205,7 +206,7 @@ class Staffing:
                     return added
                 name = self.free_name(ws_name, entry["role"])
                 preset = entry["preset"] or TIER_PRESET[ROLES[entry["role"]]["tier"]]
-                agent, _ = self.store.register_agent(name, PRESET_RUNTIME[preset], [], "agent",
+                agent, _ = self.store.register_agent(name, PRESET_RUNTIME[preset], [], "agent", owner=HUB,
                                                      workspaces=[ws_name], roles=[entry["role"]])
                 if self.store.get_room(ws_name):
                     self.store.join_room(ws_name, name)
@@ -229,6 +230,22 @@ class Staffing:
         machines = [m for m in view["machines"] if m["online"] and ws_name in m["repos"]
                     and (not cfg["machine"] or m["name"] == cfg["machine"])]
         working, held = store.working_agents(), store.held_by()
+        # A laptop takes agents the hub starts only as far as its owner said (daemon --accept N): it is their
+        # machine and their subscription. Workers that are busy keep their place first when there are too many.
+        accepting = [dict(m) for m in machines if m["accept"] > 0
+                     and (not m["accept_in"] or ws_name in m["accept_in"])]
+        for m in accepting:     # an agent that can decide for a project runs on a lead's or an admin's laptop only
+            m["leads"] = decides(store.get_agent(m["owner"]) if m["owner"] else None)
+        on: dict[str, list[str]] = {m["name"]: [] for m in accepting}
+        for f in sorted((f for f in fleet.values() if f["managed"] and f["desired"] == "run"),
+                        key=lambda f: (not held.get(f["agent"]), f["agent"])):
+            if f["machine"] in on:
+                on[f["machine"]].append(f["agent"])
+        stays: set[str] = set()
+        for m in accepting:
+            stays.update(on[m["name"]][:m["accept"]])
+            m["load"] = min(len(on[m["name"]]), m["accept"])
+            m["room"] = m["accept"] - m["load"]
         unfinished = store.unfinished(ws_name)
         team = self.team(cfg, members, fleet)
 
@@ -254,7 +271,8 @@ class Staffing:
                            "attempts": t["attempts"]} for t in tasks],
                 "next": [], "fleet": f["state"] if f else "", "error": f["error"] if f else "",
                 "supervisor": f["supervisor"] if f else "", "idle_since": f["idle_since"] if f else None,
-                "leads": "orchestrate" in a["capabilities"], "online": a["status"] != "offline"})
+                "leads": "orchestrate" in a["capabilities"], "online": a["status"] != "offline",
+                "trusted": bool(trusted(a["capabilities"]))})
 
         running = sum(1 for p in people if p["managed"] and p["runs"])
         start: list[dict] = []
@@ -313,7 +331,7 @@ class Staffing:
                 over -= 1
         return {"cfg": cfg, "team": team, "people": people, "machines": machines, "start": start, "stop": stop,
                 "idle": idle, "woke": woke, "waiting": waiting, "unfinished": unfinished, "fleet": fleet,
-                "all_machines": view["machines"]}
+                "all_machines": view["machines"], "accepting": accepting, "stays": stays}
 
     # ----- make it so -----
     def cli_on(self, machine: dict | None, preset: str) -> str:
@@ -329,20 +347,24 @@ class Staffing:
         store = self.store
         added = self.enlist(ws_name)
         s = self.survey(ws_name)
-        cfg, fleet = s["cfg"], s["fleet"]
-        load = {m["name"]: 0 for m in s["machines"]}
-        for f in fleet.values():
-            if f["desired"] == "run" and f["machine"] in load:
-                load[f["machine"]] += 1
-        online = {m["name"]: m for m in s["machines"]}
+        cfg = s["cfg"]
+        online = {m["name"]: m for m in s["accepting"]}
+        takes = {m["name"]: m["accept"] for m in s["accepting"]}
+        load = {m["name"]: m["load"] for m in s["accepting"]}
 
         def place(agent: str) -> dict:
-            """What has to change for this worker to be on a machine that can run it: the one it is on while
-            that is there, else the one with the fewest workers, else none (it waits for one)."""
+            """What has to change for this worker to be on a laptop that takes it: the one it is on while that
+            still has a place for it, else the one with the most room, else none (it waits for one). An agent
+            that can decide for the project (an architect, a devops) goes to a lead's or an admin's laptop only:
+            whoever runs a worker holds its token."""
             f = store.get_fleet(agent)
-            where = f["machine"] if f["machine"] in online else ""
-            if not where and online:
-                where = min(online, key=lambda m: (load[m], m))
+            fits = {m for m in online if online[m]["leads"] or not trusted(store.get_agent(agent)["capabilities"])}
+            where = f["machine"] if agent in s["stays"] and f["machine"] in fits else ""
+            if f["machine"] in load and not where and agent in s["stays"]:
+                load[f["machine"]] -= 1        # it leaves a laptop it may not run on: that place is free again
+            free = [m for m in fits if load[m] < takes[m]]
+            if not where and free:       # where it ran before, if that has room: its token is still there
+                where = f["machine"] if f["machine"] in free else min(free, key=lambda m: (load[m] - takes[m], m))
                 load[where] += 1
             preset = self.cli_on(online.get(where), f["preset"])
             changed: dict = {"machine": where} if where != f["machine"] else {}
@@ -394,8 +416,9 @@ class Staffing:
         for p in s["people"]:
             if p["managed"] or p["fleet"]:
                 state = p["fleet"]
-                if p["name"] in starting:       # the next round starts it, on a machine if there is one
-                    state = "starting" if s["machines"] else "waiting for a machine"
+                if p["name"] in starting:       # the next round starts it, on a laptop if one takes it
+                    room = [m for m in s["accepting"] if m["room"] > 0 and (m["leads"] or not p["trusted"])]
+                    state = "starting" if room else "waiting for a machine"
                 elif p["name"] in stopping:
                     state = "stopping"
                 elif state == "running":
@@ -406,7 +429,7 @@ class Staffing:
             people.append({"name": p["name"], "roles": p["roles"], "runtime": p["runtime"], "preset": p["preset"],
                            "machine": p["machine"], "managed": p["managed"], "state": state, "error": p["error"],
                            "tasks": p["tasks"], "next": p["next"], "supervisor": p["supervisor"],
-                           "leads": p["leads"]})
+                           "leads": p["leads"], "trusted": p["trusted"]})
         attention = []          # what needs somebody's decision; `key` stays the same while it is the same matter
         nobody: dict[str, list[int]] = {}
         queue: dict[str, list[int]] = {}
@@ -442,11 +465,31 @@ class Staffing:
                                           f"{p['machine'] or 'its machine'}: {p['error'].splitlines()[0][:300]}"})
         wanted = any(p["managed"] and p["state"] in ("starting", "waiting for a machine", "waiting for the machine")
                      for p in people)
-        if cfg["max_agents"] and not s["machines"] and (wanted or s["waiting"]):
+        stuck = any(p["managed"] and p["state"] in ("waiting for a machine", "waiting for the machine")
+                    for p in people)
+        full = not any(m["room"] > 0 for m in s["accepting"])
+        nowhere = not s["accepting"] and (wanted or bool(s["waiting"]))     # no laptop takes the hub's agents
+        if cfg["max_agents"] and (nowhere or (stuck and full)):
             only = f" named {cfg['machine']}" if cfg["machine"] else ""
-            attention.append({"kind": "machine", "key": "machine", "text": (
-                f"No machine{only} with a clone of {ws_name} is running the daemon, so nothing can be started. "
-                f"On the machine with the code: agentcollab daemon --repo {ws_name}=/path/to/clone")})
+            how = f"agentcollab daemon --repo {ws_name}=/path/to/clone --accept {cfg['max_agents']}"
+            if not s["machines"]:
+                text = (f"No laptop{only} with a clone of {ws_name} is running the daemon, so nothing can be "
+                        f"started. On the laptop with the code: {how}")
+            elif not s["accepting"]:
+                text = (f"No laptop{only} takes agents the hub starts for {ws_name}, so nothing can be started. "
+                        f"Its owner says how many it takes: {how}")
+            else:
+                text = (f"Every laptop that takes the hub's agents for {ws_name} is full ("
+                        + ", ".join(f"{m['name']} takes {m['accept']}" for m in s["accepting"])
+                        + "), so the rest wait. An owner can raise --accept, or another laptop can join.")
+            attention.append({"kind": "machine", "key": "machine", "text": text})
+        apart = [p["name"] for p in people if p["managed"] and p["trusted"] and p["state"].startswith("waiting for")]
+        if apart and s["accepting"] and not any(m["leads"] and m["room"] > 0 for m in s["accepting"]):
+            attention.append({"kind": "machine", "key": "machine:lead", "text": (
+                f"{' and '.join(apart)} can decide for {ws_name} (plan, hand out work, deploy), so "
+                f"{'it runs' if len(apart) == 1 else 'they run'} only on a lead's or an admin's laptop, and none "
+                f"of those takes the hub's agents with room to spare. On one: agentcollab daemon --repo "
+                f"{ws_name}=/path/to/clone --accept {cfg['max_agents']}")})
         for t in store.list_tasks(status="blocked") + store.list_tasks(status="failed"):
             if t["workspace"] == ws_name:
                 last = (t["result"] or t["progress"] or "").strip().splitlines()
@@ -463,4 +506,8 @@ class Staffing:
                 "running": sum(1 for p in people if p["managed"] and p["state"] not in ("stopped", "stopping")),
                 "members": people, "waiting": s["waiting"], "attention": attention, "ask": ask,
                 "machines": [{"name": m["name"], "online": m["online"], "clis": m["clis"],
-                              "has_clone": ws_name in m["repos"]} for m in s["all_machines"]]}
+                              "has_clone": ws_name in m["repos"], "owner": m["owner"], "accept": m["accept"],
+                              "takes": m["accept"] > 0 and (not m["accept_in"] or ws_name in m["accept_in"]),
+                              "load": sum(1 for f in s["fleet"].values()
+                                          if f["managed"] and f["desired"] == "run" and f["machine"] == m["name"])}
+                             for m in s["all_machines"]]}

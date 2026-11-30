@@ -18,11 +18,13 @@
   {% if team.waiting %}<p class="sub">⏳ {{ team.waiting|length }} task{{ 's' if team.waiting|length > 1 else '' }} wait{{ '' if team.waiting|length > 1 else 's' }}:</p>
   <ul class="sub todo">{% for w in team.waiting[:4] %}<li>#{{ w.id }} {{ w.title }} <span class="sub">({{ w.needs }})</span>: {{ whys[w.why] }}</li>{% endfor %}{% if team.waiting|length > 4 %}<li>and {{ team.waiting|length - 4 }} more</li>{% endif %}</ul>{% endif %}
   {% for a in team.attention if a.kind in ('worker', 'machine') %}<p class="error">⚠️ {{ a.text }}</p>{% endfor %}
-  {% if me.kind == 'human' %}<details class="limit"{% if not team.limit and not team.members %} open{% endif %}><summary>{{ 'Change the limit' if team.limit else 'Let the hub run the team' }}</summary>
+  {% set laptops = team.machines|selectattr('has_clone')|list %}{% if team.limit and laptops %}<p class="sub laptops">💻 {% for m in laptops %}<b>{{ m.name }}</b> ({{ m.owner or 'nobody' }}’s{{ '' if m.online else ', away' }}): {% if m.takes %}takes {{ m.accept }} of the hub’s agents, {{ m.load }} now{% else %}takes none of the hub’s agents{% endif %}{{ ' · ' if not loop.last else '' }}{% endfor %}</p>{% endif %}
+  {% if me.decides %}<details class="limit"{% if not team.limit and not team.members %} open{% endif %}><summary>{{ 'Change the limit' if team.limit else 'Let the hub run the team' }}</summary>
   <form class="stack" hx-post="/ui/workspace/{{ ws|urlencode }}/staffing?room={{ room|urlencode }}&back=work" hx-target="#panel" hx-swap="outerHTML">
     <label class="check">Agents the hub may run at once <input type="number" name="max_agents" min="0" max="16" value="{{ team.limit }}" aria-label="Agents the hub may run at once"></label>
     <input type="hidden" name="supervised" value="1">
     <label class="check"><input type="checkbox" name="supervise" value="1"{% if team.supervise %} checked{% endif %}> 🧭 The architect supervises: it reads each change while it is written and decides when work is stuck</label>
     <button class="primary">Save</button>
-    <p class="sub">0: the hub starts nobody. Each running agent uses its own model; supervising uses the architect's once per change it reads. Agents start on a machine that runs <code>agentcollab daemon</code> and has this project's clone.</p></form></details>{% endif %}
+    <p class="sub">0: the hub starts nobody. Each running agent uses its own model; supervising uses the architect's once per change it reads. Agents start on a laptop that has this project's clone and whose owner said how many it takes: <code>agentcollab daemon --accept N</code>.</p></form></details>
+  {% elif me.kind == 'human' and not team.limit %}<p class="sub">A lead or an admin can let the hub run agents here.</p>{% endif %}
 </article>

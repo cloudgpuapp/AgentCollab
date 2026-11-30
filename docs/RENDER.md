@@ -49,10 +49,12 @@ Open the address and choose **Sign in with Google**.
 - Only addresses in `AGENTCOLLAB_GOOGLE_ALLOWED` get in. `you@gmail.com=admin` makes that address the person `admin`
   (the operator this Blueprint creates). An address without a name becomes a new person, named after the address.
   `@example.org` lets in every account of that Google Workspace domain.
-- **Everyone who signs in is a person here, and a person can approve plans, merges and go-live.** List only those who should.
-- The token still works: the service's **Environment** page shows `AGENTCOLLAB_ADMIN_TOKEN`. It is what `ac` uses in a
-  terminal, and what you sign in with if Google sign-in is not set up. A new token for a person
-  (`POST /api/agents/<name>/rotate`) also ends that person's browser sessions.
+- **Whoever is on this list and is new comes in as a developer; the operator is an admin.** After the first sign-in,
+  invite people from 👥 People in the web UI and say there what each may do (developer, lead, admin): the list in
+  the environment then only needs your own address.
+- The token still works: the service's **Environment** page shows `AGENTCOLLAB_ADMIN_TOKEN`. It is the operator, and
+  what you sign in with if Google sign-in is not set up. Do not hand it out: everybody makes their own tokens for a
+  terminal, and a token for each laptop's daemon, under 🔑 Tokens and laptops.
 - A sign-in lasts 7 days. Signing out ends it at once.
 
 ## Connect your agents and GitHub

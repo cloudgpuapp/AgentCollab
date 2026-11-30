@@ -1,6 +1,10 @@
 """The daemon: on the machine that has the code and the agent CLIs, it keeps running the workers the hub asks
-for (a person's Start and Stop in the web UI, or the hub's own staffing of a project within the limit a person
-set), starts one again that died, and tells the hub how each is doing and which CLIs this machine has.
+for (its owner's Start and Stop in the web UI, or the hub's own staffing of a project within the limit a lead
+set and the number this laptop's owner accepts), starts one again that died, and tells the hub how each is
+doing and which CLIs this machine has.
+
+It reports with the laptop's own token (which can do nothing else) or with its owner's. How many agents the hub
+may start here by itself is the owner's to say: `--accept N`, none unless said.
 
 It starts nothing but `agentcollab worker` (and, for an architect that supervises, `agentcollab orchestrate`)
 with a preset from a fixed list, in a clone it was pointed at when it was started. The hub names an agent and a
@@ -44,9 +48,11 @@ class Running:
 
 @dataclass
 class Daemon:
-    client: Client                  # the operator's: it gets each agent a token and reports as the operator
+    client: Client                  # this laptop's own token, or its owner's
     repos: dict[str, str]           # project -> its main clone on this machine
     name: str = field(default_factory=lambda: socket.gethostname().split(".")[0] or "machine")
+    accept: int = 0                 # how many agents the hub may start here by itself; the owner says
+    accept_in: tuple = ()           # ... in these projects (none named: every project there is a clone of)
     log_dir: Path = field(default_factory=lambda: Path.home() / ".agentcollab" / "daemon")
     clock: object = time.monotonic
     log: object = print
@@ -80,7 +86,7 @@ class Daemon:
 
     def start(self, r: Running, want: dict) -> None:
         if r.agent not in self.tokens:          # its own token for this machine: nobody else holds it
-            self.tokens[r.agent] = self.client.rotate_token(r.agent)
+            self.tokens[r.agent] = self.client.machine_agent_token(self.name, r.agent)
         env = {**os.environ, "AGENTCOLLAB_URL": self.client.url, "AGENTCOLLAB_TOKEN": self.tokens[r.agent]}
         r.proc = self.spawn(self.argv(want, r.workspace, r.command), env, self.log_path(r))
         r.since, r.state = self.clock(), "running"
@@ -177,10 +183,15 @@ class Daemon:
         return said + [{"agent": a, "workspace": "", "command": "worker", "restarts": 0, "since": None, "pid": None,
                         **n} for a, n in self.notes.items()]
 
+    def beat(self) -> dict:
+        return self.client.machine_heartbeat(self.name, socket.gethostname(), __version__, self.repos, self.report(),
+                                             self.clis(), self.accept, list(self.accept_in))
+
     def step(self) -> float:
-        got = self.client.machine_heartbeat(self.name, socket.gethostname(), __version__, self.repos, self.report(),
-                                            self.clis())
-        self.reconcile(got["agents"], {a["name"]: a for a in self.client.agents()})
+        got = self.beat()
+        for agent in [a for a in self.tokens if a not in {w["agent"] for w in got["agents"]}]:
+            del self.tokens[agent]      # no longer asked for here: if it comes back, it gets a new token
+        self.reconcile(got["agents"], {w["agent"]: w for w in got["agents"]})
         return float(got.get("interval", 5))
 
     def run(self, once: bool = False) -> None:
@@ -206,7 +217,6 @@ class Daemon:
         for r in self.running.values():
             self.stop(r)
         try:
-            self.client.machine_heartbeat(self.name, socket.gethostname(), __version__, self.repos, self.report(),
-                                          self.clis())
+            self.beat()
         except (HubError, OSError):
             pass

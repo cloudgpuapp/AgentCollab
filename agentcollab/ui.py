@@ -26,6 +26,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response, Streamin
 from jinja2 import Environment, FileSystemLoader
 from markupsafe import Markup, escape
 
+from .people import ACCESS, TRUSTED, decides, is_admin, may_run, who_decides
 from .signin import CALLBACK, NotListed, SignInError
 
 COOKIE = "ac_token"
@@ -168,8 +169,15 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
         return env.get_template(name).render(**ctx)
 
     def user(request: Request) -> dict | None:
+        """Who is signed in, with what the pages ask about them: do they decide for a project, are they an
+        admin, which agents are theirs (people.py says what follows from each)."""
         token = request.cookies.get(COOKIE)
-        return store.agent_by_token(token) if token else None
+        me = store.agent_by_token(token) if token else None
+        if me:
+            me["decides"], me["admin"] = decides(me), is_admin(me)
+            me["mine"] = {a["name"] for a in store.list_agents()
+                          if me["kind"] == "human" and a["owner"] == me["name"]}
+        return me
 
     def secure(request: Request) -> bool:
         return request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
@@ -215,28 +223,44 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
         r = store.get_room(room)
         return r["workspace"] if r else None
 
-    def side_ctx(side_error: str | None = None) -> dict:
-        """What the list of agents shows beside each: where it is asked to run, and how that is going."""
+    def my_laptops(me: dict) -> list[dict]:
+        """This person's laptops that are reporting now: where they can start a worker."""
+        return [m for m in store.list_machines() if m["online"] and m["owner"] == me["name"]]
+
+    def side_ctx(me: dict, side_error: str | None = None) -> dict:
+        """What the list of agents shows beside each: whose it is, where it is asked to run and how that is
+        going, and whether this person may start or stop it. A worker is started on a laptop by its owner."""
         view = store.fleet_view()
-        return {"fleet_of": {f["agent"]: f for f in view["agents"]}, "side_error": side_error,
-                "machines_online": [m for m in view["machines"] if m["online"]]}
+        fleet_of = {f["agent"]: f for f in view["agents"]}
+        owner_of = {m["name"]: m["owner"] for m in view["machines"]}
+        mine = [m for m in view["machines"] if m["online"] and m["owner"] == me["name"]]
+        agents = [a for a in store.list_agents() if not a["disabled"]]     # a removed person is not listed
+        for a in agents:
+            f = fleet_of.get(a["name"])
+            a["can_start"] = bool(mine) and may_run(me, a)
+            a["can_stop"] = bool(f) and (may_run(me, a) or me["decides"] or owner_of.get(f["machine"]) == me["name"])
+        return {"fleet_of": fleet_of, "side_error": side_error, "machines_online": mine, "agents": agents,
+                "people": {p["name"]: p for p in store.people()}}
 
     def side(me: dict, room: str, side_error: str | None = None) -> HTMLResponse:
         return HTMLResponse(render("sidebar.html", me=me, room=room, rooms=store.list_rooms(),
-                                   agents=store.list_agents(), pending=len(store.list_approvals("pending")),
-                                   **side_ctx(side_error)))
+                                   pending=len(waiting(me)), **side_ctx(me, side_error)))
 
-    def waiting(room: str | None = None) -> list[dict]:
-        """What waits for a person, the longest wait first: approvals and questions, here or everywhere."""
+    def waiting(me: dict, room: str | None = None, everything: bool = False) -> list[dict]:
+        """What waits for this person, the longest wait first: the approvals, questions and permission requests
+        they may answer, here or everywhere. `everything`: also what waits for somebody else."""
+        can = app.state.can_decide
         out = [a for a in reversed(store.list_approvals("pending")) if not room or a["room"] == room]
         for a in out:
             a["artifact"] = store.version_for_approval(a["id"]) if a["kind"] == "artifact" else None
             a["word"] = KIND_WORDS.get(a["kind"], KIND_WORDS["generic"])
-        return out
+            a["can_decide"] = can(me, a)
+            a["who_decides"] = who_decides(a)
+        return out if everything else [a for a in out if a["can_decide"]]
 
     def home_ctx(me: dict, error: str | None = None) -> dict:
         """The front page: one card per room, and one list of everything that waits for a person."""
-        needs = waiting()
+        needs = waiting(me)
         by_room: dict[str, list[dict]] = {}
         for t in store.list_tasks():
             by_room.setdefault(t["room"], []).append(t)
@@ -255,9 +279,9 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
         # a room where somebody waits for you comes first, then the one that moved last
         cards.sort(key=lambda c: (-c["waiting"], -(c["last"]["created_at"] if c["last"] else 0), c["name"]))
         return {"me": me, "home": True, "room": "", "error": error, "rooms": rooms, "cards": cards,
-                "waiting": needs, "pending": len(needs), "agents": store.list_agents(), **side_ctx()}
+                "waiting": needs, "pending": len(needs), **side_ctx(me)}
 
-    async def work_ctx(request: Request, room: str, ws: str | None) -> dict:
+    async def work_ctx(request: Request, me: dict, room: str, ws: str | None) -> dict:
         from .sdlc import STAGE_KEYS
         tasks = store.list_tasks(room=room)
         by_id = {t["id"]: t for t in tasks}
@@ -275,18 +299,18 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
         for t in working:
             t["steps"] = steps(t)
         plans = [t for t in tasks if t["kind"] == "plan"]
-        return {"waiting": waiting(room), "columns": columns, "working": working, "any_tasks": bool(tasks),
+        return {"waiting": waiting(me, room), "columns": columns, "working": working, "any_tasks": bool(tasks),
                 "plan": plans[-1] if plans else None, "stage_keys": STAGE_KEYS,
                 "stage": (await api(request, "GET", f"/api/workspaces/{ws}/stage"))[1] if ws else None,
                 "team": (await api(request, "GET", f"/api/workspaces/{ws}/team"))[1] if ws else None}
 
     async def panel_ctx(request: Request, me: dict, tab: str, room: str, error: str | None = None) -> dict:
         ws = room_ws(room)
-        pending = store.list_approvals("pending")
+        pending = waiting(me)       # what this person may answer: the numbers beside Work and Approvals
         ctx: dict = {"me": me, "tab": tab, "tabs": TABS, "room": room, "error": error, "agents": store.list_agents(),
                      "pending": len(pending), "here": sum(1 for a in pending if a["room"] == room), "ws": ws}
         if tab == "work":
-            ctx.update(await work_ctx(request, room, ws))
+            ctx.update(await work_ctx(request, me, room, ws))
         elif tab == "chat":
             ctx.update(room_obj=store.require_room(room), messages=store.list_messages(room, limit=200),
                        kinds=kinds())
@@ -297,6 +321,8 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
             aps = store.list_approvals()
             for a in aps:
                 a["artifact"] = store.version_for_approval(a["id"]) if a["kind"] == "artifact" else None
+                a["can_decide"] = app.state.can_decide(me, a)
+                a["who_decides"] = who_decides(a)
             ctx["approvals"] = aps
         elif tab == "changes":
             _, ctx["changes"] = await api(request, "GET", "/api/changes", params={"workspace": ws} if ws else {})
@@ -317,7 +343,7 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
         elif tab == "locks":
             ctx["locks"] = store.list_locks()
         elif tab == "audit":
-            ctx["audit"] = store.list_audit(limit=100)
+            ctx["audit"] = app.state.audit_for(me, store.list_audit(limit=100))
         return ctx
 
     async def panel(request: Request, me: dict, tab: str, room: str, error: str | None = None) -> HTMLResponse:
@@ -345,7 +371,7 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
             busy = store.list_tasks(room=room) or any(a["room"] == room for a in store.list_approvals("pending"))
             tab = "work" if busy else "chat"
         ctx = await panel_ctx(request, me, tab, room)
-        ctx.update(rooms=store.list_rooms(), room_obj=room_obj, **side_ctx())
+        ctx.update(rooms=store.list_rooms(), room_obj=room_obj, **side_ctx(me))
         return HTMLResponse(render("app.html", **ctx))
 
     @app.get("/ui/home", include_in_schema=False)
@@ -402,11 +428,22 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
             if error or not code:
                 raise SignInError("Google sign-in was cancelled." if error == "access_denied"
                                   else "Google sign-in did not finish. Start again.")
-            who = await asyncio.to_thread(google.finish, code, state, kept)
+            who = await asyncio.to_thread(google.finish, code, state, kept, False)
+            # Who may come in: the operator's list, or somebody an admin invited (with the access they then get)
+            invite = store.invite_for(who["email"], who["domain"])
+            if not who["listed"] and not invite:
+                raise NotListed(who["email"])
             known = store.identity("google", who["subject"])
             person = store.get_agent(known["agent"]) if known else None
             if not person or person["kind"] != "human":
-                person = store.person_for(who["wanted"], who["email"])
+                wanted = who["wanted"] or (invite["name"] if invite and not invite["email"].startswith("@") else "")
+                person = store.person_for(wanted or None, who["email"],
+                                          access=invite["access"] if invite else "developer")
+            if person["disabled"]:
+                raise NotListed(who["email"], f"{who['email']} was removed from this hub. An admin of it can let "
+                                              "you back in.")
+            if invite:
+                store.accept_invite(invite["id"], person["name"])
             store.link_identity("google", who["subject"], who["email"], person["name"])
             token = store.start_login(person["name"], "google", who["email"])
         except SignInError as e:
@@ -435,18 +472,19 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
         view = store.fleet_view()
         row = next((f for f in view["agents"] if f["agent"] == agent), None)
         who = store.get_agent(agent) or {}
-        online = [m["name"] for m in view["machines"] if m["online"]]
+        online = [m["name"] for m in my_laptops(me)]        # a worker is started on a laptop by its owner
         preset = (row or {}).get("preset") or next((p for p, r in PRESET_RUNTIME.items() if r == who.get("runtime")),
                                                    None)
-        machine = row["machine"] if row and (row["machine"] in online or not online) else (online or [""])[0]
+        machine = (row["machine"] if row and (action == "stop" or row["machine"] in online)
+                   else (online or [""])[0])
         if action not in ("start", "stop"):
             raise HTTPException(404, "unknown action")
         if not preset:
             return side(me, room, f"{agent} runs on {who.get('runtime', 'a tool')} that a worker cannot start. "
                                   "Add it from the library to say which CLI it runs.")
         if not machine:
-            return side(me, room, "No machine has a daemon running. On the machine with the code: "
-                                  "agentcollab daemon --repo .")
+            return side(me, room, "None of your laptops runs the daemon. On the laptop with the code: "
+                                  "agentcollab daemon --repo . (its token: 🔑 Tokens and laptops)")
         status, body = await api(request, "PUT", f"/api/fleet/{quote(agent, safe='')}", json={
             "machine": machine, "preset": preset, "desired": "run" if action == "start" else "stop",
             "parallel": (row or {}).get("parallel", 1),
@@ -636,7 +674,7 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
                           max_agents: str = Form("")):
         """A project in one go: its repository and room, a team if one was picked, and what it should build."""
         from .roles import library
-        need(request, mutate=True)
+        me = need(request, mutate=True)
         name, repo, requirement = name.strip(), repo.strip(), requirement.strip()
 
         def again(why: str) -> HTMLResponse:
@@ -644,7 +682,7 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
                 "modal_new_project.html", lib=library(), error=why,
                 v={"name": name, "repo": repo, "team": team, "requirement": requirement,
                    "max_agents": max_agents},
-                machines=[m for m in store.list_machines() if m["online"]]))
+                machines=my_laptops(me)))
         status, body = await api(request, "POST", "/api/workspaces", json={"name": name, "repo": repo,
                                                                           "ci_required": bool(ci)})
         if status >= 400:
@@ -708,22 +746,105 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
     # ---------- modals ----------
     @app.get("/ui/modal/{name}", include_in_schema=False)
     async def modal(request: Request, name: str, room: str = "general"):
-        need(request)
+        me = need(request)
         if name == "new-room":
             return HTMLResponse(render("modal_new_room.html"))
         if name == "new-agent":
             return HTMLResponse(render("modal_new_agent.html", runtimes=RUNTIMES))
         if name == "upload-doc":
-            return HTMLResponse(render("modal_upload.html", room=room, ws=room_ws(room)))
+            return HTMLResponse(render("modal_upload.html", room=room, ws=room_ws(room), me=me))
         if name == "new-project":
             from .roles import library
             return HTMLResponse(render("modal_new_project.html", lib=library(), error=None, v={},
-                                       machines=[m for m in store.list_machines() if m["online"]]))
+                                       machines=my_laptops(me)))
         if name == "library":
-            from .roles import library
+            from .roles import ROLES, library, role_capabilities
+            # roles that carry a project's authority (an architect, a devops): a lead's or an admin's to add
+            lead_roles = sorted(r for r in ROLES if set(role_capabilities([r])) & set(TRUSTED))
             return HTMLResponse(render("modal_library.html", lib=library(), workspaces=store.list_workspaces(),
-                                       machines=[m for m in store.list_machines() if m["online"]]))
+                                       machines=my_laptops(me), me=me, lead_roles=lead_roles))
+        if name == "tokens":
+            return await tokens_modal(request, me)
+        if name == "people":
+            return await people_modal(request, me)
         raise HTTPException(404, "no such modal")
+
+    # ---------- your own tokens and laptops; for an admin, who is here ----------
+    async def tokens_modal(request: Request, me: dict, made: dict | None = None,
+                           error: str | None = None) -> HTMLResponse:
+        """A person's own tokens and laptops. `made`: a token that was just made, shown this once."""
+        if me["kind"] != "human":
+            raise HTTPException(403, "only a person has tokens and laptops of their own")
+        laptops = [m for m in (await api(request, "GET", "/api/machines"))[1] if m["owner"] == me["name"]]
+        return HTMLResponse(render("modal_tokens.html", me=me, tokens=store.list_person_tokens(me["name"]),
+                                   laptops=laptops, made=made, error=error, url=public_url(request),
+                                   projects=[w["name"] for w in store.list_workspaces()]))
+
+    @app.post("/ui/tokens", include_in_schema=False)
+    async def new_token(request: Request, name: str = Form("")):
+        me = need(request, mutate=True)
+        status, body = await api(request, "POST", "/api/me/tokens", json={"name": name.strip()})
+        if status >= 400:
+            return await tokens_modal(request, me, error=err(status, body))
+        return await tokens_modal(request, me, made={"kind": "token", **body})
+
+    @app.post("/ui/tokens/{tid}/revoke", include_in_schema=False)
+    async def revoke_token(request: Request, tid: int):
+        me = need(request, mutate=True)
+        status, body = await api(request, "DELETE", f"/api/me/tokens/{tid}")
+        return await tokens_modal(request, me, error=err(status, body))
+
+    @app.post("/ui/laptops", include_in_schema=False)
+    async def new_laptop(request: Request, name: str = Form(...)):
+        me = need(request, mutate=True)
+        status, body = await api(request, "POST", "/api/machines", json={"name": name.strip()})
+        if status >= 400:
+            return await tokens_modal(request, me, error=err(status, body))
+        return await tokens_modal(request, me, made={"kind": "laptop", **body})
+
+    @app.post("/ui/laptops/{name}/remove", include_in_schema=False)
+    async def remove_laptop(request: Request, name: str):
+        me = need(request, mutate=True)
+        status, body = await api(request, "DELETE", f"/api/machines/{quote(name, safe='')}")
+        return await tokens_modal(request, me, error=err(status, body))
+
+    async def people_modal(request: Request, me: dict, error: str | None = None,
+                           said: str | None = None) -> HTMLResponse:
+        status, people = await api(request, "GET", "/api/people")
+        if status >= 400:
+            raise HTTPException(status, err(status, people))
+        invites = (await api(request, "GET", "/api/invites"))[1] if me["admin"] else None
+        return HTMLResponse(render("modal_people.html", me=me, people=people, invites=invites, error=error,
+                                   said=said, url=public_url(request), access=ACCESS))
+
+    @app.post("/ui/people/invite", include_in_schema=False)
+    async def invite_person(request: Request, email: str = Form(...), access: str = Form("developer"),
+                            name: str = Form("")):
+        me = need(request, mutate=True)
+        status, body = await api(request, "POST", "/api/invites", json={
+            "email": email.strip(), "access": access, "name": name.strip()})
+        if status >= 400:
+            return await people_modal(request, me, error=err(status, body))
+        return await people_modal(request, me, said=f"{body['email']} can sign in with Google now, as a "
+                                                    f"{body['access']}. Send them this hub's address.")
+
+    @app.post("/ui/invites/{iid}/remove", include_in_schema=False)
+    async def remove_invite(request: Request, iid: int):
+        me = need(request, mutate=True)
+        status, body = await api(request, "DELETE", f"/api/invites/{iid}")
+        return await people_modal(request, me, error=err(status, body))
+
+    @app.post("/ui/people/{name}/access", include_in_schema=False)
+    async def person_access(request: Request, name: str, access: str = Form(...)):
+        me = need(request, mutate=True)
+        status, body = await api(request, "PUT", f"/api/people/{quote(name, safe='')}", json={"access": access})
+        return await people_modal(request, me, error=err(status, body))
+
+    @app.post("/ui/people/{name}/remove", include_in_schema=False)
+    async def person_remove(request: Request, name: str):
+        me = need(request, mutate=True)
+        status, body = await api(request, "DELETE", f"/api/people/{quote(name, safe='')}")
+        return await people_modal(request, me, error=err(status, body))
 
     @app.get("/ui/modal/plan/{aid}", include_in_schema=False)
     async def plan_modal(request: Request, aid: int, room: str = "general"):

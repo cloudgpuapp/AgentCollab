@@ -1,7 +1,8 @@
-<h3>Machines</h3>{% for m in machines %}<div class="card"><header><span class="dot {{ 'online' if m.online else '' }}"></span><b>{{ m.name }}</b><span class="sub">{{ 'reporting' if m.online else 'last heard from ' ~ (m.last_seen|since) }}</span></header>
+<h3>Laptops</h3>{% for m in machines %}<div class="card"><header><span class="dot {{ 'online' if m.online else '' }}"></span><b>{{ m.name }}</b><span class="sub">{{ m.owner or 'nobody' }}’s · {{ 'reporting' if m.online else ('last heard from ' ~ (m.last_seen|since)) if m.last_seen else 'has not reported yet' }}</span></header>
+  <div class="sub">{% if m.accept %}Takes {{ m.accept }} of the hub’s agents{% if m.accept_in %} in {{ m.accept_in|join(', ') }}{% endif %}{% else %}Takes none of the hub’s agents: only what {{ m.owner or 'its owner' }} starts{% endif %}</div>
   <div class="sub">Clones: {% for w, p in m.repos.items() %}{{ w }} at {{ p }}{% if not loop.last %}, {% endif %}{% else %}none{% endfor %}</div>
   {% for w in m.report %}<div class="sub">{{ w.agent }}{% if w.workspace %} in {{ w.workspace }}{% endif %}: {{ w.state }}{% if w.restarts %}, started {{ w.restarts }} time{{ 's' if w.restarts > 1 else '' }} over{% endif %}{% if w.error %}<br><span class="bad">{{ w.error }}</span>{% endif %}</div>{% endfor %}</div>
-{% else %}<p class="sub">No machine has a daemon running. On the machine with the code and the agent CLIs: <code>agentcollab daemon --repo .</code> with the admin token. After that, Start and Stop appear beside each agent.</p>{% endfor %}
+{% else %}<p class="sub">No laptop has a daemon running. On the laptop with the code and the agent CLIs: <code>agentcollab daemon --repo .</code> with that laptop's token (🔑 Tokens and laptops, under You). After that, Start and Stop appear beside your agents.</p>{% endfor %}
 <h3>Sessions</h3>
 <p class="sub">Running instances (last 5 min): which copy of which agent is in which project.</p>
 {% for x in sessions %}<div class="card"><b>{{ x.agent }}</b> <span class="pill">{{ x.workspace or 'all projects' }}</span>

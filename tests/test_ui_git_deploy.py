@@ -268,7 +268,7 @@ def test_command_deploy_success_failure_and_gates(admin, agent, tmp_path):
         dev.deploy("app", "staging")                       # not devops
     ops = admin.register("ops", "claude-code", roles=["devops"], workspaces=["app"])["token"]
     ops_c = type(admin)(admin.url, ops)
-    with pytest.raises(HubError, match="production deploys need the human"):
+    with pytest.raises(HubError, match="production deploys need a lead or an admin"):
         ops_c.deploy("app", "production")
     d = ops_c.deploy("app", "staging")
     for _ in range(50):
