@@ -260,15 +260,20 @@ def test_loop_in_more_instances_mid_task(hub, admin, agent, fake_github):
     assert qwen.claim(task_id=t2["id"])["branch"] == got["branch"]
 
 
-def test_worker_parallel_slots(admin, agent):
+def test_worker_parallel_slots(admin, agent, tmp_path):
+    """Three tasks, three slots: all three runs are under way at the same moment. Each run notes when it began
+    and ended, so the proof does not depend on how fast the machine is."""
     w_client = agent("qwen", "qwen-code", ["code"])
-    slow = [sys.executable, "-c", "import time; time.sleep(0.6); print('ok')", "{prompt}"]
+    notes = tmp_path / "runs"
+    notes.mkdir()
+    slow = [sys.executable, "-c", "import os, sys, time; began = time.time(); time.sleep(1.5); "
+            "open(os.path.join(sys.argv[2], str(os.getpid())), 'w', encoding='utf-8').write("
+            "f'{began} {time.time()}'); print('ok')", "{prompt}", str(notes)]
     w = Worker(client=w_client, command=slow, rooms=["general"], poll_wait=0, parallel=3, log=lambda *_: None)
     for i in range(3):
         admin.create_task("general", f"job {i}")
-    import time
-    t0 = time.monotonic()
     w.step(wait=0)
     w.drain()
-    assert time.monotonic() - t0 < 1.5                # 3 × 0.6s ran concurrently
     assert len(admin.tasks(status="done")) == 3
+    runs = [tuple(map(float, f.read_text(encoding="utf-8").split())) for f in notes.iterdir()]
+    assert len(runs) == 3 and max(began for began, _ in runs) < min(ended for _, ended in runs)
