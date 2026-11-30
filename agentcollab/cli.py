@@ -132,17 +132,21 @@ def cmd_worker(args) -> None:
         except ValueError as e:
             sys.exit(f"claudereasoning: {e}")
         command = ["claudereasoning"]
+    elif args.acp:
+        from .acp import Acp
+        adapter, command = Acp(shlex.split(args.acp), mcp=args.mcp), ["acp"]
     elif args.cmd:
         command = shlex.split(args.cmd)
     elif args.preset:
         command = list(PRESETS[args.preset])
     else:
-        sys.exit("give --preset or --cmd")
+        sys.exit("give --preset, --acp or --cmd")
     if args.extra:
         command += shlex.split(args.extra)
-    instance = args.instance or f"{socket.gethostname()}:{args.command}:{args.preset or 'cmd'}:" \
+    how = args.preset or ("acp" if args.acp else "cmd")
+    instance = args.instance or f"{socket.gethostname()}:{args.command}:{how}:" \
         f"{hashlib.sha256(os.path.abspath(args.repo or args.cwd or '.').encode()).hexdigest()[:8]}"
-    client = Client(args.url, args.token, client=f"{args.command}:{args.preset or 'cmd'}",
+    client = Client(args.url, args.token, client=f"{args.command}:{how}",
                     cwd=args.repo or args.cwd, instance=instance)
     w = Worker(
         client=client, command=command, rooms=args.room or [], cwd=args.cwd or args.repo, timeout=args.timeout,
@@ -686,6 +690,9 @@ def _worker_args(s) -> None:
     s.add_argument("--poll", type=float, default=20, help="seconds to wait for a mention before looking for a "
                                                           "task again (default 20)")
     s.add_argument("--mcp", action="store_true", help="give the CLI the agentcollab MCP tools (claude preset)")
+    s.add_argument("--acp", metavar="COMMAND",
+                   help="run an agent over the Agent Client Protocol, e.g. --acp 'gemini --experimental-acp': what "
+                        "it asks permission for waits for you on the hub, its plan shows as the task's steps")
     s.add_argument("--ask-permission", action="store_true",
                    help="what the CLI may not do on its own (a shell command, say) waits for your Allow or Deny on "
                         "the hub instead of being refused (claude preset; includes --mcp)")

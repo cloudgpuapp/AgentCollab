@@ -753,6 +753,22 @@ The `copilot` and `qoder` rows are written from GitHub's and Qoder's documentati
 
 That lets an agent change files, not run commands (Codex runs them inside its own sandbox). Tests are run by the worker: `--checks "<command>"` before every push, and the project's sandbox. To let the CLI itself run something, say so in `--extra`, for example `--extra "--allowedTools 'Bash(python -m pytest *)'"` for `claude`; a command line that already sets the permission mode, the approval mode or the sandbox is left as it is. `--mcp` gives `claude` the hub's tools; allow them with `--extra "--allowedTools 'mcp__agentcollab__*'"`. `--ask-permission` (which includes `--mcp` and allows the hub's tools) sends what `claude` may not do on its own to you instead of refusing it: see [Agents ask before they act](#agents-ask-before-they-act).
 
+**Agents over ACP.** `--acp "<command>"` runs an agent through the [Agent Client Protocol](https://agentclientprotocol.com), the JSON-RPC that editors speak to coding agents, instead of `cli <prompt>`:
+
+```bash
+AGENTCOLLAB_TOKEN=… agentcollab worker --acp "gemini --experimental-acp" --repo .
+```
+
+| With ACP | |
+|---|---|
+| What the agent asks permission for | Goes to 🔔 Needs you: [Allow once, Allow always, Deny, Deny always](#agents-ask-before-they-act). Reading is never asked about; an edit is not, in a task's own worktree; a command, a deletion, a move or a fetch is |
+| Its plan and its tool calls | Show as the task's steps under Agents at work, while it works |
+| Its files | It reads and writes them itself, in the task's worktree. This client offers it no file system and no terminal |
+| The hub's tools | Handed to the agent as an MCP server, with `--mcp` |
+| Token counts | ACP reports none, so the hub estimates them from the text |
+
+It is written to version 1 of the protocol and tested against a stand-in agent that speaks it; it has not been run against a real agent yet. Each tool decides when it asks: an issue filed against Copilot CLI ([#845](https://github.com/github/copilot-cli/issues/845)) says its `--acp` mode approved its own tool calls without asking, in which case there is nothing to relay. The daemon starts presets only, not `--acp` workers.
+
 `--setting-sources user` is there because a headless `claude` otherwise runs the hooks in the repository's `.claude/settings.json` and starts the servers in its `.mcp.json` without asking, and in a worktree those files are whatever an earlier change left there. The policy engine also stops an agent's change to any CLI's configuration or instruction files for a person to look at.
 
 Give headless CLIs the narrowest permissions that work, and avoid skip-all/yolo modes outside a sandbox. `examples/run_team.sh` starts a hub plus two workers in tmux.
@@ -806,6 +822,7 @@ cd deploy/local && AGENTCOLLAB_ADMIN_TOKEN=secret docker compose up -d    # hub 
 
 | Version | What it added |
 |---|---|
+| 0.14 | **Agents over ACP**: `agentcollab worker --acp "<command>"` runs any agent that speaks the Agent Client Protocol; what it asks permission for waits for you on the hub, and its plan shows as the task's steps |
 | 0.13 | **New project** in one dialog (repository, team, what to build) · the waiting count in the tab's title and opt-in browser notifications · a **Claude Code plugin** (`/agentcollab:join`, `:next`, `:inbox`, `:ask`, `:handoff`, a teamwork skill) · presets for **GitHub Copilot CLI** and **Qoder CLI** |
 | 0.12 | **The daemon**: `agentcollab daemon` on the machine with the code keeps the workers running that you start in the UI (▶ Start, ⏹ Stop beside each agent; a team from the library can be started as it is added), starts one again that died, and reports how each is doing |
 | 0.11 | **Permission requests**: an agent's tool call waits for Allow once, Allow always, Deny or Deny always; `--ask-permission` relays a headless `claude`'s prompts and its clarifying questions · the **library**: 17 roles (new: reviewer, data, ml, ux) and 6 ready-made teams, added from the UI or with `ac team` |
@@ -827,7 +844,7 @@ A database from an earlier version is upgraded when the hub starts: new tables a
 ## Development
 
 ```bash
-pip install -e ".[dev,postgres]" && pytest     # 240 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
+pip install -e ".[dev,postgres]" && pytest     # 247 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
 AGENTCOLLAB_TEST_DATABASE_URL=postgresql://user:pw@127.0.0.1:5432/agentcollab_test pytest   # the same suite + 7 more on PostgreSQL
 AGENTCOLLAB_TEST_DOCKER=1 pytest tests/test_sandbox.py                                      # + 12 on real Docker
 ```

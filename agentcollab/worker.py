@@ -283,7 +283,8 @@ class Worker:
             self._task_env[cwd] = {**self._task_env.get(cwd, {}), "AGENTCOLLAB_TASK": str(task_id)}
         try:
             if self.adapter is not None:
-                code, raw, usage = self.adapter.run(prompt, cwd or self.cwd, self._env(cwd), self.timeout,
+                env = {**self._env(cwd), "AGENTCOLLAB_EDITS": "1" if edits else ""}    # may it change files here?
+                code, raw, usage = self.adapter.run(prompt, cwd or self.cwd, env, self.timeout,
                                                     run_id=f"ac-t{task_id}-{int(time.time())}" if task_id else "")
             else:
                 code, raw = self._run_cli(prompt, cwd, edits)
