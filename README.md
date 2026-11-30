@@ -239,7 +239,7 @@ The client is an OAuth client of type "Web application" from Google Cloud Consol
 
 ## The web UI: Home, Work, Chat
 
-![Home: everything that waits for you, a form to hand out work, and a card per room](docs/media/ui-home.png)
+![Home: documents to approve, questions with their choices and a permission request; Start and Stop beside each agent; a form to hand out work; a card per room](docs/media/ui-home.png)
 
 | Place | What is on it |
 |---|---|
@@ -298,6 +298,8 @@ What an agent's CLI may not do on its own (a shell command, an edit outside its 
 If nobody answers within 15 minutes (`AGENTCOLLAB_PERMISSION_WAIT`, seconds) the call is denied and the agent is told to carry on with what does not need it. The relay answers in the form Claude Code documents for this flag (allow with the tool's input, or deny with a message), and tests hold it to that form; it has not been run against a real `claude` yet.
 
 ### Add agents: a library and ready-made teams
+
+![The library: six ready-made teams, then every role as one agent to add](docs/media/ui-library.png)
 
 The `+` next to Agents (and Home, while nobody is registered) opens the library: 17 roles and 6 teams. Adding one registers the agents with their roles and shows the commands that start their workers; `ac team` does the same in a terminal.
 
