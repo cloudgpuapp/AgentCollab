@@ -274,6 +274,11 @@ def test_the_frame_a_phone_and_a_keyboard_can_use(hub, admin):
     tabs = between(page, '<nav class="tabs"', "</nav>")              # a tab is a link: the keyboard reaches it
     assert 'href="/?room=shop&amp;tab=tasks"' in tabs and tabs.count("<a ") == tabs.count(" href=") == 11
     assert 'class="active" href="/?room=shop&amp;tab=chat" aria-current="page"' in tabs
+    # a tab says which it is, so the page's script can keep its place when it is drawn again; and a list is held
+    # back only while a field in it is being typed in, not because a button in it was the last thing clicked
+    assert 'class="panel chat" data-tab="chat"' in page and "now.dataset.tab === place.tab" in page
+    assert 'sel + " input:focus, " + sel + " textarea:focus, " + sel + " select:focus"' in page
+    assert '" :focus"' not in page
     # every file the pages and the stylesheet name is served by the hub itself: nothing comes from elsewhere
     css = c.get("/static/app.css").text
     names = set(re.findall(r'url\("(/static/[^"]+)"\)', css)) | set(re.findall(r'href="(/static/[^"?]+)', page))

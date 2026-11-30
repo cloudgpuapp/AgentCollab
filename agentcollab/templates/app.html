@@ -30,13 +30,32 @@ window.go = (id) => {
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && document.body.classList.contains("nav")) go(); });
 const bottom = () => { const m = document.getElementById("msgs"); if (m) m.scrollTop = m.scrollHeight; };
 // A list is not redrawn under someone who is typing in it, or who has typed or ticked something and not sent it yet.
-window.busy = (sel) => !!document.querySelector(sel + " :focus") ||
+window.busy = (sel) => !!document.querySelector(sel + " input:focus, " + sel + " textarea:focus, " + sel + " select:focus") ||
   [...document.querySelectorAll(sel + " input, " + sel + " textarea")].some((e) =>
     e.type === "checkbox" || e.type === "radio" ? e.checked !== e.defaultChecked : e.value !== e.defaultValue);
 document.body.addEventListener("htmx:afterSwap", (e) => {
   const d = e.detail || {}, to = (d.target || {}).id, from = (d.requestConfig || {}).elt;
   if (to === "modal-body") { if (!modal.open) modal.showModal(); }
   else if (from && modal.contains(from)) modal.close();   // an action taken in the dialog has redrawn the page
+});
+// A tab or Home that is redrawn keeps its place: what you had scrolled to stays where it was (the chat goes to
+// its newest line instead, below), and the button or link that had the focus has it again, if it is still there.
+let place = null;
+const same = (e) => {       // how to find this control again in a page drawn anew
+  const by = ["hx-get", "hx-post", "hx-vals", "href"].filter((k) => e.hasAttribute(k));
+  return by.length ? e.tagName.toLowerCase() + by.map((k) => "[" + k + '="' + CSS.escape(e.getAttribute(k)) + '"]').join("") : null;
+};
+document.body.addEventListener("htmx:beforeSwap", (e) => {
+  const old = (e.detail || {}).target, part = old && (old.id === "panel" || old.id === "home") ? old.querySelector(".tabbody, .homebody") : null;
+  const held = part && old.contains(document.activeElement) ? document.activeElement : null;
+  place = part ? { id: old.id, tab: old.dataset.tab, top: part.scrollTop, held: held && same(held) } : null;
+});
+document.body.addEventListener("htmx:afterSwap", () => {
+  const now = place && document.getElementById(place.id), part = now && now.dataset.tab === place.tab ? now.querySelector(".tabbody, .homebody") : null;
+  if (part) part.scrollTop = place.top;
+  const held = now && place.held ? now.querySelector(place.held) : null;
+  if (held) held.focus({ preventScroll: true });
+  place = null;
 });
 // Only once it has settled does a tab that was swapped in have its own classes, and so its height.
 document.body.addEventListener("htmx:afterSettle", (e) => {

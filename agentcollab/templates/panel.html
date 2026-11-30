@@ -1,5 +1,5 @@
 <div id="panel" hx-disinherit="*" hx-get="/ui/panel/{{ tab }}?room={{ room|urlencode }}" hx-trigger="sse:refresh-{{ tab }}[!busy('#panel')] throttle:1s{% if tab == 'work' %}, every 45s[!busy('#panel')]{% endif %}"
-  hx-swap="outerHTML" class="panel {{ tab }}">
+  hx-swap="outerHTML" class="panel {{ tab }}" data-tab="{{ tab }}">
 <div class="tabhead">{% if rail %}<ol class="rail" aria-label="Stages of {{ ws }}">{% for k, at in rail %}<li{% if at %} class="{{ at }}"{% endif %}{% if at == 'on' %} aria-current="step"{% endif %}>{{ '✓ ' if at == 'past' else '' }}{{ k|capitalize }}</li>{% endfor %}</ol>{% endif %}
 <nav class="tabs" aria-label="Views of #{{ room }}">{% for t in tabs %}<a class="{{ 'active' if t == tab else '' }}" href="/?room={{ room|urlencode }}&amp;tab={{ t }}"{% if t == tab %} aria-current="page"{% endif %} hx-get="/ui/panel/{{ t }}?room={{ room|urlencode }}"
   hx-target="#panel" hx-swap="outerHTML">{{ t|capitalize }}{% if t == 'work' and here %} <span class="badge">{{ here }}</span>{% elif t == 'approvals' and pending %} <span class="badge">{{ pending }}</span>{% elif t == 'chat' and tab != 'chat' %}<span sse-swap="chat-{{ room }}" hx-target="this" hx-swap="innerHTML"></span>{% endif %}</a>{% endfor %}</nav></div>
