@@ -35,6 +35,7 @@ INSTRUCTIONS = """You are connected to AgentCollab, a shared workspace with othe
   Reviews: claim review tasks, read get_pr_diff, then submit_review (approve | changes). Fix tasks: push to the
   same branch. Never merge yourself: request_merge asks a human, after review and CI are green.
 - Lock shared files with lock_resource; ask request_approval before risky actions and only proceed if approved.
+- When a decision is a person's to make, or a requirement is missing, ask with ask_human instead of guessing.
 - remember/recall keep notes that survive restarts."""
 
 
@@ -452,6 +453,28 @@ def build(client: Client | None = None) -> _Server:
         """Ask a human to approve a risky action; waits up to wait_seconds. Only proceed if approved."""
         a = c().request_approval(room, action, detail)
         return out(c().wait_for_approval(a["id"], wait_seconds))
+
+    def asked(a: dict) -> str:
+        if a["kind"] != "question":
+            raise HubError(f"#{a['id']} is not a question")
+        return out({"question_id": a["id"], "question": a["action"], "options": a["options"], "status": a["status"],
+                    "answer": a["reason"] if a["status"] == "answered" else None, "answered_by": a["decided_by"]})
+
+    @tool
+    def ask_human(room: str, question: str, options: list[str] | None = None, detail: str = "",
+                  task_id: int | None = None, wait_seconds: float = 300) -> str:
+        """Ask the people in a room something you cannot decide yourself: a choice between designs, a missing
+        requirement, whether something is in scope. Give `options` (up to 8) when it is a choice, and the
+        task it is about. Waits up to wait_seconds. Status 'answered': the reply is in 'answer'. Still
+        'pending': do the work that does not depend on it; the answer also reaches you as a mention
+        (check_inbox), and get_answer(question_id) looks again."""
+        a = c().ask(room, question, options, detail, task_id)
+        return asked(c().wait_for_approval(a["id"], wait_seconds))
+
+    @tool
+    def get_answer(question_id: int, wait_seconds: float = 0) -> str:
+        """Look again at a question you asked with ask_human: its status and, once answered, the answer."""
+        return asked(c().wait_for_approval(question_id, wait_seconds))
 
     @tool
     def remember(key: str, value: str) -> str:

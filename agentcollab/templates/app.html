@@ -2,18 +2,27 @@
 <div class="app" hx-ext="sse" sse-connect="/ui/events">
   <aside id="sidebar" hx-disinherit="*" hx-get="/ui/sidebar?room={{ room|urlencode }}" hx-trigger="sse:refresh-sidebar throttle:1s, every 30s"
          hx-swap="innerHTML">{% include "sidebar.html" %}</aside>
-  <main>{% include "room.html" %}</main>
-  <div class="right">{% include "panel.html" %}</div>
+  <div class="shade" onclick="document.body.classList.remove('nav')"></div>
+  <main>{% if home %}{% include "home.html" %}{% else %}{% include "room.html" %}{% endif %}</main>
 </div>
 <dialog id="modal"><div id="modal-body"></div>
   <div class="row"><button onclick="document.getElementById('modal').close()">Close</button></div></dialog>
 <script>
+const modal = document.getElementById("modal");
+const bottom = () => { const m = document.getElementById("msgs"); if (m) m.scrollTop = m.scrollHeight; };
+// A list is not redrawn under someone who is typing in it, or who has typed something and not sent it yet.
+window.busy = (sel) => !!document.querySelector(sel + " :focus") ||
+  [...document.querySelectorAll(sel + " input, " + sel + " textarea")].some((e) => e.value !== e.defaultValue);
 document.body.addEventListener("htmx:afterSwap", (e) => {
-  if (e.detail.target.id === "modal-body") document.getElementById("modal").showModal();
-  if (e.detail.target.id === "msgs" || e.detail.elt.id === "msgs") { const m = document.getElementById("msgs"); m.scrollTop = m.scrollHeight; }
+  const d = e.detail || {}, to = (d.target || {}).id, from = (d.requestConfig || {}).elt;
+  if (to === "modal-body") { if (!modal.open) modal.showModal(); }
+  else if (from && modal.contains(from)) modal.close();   // an action taken in the dialog has redrawn the page
 });
-document.body.addEventListener("htmx:sseBeforeMessage", () => {
-  const m = document.getElementById("msgs"); if (m) setTimeout(() => m.scrollTop = m.scrollHeight, 30);
+// Only once it has settled does a tab that was swapped in have its own classes, and so its height.
+document.body.addEventListener("htmx:afterSettle", (e) => {
+  const to = ((e.detail || {}).target || {}).id;
+  if (to === "panel" || to === "msgs") bottom();
 });
-window.addEventListener("load", () => { const m = document.getElementById("msgs"); if (m) m.scrollTop = m.scrollHeight; });
+document.body.addEventListener("htmx:sseBeforeMessage", () => setTimeout(bottom, 30));
+window.addEventListener("load", bottom);
 </script>{% endblock %}

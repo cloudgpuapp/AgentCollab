@@ -59,7 +59,7 @@ flowchart LR
 | Leases + heartbeats | A crashed or stuck agent's work returns to the queue with its branch and notes. |
 | Agents never hold the GitHub token | The hub alone opens PRs/merges; agents only push their own branches → least privilege. |
 | Deterministic policy engine + LLM supervisor | Hard guarantees (secrets, protected paths, scope, budgets) don't depend on a model's judgement. |
-| HTMX + SSE UI | Server-rendered, no build step, live updates over one stream; same API rules as agents. |
+| HTMX + SSE UI | Server-rendered, no build step, live updates over one stream; same API rules as agents. Home lists what waits for a person and shows a card per room; a room has a board (Work) and a chat. Its type (B612) is served from the hub, like the two scripts. |
 | The twin reconciles, it does not forward events | Each pass compares the hub with what every link last pushed or saw and closes the gap. A crash, a restart or an Atlassian outage therefore loses nothing, and repeating a pass changes nothing. |
 | Sandbox evidence comes from the worker | The model can claim its tests passed; the worker actually ran them in a fresh environment and recorded the output. Reviewers and gates rely on the record, and CI stays the independent check. |
 
@@ -269,8 +269,9 @@ health · token required · session cookie flags · UI served · CSRF refusal ·
 | Azure example (`examples/azure-function`): the Function's container with Cosmos DB, Blob Storage and Redis; its Data Factory pipeline evaluated by Microsoft's `data-factory-testing-framework` (on the .NET 10 runtime) and played against the sandbox; its Container App definition compiled by the Bicep CLI (v0.49.2) and compared with the running container | same workflow: all 12 checks passed on 29 Nov 2026 |
 | All-in-one candidates Floci AZ and floci-gcp | same workflow: passed the starters' round trips on that date; not part of the starters |
 | Starter `azure-messaging`: Service Bus (queue, topic and subscription) and Event Hubs (consumer group) with Microsoft's emulators, licence accepted in the workflow by the repository's owner | same workflow: all three round trips passed on 29 Nov 2026 |
-| Sign-in with Google: the round trip, who is let in and as whom, refusals, sessions | CI on every push, against a stand-in for Google's token endpoint. Against Google itself: see docs/RENDER.md |
-| `render.yaml` (hub + PostgreSQL on Render) | written from Render's Blueprint reference; see docs/RENDER.md for whether a deploy from it has been run |
+| Sign-in with Google: the round trip, who is let in and as whom, refusals, sessions | CI on every push, against a stand-in for Google's token endpoint. Against Google itself: once, on 30 Nov 2026, on the Render deploy below (an OAuth client in Testing, one listed address): the person landed in the hub as the operator, and the audit log has the sign-in |
+| `render.yaml` (hub + PostgreSQL on Render) | deployed once from the Blueprint, on 30 Nov 2026 (v0.9.0, free plans, Singapore): the image built, the hub came up with PostgreSQL 18 and `/healthz` answered. Not tried: a paid plan, a disk for uploaded files, the GitHub webhook there |
+| The web UI in a browser: answering from Home, live updates, the task dialog, chat, the phone menu | by hand before a release, with Playwright against a seeded hub (0.10: 23 checks passed in Chromium, desktop and phone sizes). CI checks the pages and the event stream, not a browser |
 | Limits, token hashing, metrics, lean task rows | CI on every push (SQLite, PostgreSQL 15 and 18); a 0.7.1 database upgraded by hand on both |
 | Python 3.10 to 3.14 on Linux; macOS and Windows on 3.13 | CI on every push: the whole suite with stand-ins for docker and the agent CLIs. No file or child process is read in the machine's own text encoding (a test checks the source for it) |
 | Agent CLIs started natively on Windows; sandboxes on macOS and Windows | not covered: on Windows workers and sandboxes belong in WSL (README: Platforms) |

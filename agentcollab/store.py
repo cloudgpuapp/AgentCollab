@@ -186,7 +186,8 @@ create table if not exists approvals(
     requester text not null,
     action text not null,
     detail text not null default '',
-    kind text not null default 'generic',         -- generic | merge | plan | artifact | policy | stage
+    kind text not null default 'generic',         -- generic | merge | plan | artifact | policy | stage | question
+    options text not null default '[]',           -- a question's choices; empty: any answer
     ref text,                                     -- e.g. the workspace a stage approval is for
     task_id integer,
     status text not null default 'pending',
@@ -347,7 +348,7 @@ def _row(r: dict | None) -> dict[str, Any] | None:
         return None
     d = dict(r)
     for k in ("capabilities", "mentions", "depends_on", "requires", "workspaces", "required_checks", "paths",
-              "violations", "roles"):
+              "violations", "roles", "options"):
         if k in d and isinstance(d[k], str):
             d[k] = json.loads(d[k])
     if d.get("plan"):
@@ -1421,13 +1422,28 @@ class Store:
 
     # ---------- approvals ----------
     def request_approval(self, room: str, requester: str, action: str, detail: str = "", kind: str = "generic",
-                         task_id: int | None = None, ref: str | None = None) -> dict:
+                         task_id: int | None = None, ref: str | None = None,
+                         options: list[str] | None = None) -> dict:
         self.require_room(room)
         aid = self._insert(
-            "insert into approvals(room, requester, action, detail, kind, task_id, ref, created_at)"
-            " values(?,?,?,?,?,?,?,?)",
-            (room, requester, action, detail, kind, task_id, ref, _now()),
+            "insert into approvals(room, requester, action, detail, kind, task_id, ref, options, created_at)"
+            " values(?,?,?,?,?,?,?,?,?)",
+            (room, requester, action, detail, kind, task_id, ref, json.dumps(options or []), _now()),
         )
+        return self.get_approval(aid)
+
+    def answer(self, aid: int, by: str, answer: str) -> dict:
+        """A person's answer to a question an agent asked: one of its choices, or their own words."""
+        a = self.get_approval(aid)
+        if not a or a["kind"] != "question":
+            raise StoreError(f"no question {aid}", 404)
+        if a["status"] != "pending":
+            raise StoreError(f"question {aid} is already {a['status']}", 409)
+        answer = (answer or "").strip()
+        if not answer:
+            raise StoreError("an answer needs some text")
+        self._x("update approvals set status='answered', decided_by=?, reason=?, decided_at=? where id=?",
+                (by, answer, _now(), aid))
         return self.get_approval(aid)
 
     def pending_merge_approval(self, task_id: int) -> dict | None:
@@ -1451,6 +1467,8 @@ class Store:
             raise StoreError(f"no approval {aid}", 404)
         if a["status"] != "pending":
             raise StoreError(f"approval {aid} already {a['status']}", 409)
+        if a["kind"] == "question":
+            raise StoreError(f"#{aid} is a question: answer it", 409)
         self._x(
             "update approvals set status=?, decided_by=?, reason=?, decided_at=? where id=?",
             ("approved" if approve else "rejected", by, reason, _now(), aid),

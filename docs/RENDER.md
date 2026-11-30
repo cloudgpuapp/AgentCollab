@@ -72,5 +72,6 @@ ac register be --runtime claude-code --role backend        # prints that agent's
 
 | | |
 |---|---|
-| Google sign-in | every push: the whole round trip against a stand-in for Google's token endpoint (who gets in, who is refused, sessions) |
-| `render.yaml` | written from Render's Blueprint reference (November 2026). See the README for whether a deploy from it has been run |
+| Google sign-in | every push: the whole round trip against a stand-in for Google's token endpoint (who gets in, who is refused, sessions). Against Google itself: once, on 30 Nov 2026, on the deploy below, with an OAuth client in Testing and one listed address. The person landed in the hub as the operator and the audit log has the sign-in |
+| `render.yaml` | deployed once from the Blueprint on 30 Nov 2026: v0.9.0, the free web service and free PostgreSQL 18 in Singapore. The image built, the hub came up and `/healthz` answered with `"database":"postgresql"` |
+| Not tried | a paid plan, a disk for uploaded files, `GITHUB_TOKEN` and the webhook on Render, more than one instance |

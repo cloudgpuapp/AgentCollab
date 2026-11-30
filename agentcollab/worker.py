@@ -333,7 +333,7 @@ class Worker:
         peers = [a for a in self.client.agents() if a["name"] != self.name]
         roster = ", ".join(f"{a['name']} ({a['runtime']}, {a['status']})" for a in peers)
         tools = (" You also have the agentcollab MCP tools (send_message, create_task, lock_resource, "
-                 "request_approval, ...)." if self.mcp else "")
+                 "request_approval, ask_human, ...)." if self.mcp else "")
         proj = f" Project: {self.workspace}." if self.workspace else ""
         return (f"You are agent '{self.name}' in AgentCollab room '{room}'.{proj} Others here: {roster}.{tools}\n"
                 f"Mention another agent with @name to hand work to it. Keep replies concise.\n")

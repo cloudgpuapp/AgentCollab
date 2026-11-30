@@ -359,6 +359,15 @@ class Client:
     def request_approval(self, room: str, action: str, detail: str = "") -> dict:
         return self._call("POST", "/api/approvals", json={"room": room, "action": action, "detail": detail})
 
+    def ask(self, room: str, question: str, options: list[str] | None = None, detail: str = "",
+            task_id: int | None = None) -> dict:
+        """Ask the people in a room something. wait_for_approval(id) returns it with the answer in 'reason'."""
+        return self._call("POST", "/api/questions", json={"room": room, "question": question, "detail": detail,
+                                                          "options": options or [], "task_id": task_id})
+
+    def answer(self, question_id: int, answer: str) -> dict:
+        return self._call("POST", f"/api/questions/{question_id}/answer", json={"answer": answer})
+
     def approvals(self, status: str | None = None) -> list[dict]:
         return self._call("GET", "/api/approvals", params={"status": status} if status else {})
 

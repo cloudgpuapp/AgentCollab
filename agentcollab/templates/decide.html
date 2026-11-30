@@ -1,0 +1,11 @@
+{% set q = 'room=' ~ ((room or a.room)|urlencode) ~ '&back=' ~ back %}{% set tgt = '#home' if back == 'home' else '#panel' %}
+{% if a.kind == 'question' %}{% if a.options %}<div class="choices">{% for o in a.options %}<button hx-post="/ui/question/{{ a.id }}/answer?{{ q }}" hx-vals='{{ {"answer": o}|tojson }}' hx-target="{{ tgt }}" hx-swap="outerHTML">{{ o }}</button>{% endfor %}</div>{% endif %}
+<form class="answer" hx-post="/ui/question/{{ a.id }}/answer?{{ q }}" hx-target="{{ tgt }}" hx-swap="outerHTML">
+  <input name="text" aria-label="Your answer to question {{ a.id }}" placeholder="{{ 'Or type an answer' if a.options else 'Your answer' }}"><button class="primary">Send answer</button></form>
+{% else %}<div class="acts">
+  <button class="ok" hx-post="/ui/approval/{{ a.id }}/decide?approve=1&{{ q }}" hx-target="{{ tgt }}" hx-swap="outerHTML">Approve</button>
+  <button class="bad" hx-post="/ui/approval/{{ a.id }}/decide?approve=0&{{ q }}" hx-prompt="Reason (optional)" hx-target="{{ tgt }}" hx-swap="outerHTML">Reject</button>
+  {% if a.kind == 'plan' %}<button hx-get="/ui/modal/plan/{{ a.id }}?room={{ (room or a.room)|urlencode }}" hx-target="#modal-body">📝 Edit plan</button>{% endif %}
+  {% if a.kind in ('merge', 'policy') and a.task_id %}<button hx-get="/ui/diff/task/{{ a.task_id }}" hx-target="#modal-body">🔍 View diff</button>{% endif %}
+  {% if a.kind == 'artifact' and a.artifact %}<button hx-get="/ui/diff/artifact/{{ a.artifact.artifact_id }}?version={{ a.artifact.version }}" hx-target="#modal-body">🔍 View diff</button>{% endif %}
+</div>{% endif %}

@@ -185,7 +185,8 @@ def cmd_release(args) -> None:
 
 def cmd_requirement(args) -> None:
     t = _client(args).new_requirement(args.room, args.title, args.detail, args.planner, artifacts=args.artifact)
-    print(f"plan task #{t['id']} created; a planner drafts it, you approve it in the UI (Approvals)")
+    print(f"plan task #{t['id']} created; a planner drafts it, then you approve it: in the UI under Needs you, "
+          "or `agentcollab approvals`")
 
 
 def cmd_artifact(args) -> None:
@@ -428,6 +429,11 @@ def cmd_approvals(args) -> None:
         print(f"{BOLD}#{a['id']}{RESET} [{a['kind']}] {a['action']}  {DIM}by {a['requester']}{RESET}")
         for line in (a["detail"] or "").splitlines()[:12]:
             print(f"    {line}")
+        if a["kind"] == "question":         # answered, not approved: in words, or by the number of a choice
+            for i, choice in enumerate(a["options"], 1):
+                print(f"    {i}. {choice}")
+            print(f"    {DIM}answer {a['id']} " + ("NUMBER | " if a["options"] else "") + f"\"your answer\"{RESET}")
+            continue
         hint = {"plan": f"agentcollab plan-edit {a['id']}", "merge": f"agentcollab diff {a['task_id']}",
                 "policy": f"agentcollab diff {a['task_id']}", "artifact": "agentcollab docs"}.get(a["kind"])
         print(f"    {DIM}approve {a['id']} | reject {a['id']} --reason …" + (f" | {hint}" if hint else "") + RESET)
@@ -573,6 +579,16 @@ def cmd_trace(args) -> None:
 def cmd_read(args) -> None:
     r = _client(args).artifact_text(args.artifact, args.version)
     print(f"{BOLD}{r['filename']} v{r['version']} ({r['status']}){RESET}\n{r['text']}")
+
+
+def cmd_answer(args) -> None:
+    c = _client(args)
+    text = " ".join(args.answer)
+    asked = next((a for a in c.approvals("pending") if a["id"] == args.id), None)
+    if asked and text.isdigit() and 1 <= int(text) <= len(asked["options"]):
+        text = asked["options"][int(text) - 1]          # the number of a choice stands for the choice
+    a = c.answer(args.id, text)
+    print(f"question #{a['id']} answered: {a['reason']}")
 
 
 def cmd_decide(args, approve: bool) -> None:
@@ -907,6 +923,10 @@ def main(argv: list[str] | None = None) -> None:
         s.add_argument("id", type=int)
         s.add_argument("--reason", default="")
         s.set_defaults(fn=lambda a, v=val: cmd_decide(a, v))
+    s = sub.add_parser("answer", help="answer a question an agent asked (listed by `approvals`)")
+    s.add_argument("id", type=int)
+    s.add_argument("answer", nargs="+", help="your answer, or the number of one of the question's choices")
+    s.set_defaults(fn=cmd_answer)
 
     args = p.parse_args(argv)
     try:

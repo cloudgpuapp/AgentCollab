@@ -1,0 +1,30 @@
+{% if waiting %}<section class="needs"><h3>🔔 Needs your response <span class="badge">{{ waiting|length }}</span></h3>
+{% with back = 'work' %}{% include "needs.html" %}{% endwith %}</section>{% endif %}
+<section class="board" aria-label="Tasks by state">{% for col in columns %}<div class="lane {{ col.key }}"><h4>{{ '⛔ ' if col.key == 'blocked' else '' }}{{ col.title }} <span class="count">{{ col.total }}</span></h4>
+  {% for t in col.tasks %}<button class="strip" hx-get="/ui/task/{{ t.id }}?room={{ room|urlencode }}" hx-target="#modal-body">
+    <span class="t"><span class="no">#{{ t.id }}</span> {{ t.title }}</span>
+    <span class="meta"><span>{{ t.claimed_by or (t.assignee if t.assignee != 'any' else (t.requires|join(' ') or 'anyone')) }}</span>{% if t.kind != 'work' %}<span class="pill">{{ t.kind }}</span>{% endif %}{% if t.after %}<span>⏳ after #{{ t.after|join(', #') }}</span>{% endif %}{% if t.violations %}<span class="st failed">⚠️ {{ t.violations|length }} policy finding{{ 's' if t.violations|length > 1 else '' }}</span>{% endif %}{% if t.status not in ('open', 'claimed', 'done') %}<span class="st {{ t.status }}">{{ {'approved': '✅ ', 'changes_requested': '✏️ ', 'failed': '❌ ', 'blocked': '⛔ ', 'review': '👀 ', 'mr_review': '👀 '}.get(t.status, '') }}{{ t.status|replace('mr_review', 'internal review')|replace('_', ' ') }}</span>{% endif %}{% if t.ci_status %}<span class="st ci-{{ t.ci_status }}">{{ {'failure': '❌ ', 'pending': '⏳ '}.get(t.ci_status, '') }}CI {{ t.ci_status }}</span>{% endif %}{% if t.pr_number %}<span>PR #{{ t.pr_number }}</span>{% endif %}</span></button>{% endfor %}
+  {% if col.more %}<p class="sub more">and {{ col.more }} more in <a hx-get="/ui/panel/tasks?room={{ room|urlencode }}" hx-target="#panel" hx-swap="outerHTML">Tasks</a></p>{% endif %}
+  {% if col.key == 'todo' %}{% if not any_tasks %}<p class="sub">No tasks in #{{ room }} yet.</p>{% endif %}
+  <details class="addtask"{% if not any_tasks %} open{% endif %}><summary>Add a task</summary>
+  <form class="stack" hx-post="/ui/tasks?room={{ room|urlencode }}&back=work" hx-target="#panel" hx-swap="outerHTML">
+    <input name="title" placeholder="What needs doing?" aria-label="What needs doing" required><textarea name="detail" rows="2" placeholder="Details, acceptance criteria"></textarea>
+    <select name="assignee" aria-label="Who"><option value="any">Anyone who fits</option>{% for a in agents if a.kind == 'agent' %}<option>{{ a.name }}</option>{% endfor %}</select>
+    <input name="requires" placeholder="Needs, e.g. role:backend"><input name="paths" placeholder="May change, e.g. src/api/*">
+    <select name="how" aria-label="How"><option value="task">As one task</option><option value="plan">Plan it first: tasks you approve</option></select>
+    <button class="primary">Add to #{{ room }}</button></form></details>{% endif %}</div>{% endfor %}</section>
+<section class="pair"><div><h3>Agents at work</h3>
+  {% for t in working %}<article class="card atwork"><header><span class="dot busy"></span><b>{{ t.claimed_by }}</b><span class="sub">{{ t.updated_at|since }}</span></header>
+    <p>#{{ t.id }} {{ t.title }}{% if t.kind != 'work' %} <span class="pill">{{ t.kind }}</span>{% endif %}</p>
+    {% if t.steps %}<ul class="steps">{% for line in t.steps %}<li>{{ line }}</li>{% endfor %}</ul>{% endif %}
+    {% if t.branch or t.live_diff_at %}<div class="acts"><button hx-get="/ui/diff/task/{{ t.id }}" hx-target="#modal-body">🔍 View changes</button></div>{% endif %}</article>
+  {% else %}<p class="sub">Nobody is working in #{{ room }} right now.</p>{% endfor %}</div>
+<div><h3>Plan</h3>
+  {% if stage and stage.stage %}{% set cur = stage_keys.index(stage.stage) %}<article class="card"><header><b>🚦 Stage: {{ stage.title }}</b></header>
+    <ol class="rail">{% for k in stage_keys %}<li class="{{ 'past' if loop.index0 < cur else 'on' if loop.index0 == cur else '' }}">{{ k }}</li>{% endfor %}</ol>
+    {% if stage.blockers %}<p class="sub">Before the next gate:</p><ul class="sub todo">{% for b in stage.blockers[:4] %}<li>{{ b }}</li>{% endfor %}{% if stage.blockers|length > 4 %}<li>and {{ stage.blockers|length - 4 }} more, under Progress</li>{% endif %}</ul>
+    {% elif stage.next %}<div class="acts"><button class="primary" hx-post="/ui/workspace/{{ ws|urlencode }}/advance?room={{ room|urlencode }}&back=work" hx-target="#panel" hx-swap="outerHTML">Request the gate to {{ stage.next }}</button></div>{% endif %}</article>{% endif %}
+  {% if plan %}<article class="card"><header><b>{{ plan.title }}</b><span class="pill {{ 'done' if plan.status == 'done' else 'pending' }}">{{ '✅ approved' if plan.status == 'done' else '🔔 waiting for you' if plan.status == 'review' else 'being drafted' if plan.status == 'claimed' else 'not started' if plan.status == 'open' else plan.status|replace('_', ' ') }}</span></header>
+    {% if plan.plan.summary %}<p class="sub">{{ plan.plan.summary }}</p>{% endif %}
+    {% if plan.plan.tasks %}<ol class="plan">{% for p in plan.plan.tasks %}<li><span>{{ p.title }}</span> <span class="sub">{{ p.assignee if p.assignee and p.assignee != 'any' else (p.requires|join(' ') or 'anyone') }}</span></li>{% endfor %}</ol>{% endif %}</article>
+  {% elif not (stage and stage.stage) %}<p class="sub">No plan yet. Add work as “Plan it first” and an agent that can plan drafts the tasks; nothing starts until you approve them.</p>{% endif %}</div></section>

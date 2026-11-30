@@ -1,10 +1,4 @@
-{% for a in approvals %}<div class="card"><div class="title">#{{ a.id }} <span class="pill">{{ a.kind }}</span> {{ a.action }}</div>
+{% with back = 'approvals' %}{% for a in approvals %}<div class="card"><div class="title">#{{ a.id }} <span class="pill">{{ a.kind }}</span> {{ a.action }}</div>
   <span class="pill {{ a.status }}">{{ a.status }}</span> <span class="sub">{{ a.requester }} in #{{ a.room }} · {{ a.created_at|ago }}{% if a.decided_by %} · by {{ a.decided_by }}{% endif %}</span>
-  {% if a.detail %}<div class="result">{{ a.detail }}</div>{% endif %}{% if a.reason %}<div class="result">Reason: {{ a.reason }}</div>{% endif %}
-  {% if a.status == 'pending' and me.kind == 'human' %}<div class="row">
-    <button class="ok" hx-post="/ui/approval/{{ a.id }}/decide?approve=1&room={{ room|urlencode }}" hx-target="#panel" hx-swap="outerHTML">Approve</button>
-    <button class="bad" hx-post="/ui/approval/{{ a.id }}/decide?approve=0&room={{ room|urlencode }}" hx-prompt="Reason (optional)" hx-target="#panel" hx-swap="outerHTML">Reject</button>
-    {% if a.kind == 'plan' %}<button hx-get="/ui/modal/plan/{{ a.id }}?room={{ room|urlencode }}" hx-target="#modal-body">Edit plan</button>{% endif %}
-    {% if a.kind in ('merge', 'policy') %}<button hx-get="/ui/diff/task/{{ a.task_id }}" hx-target="#modal-body">View diff</button>{% endif %}
-    {% if a.kind == 'artifact' and a.artifact %}<button hx-get="/ui/diff/artifact/{{ a.artifact.artifact_id }}?version={{ a.artifact.version }}" hx-target="#modal-body">View diff</button>{% endif %}
-  </div>{% endif %}</div>{% else %}<p class="sub">No approval requests.</p>{% endfor %}
+  {% if a.detail %}<div class="result">{{ a.detail }}</div>{% endif %}{% if a.reason %}<div class="result">{{ 'Answer' if a.kind == 'question' else 'Reason' }}: {{ a.reason }}</div>{% endif %}
+  {% if a.status == 'pending' and me.kind == 'human' %}{% include "decide.html" %}{% endif %}</div>{% else %}<p class="sub">No approval requests.</p>{% endfor %}{% endwith %}

@@ -1,0 +1,6 @@
+{% for a in waiting %}<article class="need {{ a.kind }}">
+  <header><span class="kind">{{ a.word }}</span><span class="sub">#{{ a.id }} from {{ a.requester }}{% if back == 'home' %} in <a href="/?room={{ a.room|urlencode }}">#{{ a.room }}</a>{% endif %}, {{ a.created_at|since }}</span></header>
+  <p class="ask">{{ a.action }}</p>
+  {% if a.detail %}<div class="result">{{ a.detail }}</div>{% endif %}
+  {% if me.kind == 'human' %}{% include "decide.html" %}{% endif %}</article>
+{% endfor %}

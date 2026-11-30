@@ -1,5 +1,8 @@
 """HTMX web UI: server-rendered partials, live updates over SSE (htmx sse extension), no SPA.
 
+Three places: Home (every room as a card, and everything that waits for a person), a room's Work tab (what
+needs a response, the board, who is doing what, the plan) and its Chat tab; the detailed tabs follow them.
+
 Reads come straight from the store; every action goes through the JSON API (in-process), so the UI follows
 exactly the same rules as agents and the CLI. Auth: the operator's token in an HttpOnly SameSite=Strict
 cookie; state-changing requests must also carry htmx's HX-Request header.
@@ -28,11 +31,21 @@ COOKIE = "ac_token"
 SIGNIN_COOKIE = "ac_signin"     # what a sign-in remembers while the browser is away at Google
 # hub event type -> tabs whose content it changes
 TAB_EVENTS = {
-    "task": ("tasks", "changes", "progress", "twin"), "approval": ("approvals", "progress"),
+    "task": ("work", "tasks", "changes", "progress", "twin"), "approval": ("work", "approvals", "progress"),
     "artifact": ("docs", "changes", "approvals", "twin"), "diff": ("changes",), "agent": ("live",),
-    "locks": ("locks",), "audit": ("audit",), "deploy": ("progress",), "workspace": ("progress", "twin"),
+    "locks": ("locks",), "audit": ("audit",), "deploy": ("progress",), "workspace": ("work", "progress", "twin"),
 }
-TABS = ["tasks", "approvals", "changes", "docs", "progress", "twin", "live", "locks", "audit"]
+HOME_EVENTS = ("task", "approval", "room", "workspace", "message")     # what changes a card on the front page
+TABS = ["work", "chat", "changes", "docs", "progress", "tasks", "approvals", "twin", "live", "locks", "audit"]
+# The board: its columns, which column a task's status puts it in, and how many tasks a column shows.
+BOARD = (("todo", "To do"), ("doing", "In progress"), ("review", "In review"), ("blocked", "Blocked"),
+         ("done", "Done"))
+LANE = {"open": "todo", "claimed": "doing", "mr_review": "review", "review": "review",
+        "changes_requested": "review", "approved": "review", "blocked": "blocked", "failed": "blocked",
+        "done": "done", "merged": "done"}
+SHOWN = {"done": 6}
+KIND_WORDS = {"question": "❓ Question", "merge": "🔀 Merge", "plan": "🗺️ Plan", "stage": "🚦 Stage gate",
+              "policy": "⚠️ Policy", "artifact": "📄 Document", "generic": "🛂 Approval"}
 RUNTIMES = ["claude-code", "claude-desktop", "claude-code-ide", "codex-cli", "codex-app", "codex-ide", "qwen-code",
             "qoder", "qoder-cli", "gemini-cli", "cursor", "opencode", "claude-reasoning", "custom"]
 
@@ -50,9 +63,45 @@ def ago(t: float | None) -> str:
     return time.strftime("%Y-%m-%d", time.localtime(t))
 
 
+def since(t: float | None) -> str:
+    """How long ago, in words: for a line that says when somebody asked or last spoke."""
+    if not t:
+        return ""
+    s = time.time() - t
+    if s < 60:
+        return "just now"
+    if s < 3600:
+        return f"{int(s // 60)} min ago"
+    if s < 86400:
+        return f"{int(s // 3600)} h ago"
+    if s < 14 * 86400:
+        days = int(s // 86400)
+        return f"{days} day{'s' if days > 1 else ''} ago"
+    return time.strftime("%Y-%m-%d", time.localtime(t))
+
+
+def lanes(tasks: list[dict]) -> dict[str, list[dict]]:
+    """Tasks by board column. A review is a step of the task it reviews, and that one is already 'In review'."""
+    out: dict[str, list[dict]] = {key: [] for key, _ in BOARD}
+    for t in tasks:
+        if t["kind"] != "review":
+            out[LANE.get(t["status"], "todo")].append(t)
+    out["done"].sort(key=lambda t: t["updated_at"], reverse=True)       # the latest finished first
+    return out
+
+
+def steps(task: dict, n: int = 3) -> list[str]:
+    """The last lines of a task's progress log, without their timestamps."""
+    lines = [re.sub(r"^\[[^\]]*\]\s*", "", x).strip() for x in (task.get("progress") or "").splitlines()]
+    mine = f"{task.get('claimed_by')}: "            # the card already says whose task it is
+    return [x.removeprefix(mine) for x in lines if x][-n:]
+
+
 def mentions(text: str) -> Markup:
+    """A chat line as HTML: @names marked, and the **bold** the hub's own notices use."""
+    html = re.sub(r"@([A-Za-z0-9_.\-]+)", r'<span class="mention">@\1</span>', str(escape(text)))
     return Markup(re.sub(  # noqa: S704 # nosec B704 — text is escaped first
-        r"@([A-Za-z0-9_.\-]+)", r'<span class="mention">@\1</span>', str(escape(text))))
+        r"\*\*([^*\n]+)\*\*", r"<b>\1</b>", html))
 
 
 def diff_html(text: str) -> Markup:
@@ -106,7 +155,7 @@ def diff_html(text: str) -> Markup:
 
 def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, many small handlers
     env = Environment(loader=FileSystemLoader(Path(__file__).parent / "templates"), autoescape=True)
-    env.filters.update(ago=ago, mentions=mentions, urlencode=lambda v: quote(str(v or ""), safe=""))
+    env.filters.update(ago=ago, since=since, mentions=mentions, urlencode=lambda v: quote(str(v or ""), safe=""))
 
     def render(name: str, **ctx) -> str:
         return env.get_template(name).render(**ctx)
@@ -159,11 +208,70 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
         r = store.get_room(room)
         return r["workspace"] if r else None
 
+    def waiting(room: str | None = None) -> list[dict]:
+        """What waits for a person, the longest wait first: approvals and questions, here or everywhere."""
+        out = [a for a in reversed(store.list_approvals("pending")) if not room or a["room"] == room]
+        for a in out:
+            a["artifact"] = store.version_for_approval(a["id"]) if a["kind"] == "artifact" else None
+            a["word"] = KIND_WORDS.get(a["kind"], KIND_WORDS["generic"])
+        return out
+
+    def home_ctx(me: dict, error: str | None = None) -> dict:
+        """The front page: one card per room, and one list of everything that waits for a person."""
+        needs = waiting()
+        by_room: dict[str, list[dict]] = {}
+        for t in store.list_tasks():
+            by_room.setdefault(t["room"], []).append(t)
+        stages = {w["name"]: w["stage"] for w in store.list_workspaces()}
+        rooms, cards = store.list_rooms(), []
+        for r in rooms:
+            tasks = by_room.get(r["name"], [])
+            lane = lanes(tasks)
+            last = store.list_messages(r["name"], limit=1)
+            cards.append({
+                "name": r["name"], "topic": r["topic"], "workspace": r["workspace"],
+                "stage": stages.get(r["workspace"]) or "", "waiting": sum(1 for a in needs if a["room"] == r["name"]),
+                "total": sum(len(v) for v in lane.values()), **{k: len(v) for k, v in lane.items()},
+                "agents": sorted({t["claimed_by"] for t in tasks if t["status"] == "claimed" and t["claimed_by"]}),
+                "last": last[-1] if last else None})
+        # a room where somebody waits for you comes first, then the one that moved last
+        cards.sort(key=lambda c: (-c["waiting"], -(c["last"]["created_at"] if c["last"] else 0), c["name"]))
+        return {"me": me, "home": True, "room": "", "error": error, "rooms": rooms, "cards": cards,
+                "waiting": needs, "pending": len(needs), "agents": store.list_agents()}
+
+    async def work_ctx(request: Request, room: str, ws: str | None) -> dict:
+        from .sdlc import STAGE_KEYS
+        tasks = store.list_tasks(room=room)
+        by_id = {t["id"]: t for t in tasks}
+        for t in tasks:     # an open task that waits for another one says so on its strip
+            t["after"] = [d for d in t["depends_on"] if t["status"] == "open"
+                          and (by_id.get(d) or store.get_task(d) or {}).get("status") not in ("done", "merged")]
+        columns, lane = [], lanes(tasks)
+        for key, title in BOARD:
+            found = lane[key]
+            if found or key != "blocked":       # nothing blocked: no column for it
+                n = SHOWN.get(key, 12)
+                columns.append({"key": key, "title": title, "total": len(found), "tasks": found[:n],
+                                "more": max(0, len(found) - n)})
+        working = sorted((t for t in tasks if t["status"] == "claimed"), key=lambda t: -t["updated_at"])
+        for t in working:
+            t["steps"] = steps(t)
+        plans = [t for t in tasks if t["kind"] == "plan"]
+        return {"waiting": waiting(room), "columns": columns, "working": working, "any_tasks": bool(tasks),
+                "plan": plans[-1] if plans else None, "stage_keys": STAGE_KEYS,
+                "stage": (await api(request, "GET", f"/api/workspaces/{ws}/stage"))[1] if ws else None}
+
     async def panel_ctx(request: Request, me: dict, tab: str, room: str, error: str | None = None) -> dict:
         ws = room_ws(room)
+        pending = store.list_approvals("pending")
         ctx: dict = {"me": me, "tab": tab, "tabs": TABS, "room": room, "error": error, "agents": store.list_agents(),
-                     "pending": len(store.list_approvals("pending")), "ws": ws}
-        if tab == "tasks":
+                     "pending": len(pending), "here": sum(1 for a in pending if a["room"] == room), "ws": ws}
+        if tab == "work":
+            ctx.update(await work_ctx(request, room, ws))
+        elif tab == "chat":
+            ctx.update(room_obj=store.require_room(room), messages=store.list_messages(room, limit=200),
+                       kinds=kinds())
+        elif tab == "tasks":
             ctx["tasks"] = list(reversed(store.list_tasks(room=room)))
         elif tab == "approvals":
             aps = store.list_approvals()
@@ -196,18 +304,32 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
             raise HTTPException(404, "no such tab")
         return HTMLResponse(render("panel.html", **await panel_ctx(request, me, tab, room, error)))
 
+    async def back_to(request: Request, me: dict, back: str, room: str, error: str | None,
+                      otherwise: str) -> HTMLResponse:
+        """What to draw again after an action: the front page, or the tab the person was on."""
+        if back == "home":
+            return HTMLResponse(render("home.html", **home_ctx(me, error)))
+        return await panel(request, me, back if back in TABS else otherwise, room, error)
+
     # ---------- pages ----------
     @app.get("/", include_in_schema=False)
-    async def index(request: Request, room: str = "general", tab: str = "tasks"):
+    async def index(request: Request, room: str = "", tab: str = ""):
         me = user(request)
         if not me:
             return login_page(request)
-        room_obj = store.get_room(room) or store.require_room("general")
-        room = room_obj["name"]
-        ctx = await panel_ctx(request, me, tab if tab in TABS else "tasks", room)
-        ctx.update(rooms=store.list_rooms(), room_obj=room_obj, messages=store.list_messages(room, limit=200),
-                   kinds=kinds())
+        room_obj = store.get_room(room) if room else None
+        if not room_obj:                    # no room asked for, or one that is not there: the front page
+            return HTMLResponse(render("app.html", **home_ctx(me)))
+        if tab not in TABS:                 # a room opens on its work when there is any, else on its chat
+            busy = store.list_tasks(room=room) or any(a["room"] == room for a in store.list_approvals("pending"))
+            tab = "work" if busy else "chat"
+        ctx = await panel_ctx(request, me, tab, room)
+        ctx.update(rooms=store.list_rooms(), room_obj=room_obj)
         return HTMLResponse(render("app.html", **ctx))
+
+    @app.get("/ui/home", include_in_schema=False)
+    async def home(request: Request):
+        return HTMLResponse(render("home.html", **home_ctx(need(request))))
 
     @app.post("/ui/login", include_in_schema=False)
     async def login(request: Request, token: str = Form(...)):
@@ -281,7 +403,7 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
         return resp
 
     @app.get("/ui/sidebar", include_in_schema=False)
-    async def sidebar(request: Request, room: str = "general"):
+    async def sidebar(request: Request, room: str = ""):
         me = need(request)
         return HTMLResponse(render("sidebar.html", me=me, room=room, rooms=store.list_rooms(),
                                    agents=store.list_agents(), pending=len(store.list_approvals("pending"))))
@@ -300,19 +422,33 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
         return HTMLResponse(str(escape(err(status, body))), status_code=status)
 
     @app.post("/ui/tasks", include_in_schema=False)
-    async def new_task(request: Request, room: str, title: str = Form(...), detail: str = Form(""),
-                       assignee: str = Form("any"), requires: str = Form(""), deps: str = Form(""),
-                       paths: str = Form("")):
+    async def new_task(request: Request, room: str = "", back: str = "tasks", title: str = Form(...),
+                       detail: str = Form(""), assignee: str = Form("any"), requires: str = Form(""),
+                       deps: str = Form(""), paths: str = Form(""), in_room: str = Form(""),
+                       how: str = Form("task")):
         me = need(request, mutate=True)
         def split(s: str) -> list[str]:
             return [x for x in re.split(r"[ ,]+", s) if x]
-        status, body = await api(request, "POST", f"/api/rooms/{room}/tasks", json={
-            "title": title, "detail": detail, "assignee": assignee, "requires": split(requires),
-            "depends_on": [int(d) for d in split(deps) if d.isdigit()], "paths": split(paths)})
-        return await panel(request, me, "tasks", room, err(status, body))
+        room = room or in_room              # the front page's form says which room; a room's own form is in one
+        if not store.get_room(room):        # no page of a room to go back to: say it on the front page
+            return await back_to(request, me, "home", room,
+                                 f"There is no room “{room}”." if room else "Pick a room for it.", "tasks")
+        if how == "plan":                   # a requirement: an agent that can plan drafts the tasks, a person approves
+            status, body = await api(request, "POST", "/api/requirements", json={
+                "room": room, "title": title, "detail": detail, "planner": assignee, "workspace": room_ws(room)})
+        else:
+            status, body = await api(request, "POST", f"/api/rooms/{quote(room, safe='')}/tasks", json={
+                "title": title, "detail": detail, "assignee": assignee, "requires": split(requires),
+                "depends_on": [int(d) for d in split(deps) if d.isdigit()], "paths": split(paths)})
+        return await back_to(request, me, back, room, err(status, body), "tasks")
+
+    @app.get("/ui/task/{tid}", include_in_schema=False)
+    async def task_modal(request: Request, tid: int, room: str = "general", back: str = "work"):
+        me = need(request)
+        return HTMLResponse(render("modal_task.html", t=store.require_task(tid), me=me, room=room, back=back))
 
     @app.post("/ui/task/{tid}/{action}", include_in_schema=False)
-    async def task_action(request: Request, tid: int, action: str, room: str = "general"):
+    async def task_action(request: Request, tid: int, action: str, room: str = "general", back: str = "tasks"):
         me = need(request, mutate=True)
         reason = request.headers.get("HX-Prompt") or f"{action} by {me['name']}"
         if action == "reopen":
@@ -322,10 +458,21 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
             status, body = await api(request, "POST", f"/api/tasks/{tid}/{action}", json={"reason": reason})
         else:
             raise HTTPException(404, "unknown action")
-        return await panel(request, me, "tasks", room, err(status, body))
+        return await back_to(request, me, back, room, err(status, body), "tasks")
+
+    @app.post("/ui/question/{aid}/answer", include_in_schema=False)
+    async def answer_question(request: Request, aid: int, room: str = "general", back: str = "work",
+                              answer: str = Form(""), text: str = Form("")):
+        """One of the question's choices (its button), or what the person typed."""
+        me = need(request, mutate=True)
+        said = answer.strip() or text.strip()
+        if not said:
+            return await back_to(request, me, back, room, "Pick one of the choices or type an answer.", "work")
+        status, body = await api(request, "POST", f"/api/questions/{aid}/answer", json={"answer": said})
+        return await back_to(request, me, back, room, err(status, body), "work")
 
     @app.post("/ui/approval/{aid}/decide", include_in_schema=False)
-    async def decide(request: Request, aid: int, approve: int, room: str = "general"):
+    async def decide(request: Request, aid: int, approve: int, room: str = "general", back: str = "approvals"):
         me = need(request, mutate=True)
         form = await request.form()
         payload: dict = {"approve": bool(approve), "reason": request.headers.get("HX-Prompt") or ""}
@@ -339,7 +486,7 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
         if form.get("plan"):  # came from the modal
             msg = err(status, body) or "Plan approved; tasks created."
             return HTMLResponse(f"<p>{escape(msg)}</p>")
-        return await panel(request, me, "approvals", room, err(status, body))
+        return await back_to(request, me, back, room, err(status, body), "approvals")
 
     @app.post("/ui/unlock", include_in_schema=False)
     async def unlock(request: Request, resource: str, room: str = "general"):
@@ -366,10 +513,10 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
         return await panel(request, me, "twin", room, err(status, body))
 
     @app.post("/ui/workspace/{name}/advance", include_in_schema=False)
-    async def advance(request: Request, name: str, room: str = "general"):
+    async def advance(request: Request, name: str, room: str = "general", back: str = ""):
         me = need(request, mutate=True)
         status, body = await api(request, "POST", f"/api/workspaces/{name}/advance")
-        return await panel(request, me, "approvals" if status < 400 else "progress", room, err(status, body))
+        return await back_to(request, me, back, room, err(status, body), "approvals" if status < 400 else "progress")
 
     @app.post("/ui/rooms", include_in_schema=False)
     async def new_room(request: Request, name: str = Form(...), topic: str = Form("")):
@@ -466,11 +613,14 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
     def sse_events(type_: str, data) -> list[tuple[str, str]]:
         """Map a hub event to htmx SSE events. Each tab only refreshes for the events it shows, so an open
         panel isn't re-rendered (and clicks aren't lost) every time something unrelated happens."""
-        if type_ == "message":
-            return [(f"msg-{data['room']}", render("msg.html", m=data, kinds=kinds()))]
+        if type_ == "message":      # the line itself for an open chat; a mark on the Chat tab for the other tabs
+            return [(f"msg-{data['room']}", render("msg.html", m=data, kinds=kinds())),
+                    (f"chat-{data['room']}", ' <span title="New messages">💬</span>'), ("refresh-home", "")]
         out = [(f"refresh-{tab}", "") for tab in TAB_EVENTS.get(type_, ())]
         if type_ in ("agent", "room", "workspace", "approval"):
             out.append(("refresh-sidebar", ""))
+        if type_ in HOME_EVENTS:
+            out.append(("refresh-home", ""))
         return out
 
     @app.get("/ui/events", include_in_schema=False)

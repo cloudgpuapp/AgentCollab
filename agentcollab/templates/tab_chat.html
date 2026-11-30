@@ -1,0 +1,6 @@
+<div class="chatpane"><p class="sub members">In this room: {{ room_obj.members|join(', ') }}</p>
+<div id="msgs" sse-swap="msg-{{ room }}" hx-swap="beforeend">{% for m in messages %}{% include "msg.html" %}{% endfor %}</div>
+<form class="composer" hx-post="/ui/room/{{ room|urlencode }}/say" hx-swap="none" hx-on::after-request="if (event.detail.successful) this.reset()">
+  <textarea name="text" aria-label="Message" placeholder="Message, @name or @here" title="@name hands work to that agent, @here reaches everyone in #{{ room }}" required
+    onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();this.form.requestSubmit()}"></textarea>
+  <button class="primary">Send</button></form></div>

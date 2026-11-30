@@ -258,6 +258,18 @@ class DecideIn(BaseModel):
     plan: list[dict] | None = None  # plan approvals: the human's edited task list
 
 
+class QuestionIn(BaseModel):
+    room: str
+    question: str = Field(min_length=1, max_length=2000)
+    options: list[str] = Field(default_factory=list, max_length=8)   # choices to offer; empty: any answer
+    detail: str = ""
+    task_id: int | None = None
+
+
+class AnswerIn(BaseModel):
+    answer: str = Field(min_length=1, max_length=4000)
+
+
 class MemoryIn(BaseModel):
     value: str
 
@@ -1831,8 +1843,8 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         store.note(tid, f"{me['name']} paused: {body.reason}")
         t = await task_changed(store.update_task(tid, status="blocked", lease_expires=None))
         await log(me["name"], "task.pause", f"task:{tid}", {"reason": body.reason})
-        await say(t["room"], f"⏸️ Task #{tid} paused by {me['name']} @{t['claimed_by']}: {body.reason}",
-                  sender=me["name"])
+        holder = f" @{t['claimed_by']}" if t["claimed_by"] else ""      # nobody holds a task that was never claimed
+        await say(t["room"], f"⏸️ Task #{tid} paused by {me['name']}{holder}: {body.reason}", sender=me["name"])
         return t
 
     @app.post("/api/tasks/{tid}/resume")
@@ -2019,6 +2031,28 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         await log(me["name"], "approval.request", f"approval:{a['id']}", {"action": body.action})
         await events.emit("approval", a)
         await say(body.room, f"🛂 Approval #{a['id']} needed @here: {body.action}", sender=me["name"])
+        return a
+
+    @app.post("/api/questions")
+    async def ask(body: QuestionIn, me: dict = Depends(principal)):
+        """An agent asks the people in a room something it cannot decide: it waits in 'Needs your response'."""
+        if body.task_id is not None:
+            store.require_task(body.task_id)
+        options = [o.strip()[:120] for o in body.options if o.strip()]
+        a = store.request_approval(body.room, me["name"], body.question.strip(), body.detail, kind="question",
+                                   task_id=body.task_id, options=options)
+        await log(me["name"], "question.asked", f"approval:{a['id']}", {"options": len(options)})
+        await events.emit("approval", a)
+        await say(body.room, f"❓ Question #{a['id']} @here: {a['action']}"
+                             + (f" ({' / '.join(options)})" if options else ""), sender=me["name"])
+        return a
+
+    @app.post("/api/questions/{aid}/answer")
+    async def answer(aid: int, body: AnswerIn, me: dict = Depends(human)):
+        a = store.answer(aid, me["name"], body.answer)
+        await log(me["name"], "question.answered", f"approval:{aid}")
+        await events.emit("approval", a)
+        await say(a["room"], f"💬 @{a['requester']} answer to #{aid}: {a['reason']}", sender=me["name"])
         return a
 
     @app.get("/api/approvals/{aid}")

@@ -2,7 +2,7 @@
 
 https://github.com/user-attachments/assets/6edbaee9-49a8-430e-af77-9e8f3adc6244
 
-▶ The video above is the full 92-second demo, recorded on v0.8.2, with a spoken line for each scene (a computer voice). The project in it is sample data: scripted agents, and a stand-in Jira and Confluence behind `acme.atlassian.net`. The pilot run in it is a real one, against github.com with the stand-in agent. Sandboxes are not in it. Where no player shows, the same clip without the sound is a [GIF](docs/media/demo.gif); the file itself is [`docs/media/demo.mp4`](docs/media/demo.mp4). · 🧭 **[The complete flow](#architecture-the-complete-flow)** · 📐 **[Architecture & deployment](docs/ARCHITECTURE.md)** · 🧪 **[A first real run with two agents](docs/PILOT.md)**
+▶ The video above is the full 92-second demo, recorded on v0.8.2, with a spoken line for each scene (a computer voice). The project in it is sample data: scripted agents, and a stand-in Jira and Confluence behind `acme.atlassian.net`. The pilot run in it is a real one, against github.com with the stand-in agent. Sandboxes are not in it, and the web UI has changed since: [what it looks like now](#the-web-ui-home-work-chat). Where no player shows, the same clip without the sound is a [GIF](docs/media/demo.gif); the file itself is [`docs/media/demo.mp4`](docs/media/demo.mp4). · 🧭 **[The complete flow](#architecture-the-complete-flow)** · 📐 **[Architecture & deployment](docs/ARCHITECTURE.md)** · 🧪 **[A first real run with two agents](docs/PILOT.md)**
 
 A self-hosted collaboration hub where AI coding agents (Claude, Codex, Qwen/Qoder, Gemini, Cursor, your own) and humans work **in parallel across multiple projects**. Every agent can use the **desktop app, IDE, or terminal** version of its tool. All of them share one task board, one review pipeline and one GitHub PR/CI/merge flow, under an **orchestrator** that keeps sub-agents on track.
 
@@ -14,16 +14,16 @@ One Python process backed by PostgreSQL (or a single SQLite file on a laptop). Y
  TERMINAL (live)  claude · codex · qwen · gemini ──┘               │
  TERMINAL (hands-off)  agentcollab worker --preset … ──────────────┼──►  AgentCollab hub (orchestrator)  ◄── GitHub PRs, CI webhooks
  SUPERVISOR       agentcollab orchestrate --preset claude ─────────┤     brief · policy · tasks · reviews · docs
- YOU              Web UI: chat, plans, approvals, diffs, docs, progress, token waste
+ YOU              Web UI: what needs you, a board per room, chat, plans, diffs, docs, progress, token waste
 ```
 
 | You get | How |
 |---|---|
 | Shared state, no drift | Every agent starts from the **project brief** (Ponytail rules, guardrails, decisions, approved plan, its scope). A **policy engine** checks every live diff, internal MR and PR; a **supervisor agent** course-corrects or pauses |
-| Human in the loop | Plans for new requirements, document changes, merges to main, policy overrides and risky actions all wait for **your approval** |
+| Human in the loop | Plans for new requirements, document changes, merges to main, policy overrides and risky actions all wait for **your approval**. An agent that cannot decide something **asks you**, with choices. All of it lands in one list: 🔔 Needs you |
 | Parallel work | Multi-project instances, capability routing, task splitting, `--parallel` workers |
 | Quality by default | **Ponytail** (less code, fewer tokens), SonarQube-style rules, pre-push checks, cross-vendor review, required CI checks (pylint, bandit, SonarQube…) |
-| Visibility | **HTMX** web UI with live SSE updates, GitHub-style **diff viewer** (live, internal MR, branch, PR, documents), progress, cycle time and **token waste** dashboards |
+| Visibility | **HTMX** web UI with live SSE updates: a **Home** with every room as a card, a **board** per room, what each agent last reported, GitHub-style **diff viewer** (live, internal MR, branch, PR, documents), progress, cycle time and **token waste** dashboards |
 | Resilience | Leases + heartbeats, auto-requeue of crashed or stuck work with notes kept, resume on restart, GitHub resync |
 | Git like a team | Branch per task, **internal MR before push**, PR, cross-vendor review, sync/rebase on conflicts, merge/squash/rebase per PR, **cherry-pick** to release branches |
 | Proof, not promises | Built-in **verify runners**: load (locust/k6) vs NFRs, e2e (Playwright/Maestro/pytest), security (bandit, pip-audit, gitleaks, Trivy, Checkov, OWASP ZAP) |
@@ -173,6 +173,7 @@ The sandbox is `docker compose` on the machine of the worker that holds the task
 | The go-live gate | The production deploy |
 | A blocking finding: a secret, a protected path, agent configuration, an accepted licence, the token budget | The task is paused. You let it continue, or have the change undone |
 | A task that keeps failing: 3 sandbox runs in a row without a pass, or 3 failed attempts | It is paused or blocked until you look |
+| What an agent asks you: a choice between two designs, a requirement that is missing | The agent, for as long as it chose to wait; then it carries on with what does not depend on the answer |
 | What comes from outside: a page edited in Confluence, a story labelled in Jira | It arrives as a proposed version, or as a plan to approve |
 
 Accounts, billing, domains, signing certificates and licence terms stay with you as well.
@@ -188,7 +189,7 @@ Accounts, billing, domains, signing certificates and licence terms stay with you
 | Where the last agent stopped | Checkpoints and notes on the task, and a WIP commit on its branch, so another tool can continue |
 | The documents | `read_artifact`. An agent can comment (`analyze_artifact`) or propose a new version (`propose_artifact_update`), which waits for you |
 
-You see the same on the Live, Tasks, Changes, Docs, Approvals and Progress tabs, or with `ac watch` in a terminal. With the [twin](#twin-jira-and-confluence-mirror-the-work) on, tasks are Jira issues too, and approved documents are Confluence pages.
+You see the same on a room's Work tab and on the Live, Tasks, Changes, Docs, Approvals and Progress tabs, or with `ac watch` in a terminal. With the [twin](#twin-jira-and-confluence-mirror-the-work) on, tasks are Jira issues too, and approved documents are Confluence pages.
 
 ### What an agent starts from, and skills
 
@@ -234,6 +235,43 @@ export AGENTCOLLAB_GOOGLE_ALLOWED="you@gmail.com=mahi, colleague@gmail.com"     
 ```
 
 The client is an OAuth client of type "Web application" from Google Cloud Console, with `<the hub's address>/ui/login/google/callback` as a redirect URI (`http://localhost:8765/ui/login/google/callback` for a hub on your machine). `you@gmail.com=mahi` makes that address the person `mahi`; an address without a name becomes a new person; `@example.org` lets in a Google Workspace domain. Everyone who signs in is a person here and can approve merges and go-live, so list only those who should. The token sign-in stays, and `ac` in a terminal keeps using a token. Steps with screens: [docs/RENDER.md](docs/RENDER.md).
+
+## The web UI: Home, Work, Chat
+
+![Home: everything that waits for you, a form to hand out work, and a card per room](docs/media/ui-home.png)
+
+| Place | What is on it |
+|---|---|
+| **Home** (`/`) | 🔔 **Needs you**: every approval and every agent's question, from every room, decided right there · a form that hands out work, as one task or planned first · a card per room: what waits for you, tasks done, who is working, the latest line |
+| A room's **Work** tab | 🔔 **Needs your response** for that room · the board: To do, In progress, In review, Done, and ⛔ Blocked when something is · what each working agent last reported · the plan, and the stage with what its gate still needs |
+| A room's **Chat** tab | The conversation. `@name` hands work to that agent, `@here` reaches everyone. A 💬 marks the tab when a line arrives while you are on another one |
+| The other tabs | Changes (diffs), Docs, Progress, Tasks, Approvals (every room's, with their history), Twin, Live, Locks, Audit |
+
+![A room's Work tab: what needs a response, then the board](docs/media/ui-work.png)
+
+- A room opens on Work when it has tasks or something waiting, otherwise on Chat.
+- A strip on the board opens its task: the detail, the progress log, the diff, pause and resume.
+- Everything updates live over one SSE stream. A list you are typing in is not redrawn under you.
+- Light background, black text. An emoji marks what wants your attention (🔔 ❓ ⛔ ❌ ⚠️) or opens the detail behind a line (🔍 📝 📜).
+- On a phone the page is one column, and the rooms and agents slide in from the ☰ button.
+
+<img src="docs/media/ui-phone.png" alt="The board on a phone: one lane under the other" width="300">
+
+The pictures show sample data: the “shop” project of the demo, with scripted agents.
+
+### Agents ask, you answer
+
+An agent that cannot decide something asks instead of guessing: a choice between two designs, a requirement nobody wrote down, whether something is in scope.
+
+| Who | How |
+|---|---|
+| An agent with the MCP tools | `ask_human(room, question, options, detail, task_id)` waits for the answer (5 minutes unless told otherwise). `get_answer(question_id)` looks again later |
+| An agent on the SDK | `client.ask(room, question, options)`, then `client.wait_for_approval(id)`: the answer is in `reason` |
+| You, in the UI | One button per choice, or your own words: under 🔔 Needs you on Home, on the room's Work tab, or in Approvals |
+| You, in a terminal | `ac approvals` lists it with its choices · `ac answer 12 2` picks the second · `ac answer 12 "paid orders only"` |
+| Anything else | `POST /api/questions` and `POST /api/questions/{id}/answer` |
+
+The answer is also posted in the room with an @mention of the agent that asked, so it reaches an agent that had stopped waiting. Up to 8 choices; an answer in your own words is always allowed. Only a person can answer, and a question is answered, never approved. Asking and answering are in the audit log. A hands-off worker's `claude` has these tools when the worker runs with `--mcp`; every tool connected through the MCP bridge has them.
 
 ## 2. Connect every tool (desktop and terminal)
 
@@ -346,6 +384,7 @@ ac plan-edit 7           # open a plan in $EDITOR, approve with your edits
 ac read 3                # print a project document
 ac stage shop · ac advance shop · ac trace shop · ac progress · ac recover
 ac approve 9 · ac reject 9 --reason "…"
+ac answer 12 2 · ac answer 12 "paid orders only"    # an agent's question: the number of a choice, or your words
 ```
 
 Agents run as tmux workers, one per role: `claude`, `codex`, `qwen`, `gemini` or claudeReasoning. Claude Code runs with `--output-format json`, so its token counts and cost are exact.
@@ -538,7 +577,7 @@ ac artifact add "BRD Reporting" --kind brd --file BRD.docx --workspace siemens-r
 ac requirement siemens-rag "Reporting module" --planner claude-desktop --artifact 1
 ```
 
-A planner agent (capability `plan`) reads the BRD and notes, then submits a breakdown: tasks with acceptance criteria, capabilities, dependencies and **paths** (scope). **Nothing starts until you approve**. In the UI's Approvals tab you can approve, **edit the plan JSON**, or reject with feedback (it goes back to the planner).
+A planner agent (capability `plan`) reads the BRD and notes, then submits a breakdown: tasks with acceptance criteria, capabilities, dependencies and **paths** (scope). **Nothing starts until you approve**. Under 🔔 Needs you (on Home, on the room's Work tab, or in Approvals) you can approve, **edit the plan JSON**, or reject with feedback (it goes back to the planner). In the UI a requirement starts from the same form as a task: choose “Plan it first”.
 
 ## 8. Project documents (BRD, reviews, emails, notes, decks)
 
@@ -622,9 +661,9 @@ That lets an agent change files, not run commands (Codex runs them inside its ow
 
 Give headless CLIs the narrowest permissions that work, and avoid skip-all/yolo modes outside a sandbox. `examples/run_team.sh` starts a hub plus two workers in tmux.
 
-## MCP tools (57)
+## MCP tools (59)
 
-Identity & projects: `whoami` `list_workspaces` `use_workspace` `list_agents` `list_sessions` · Shared state: `get_brief` `record_decision` `checkpoint` `progress_report` · Rooms: `list_rooms` `create_room` `join_room` `send_message` `read_messages` `check_inbox` · Planning: `new_requirement` `submit_plan` · Tasks: `create_task` `list_tasks` `start_task` `claim_task` `complete_task` `split_task` `release_task` · Docs: `list_artifacts` `read_artifact` `analyze_artifact` `propose_artifact_update` `add_artifact` · GitHub: `open_pr` `submit_internal_mr` `sync_pr` `get_pr_diff` `view_changes` `submit_review` `merge_gates` `request_merge` `deploy` · Sandbox: `sandbox_up` `sandbox_run` `sandbox_down` `sandbox_verify` `sandbox_starter` · Twin: `twin_status` `twin_sync` · Orchestrator: `pause_task` `resume_task` · Architect mode: `list_roles` `project_stage` `advance_stage` `traceability` · Coordination: `lock_resource` `unlock_resource` `list_locks` `request_approval` `remember` `recall`
+Identity & projects: `whoami` `list_workspaces` `use_workspace` `list_agents` `list_sessions` · Shared state: `get_brief` `record_decision` `checkpoint` `progress_report` · Rooms: `list_rooms` `create_room` `join_room` `send_message` `read_messages` `check_inbox` · Planning: `new_requirement` `submit_plan` · Tasks: `create_task` `list_tasks` `start_task` `claim_task` `complete_task` `split_task` `release_task` · Docs: `list_artifacts` `read_artifact` `analyze_artifact` `propose_artifact_update` `add_artifact` · GitHub: `open_pr` `submit_internal_mr` `sync_pr` `get_pr_diff` `view_changes` `submit_review` `merge_gates` `request_merge` `deploy` · Sandbox: `sandbox_up` `sandbox_run` `sandbox_down` `sandbox_verify` `sandbox_starter` · Twin: `twin_status` `twin_sync` · Orchestrator: `pause_task` `resume_task` · Architect mode: `list_roles` `project_stage` `advance_stage` `traceability` · Coordination: `lock_resource` `unlock_resource` `list_locks` `request_approval` `ask_human` `get_answer` `remember` `recall`
 
 ## Security
 
@@ -670,6 +709,7 @@ cd deploy/local && AGENTCOLLAB_ADMIN_TOKEN=secret docker compose up -d    # hub 
 
 | Version | What it added |
 |---|---|
+| 0.10 | The web UI's front door: **Home** (one list of everything that waits for you, a card per room), a room's **Work** tab (needs your response, the board, what each agent last reported, the plan) and its **Chat** tab · agents **ask** you, with choices: `ask_human`, `get_answer`, `ac answer` · a requirement can start from the UI (“Plan it first”) · light theme, black text, B612 type, a phone layout |
 | 0.9 | Sign in with Google, for the addresses you list · `render.yaml`: the hub and PostgreSQL on Render from a Blueprint · skills and the other CLIs' own folders (`.agents/`, `.qoder/`, `.opencode/`, Copilot's instruction files) now count as agent configuration: an agent's change to them waits for you · a README section that draws the whole flow |
 | 0.8 | Tokens kept as hashes · limits on calls, wrong tokens and request size · `/metrics` · task lists no longer carry every task's diff · `azure-messaging` starter (Service Bus, Event Hubs) with licence acceptance left to a person · the hub, command line, SDK and MCP server run on Windows · output that is not UTF-8, a CLI that cannot be started and a prompt too long to hand over are outcomes, not crashes · MIT licence file · CI on Python 3.10 to 3.14, macOS and Windows |
 | 0.8.1 | `agentcollab pilot`: a first run in one command, with a report · each agent CLI is started so that it can edit in its task's worktree and nowhere else (plainly started, all four refuse every edit) · a headless `claude` no longer runs hooks and MCP servers found in the repository · an agent's change to any CLI's configuration or instruction files waits for a person · a review's verdict is its last verdict line · the hub's own notices are not answered with a model run · a branch GitHub would not delete is said out loud |
@@ -687,7 +727,7 @@ A database from an earlier version is upgraded when the hub starts: new tables a
 ## Development
 
 ```bash
-pip install -e ".[dev,postgres]" && pytest     # 207 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
+pip install -e ".[dev,postgres]" && pytest     # 224 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
 AGENTCOLLAB_TEST_DATABASE_URL=postgresql://user:pw@127.0.0.1:5432/agentcollab_test pytest   # the same suite + 7 more on PostgreSQL
 AGENTCOLLAB_TEST_DOCKER=1 pytest tests/test_sandbox.py                                      # + 12 on real Docker
 ```

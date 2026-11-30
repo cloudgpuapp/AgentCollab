@@ -1,0 +1,23 @@
+<div id="home" hx-disinherit="*" hx-get="/ui/home" hx-trigger="sse:refresh-home[!busy('#home')] throttle:2s, every 45s[!busy('#home')]" hx-swap="outerHTML">
+<header class="roomhead"><button class="menu" onclick="document.body.classList.toggle('nav')" aria-label="Rooms and agents">☰</button>
+  <div><b>Home</b> <span class="sub">Every room, and what is waiting for you</span></div></header>
+<div class="homebody">{% if error %}<p class="error">⚠️ {{ error }}</p>{% endif %}
+<section class="needs"><h3>{% if waiting %}🔔 {% endif %}Needs you{% if waiting %} <span class="badge">{{ waiting|length }}</span>{% endif %}</h3>
+  {% if waiting %}{% with back = 'home' %}{% include "needs.html" %}{% endwith %}
+  {% else %}<p class="sub">✅ Nothing is waiting for you. Approvals and agents’ questions from every room land here.</p>{% endif %}</section>
+<section><h3>Give the team work</h3>
+  <form class="assign" hx-post="/ui/tasks?back=home" hx-target="#home" hx-swap="outerHTML">
+    <input name="title" placeholder="What needs doing?" aria-label="What needs doing" required>
+    <div class="opts"><select name="in_room" aria-label="Room">{% for r in rooms %}<option value="{{ r.name }}">#{{ r.name }}</option>{% endfor %}</select>
+    <select name="assignee" aria-label="Who"><option value="any">Anyone who fits</option>{% for a in agents if a.kind == 'agent' %}<option>{{ a.name }}</option>{% endfor %}</select>
+    <select name="how" aria-label="How"><option value="task">As one task</option><option value="plan">Plan it first</option></select>
+    <button class="primary">Assign</button></div></form></section>
+<section><h3>Rooms</h3><div class="wall">{% for r in cards %}<a class="roomcard{{ ' waiting' if r.waiting else '' }}" href="/?room={{ r.name|urlencode }}">
+  <header><b>#{{ r.name }}</b>{% if r.workspace %}<span class="pill">project{% if r.stage %}, {{ r.stage }}{% endif %}</span>{% endif %}</header>
+  {% if r.waiting %}<p class="wait">🔔 Needs your input <span class="badge">{{ r.waiting }}</span></p>{% endif %}
+  {% if r.total %}<div class="bar" role="img" aria-label="{{ r.done }} of {{ r.total }} tasks done"><div style="width:{{ (100 * r.done / r.total)|round|int }}%"></div></div>
+  <p class="sub">{{ r.done }} of {{ r.total }} done{% if r.doing %}, {{ r.doing }} in progress{% endif %}{% if r.review %}, {{ r.review }} in review{% endif %}{% if r.blocked %}, <span class="bad">⛔ {{ r.blocked }} blocked</span>{% endif %}</p>
+  {% else %}<p class="sub">No tasks yet</p>{% endif %}
+  {% if r.agents %}<p class="sub"><span class="dot busy"></span> {{ r.agents|join(', ') }} working</p>{% endif %}
+  {% if r.last %}<p class="last"><b>{{ r.last.sender }}</b> <span class="sub">{{ r.last.created_at|since }}</span><br><span class="sub">{{ r.last.text|truncate(120) }}</span></p>{% endif %}</a>{% endfor %}</div></section>
+</div></div>

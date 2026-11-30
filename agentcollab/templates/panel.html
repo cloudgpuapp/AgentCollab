@@ -1,6 +1,6 @@
-<div id="panel" hx-disinherit="*" hx-get="/ui/panel/{{ tab }}?room={{ room|urlencode }}" hx-trigger="sse:refresh-{{ tab }}[!document.querySelector('#panel :focus')] throttle:1s"
-  hx-swap="outerHTML" style="display:flex;flex-direction:column;min-height:0;flex:1">
-<nav class="tabs">{% for t in tabs %}<a class="{% if t == tab %}active{% endif %}" hx-get="/ui/panel/{{ t }}?room={{ room|urlencode }}"
-  hx-target="#panel" hx-swap="outerHTML">{{ t|capitalize }}{% if t == 'approvals' and pending %} <span class="badge">{{ pending }}</span>{% endif %}</a>{% endfor %}</nav>
-<div style="padding:12px;overflow-y:auto;flex:1">{% if error %}<div class="card" style="color:var(--bad)">{{ error }}</div>{% endif %}
+<div id="panel" hx-disinherit="*" hx-get="/ui/panel/{{ tab }}?room={{ room|urlencode }}" hx-trigger="sse:refresh-{{ tab }}[!busy('#panel')] throttle:1s{% if tab == 'work' %}, every 45s[!busy('#panel')]{% endif %}"
+  hx-swap="outerHTML" class="panel {{ tab }}">
+<nav class="tabs" aria-label="Views of #{{ room }}">{% for t in tabs %}<a class="{{ 'active' if t == tab else '' }}{{ ' rest' if t == 'changes' else '' }}" hx-get="/ui/panel/{{ t }}?room={{ room|urlencode }}"
+  hx-target="#panel" hx-swap="outerHTML">{{ t|capitalize }}{% if t == 'work' and here %} <span class="badge">{{ here }}</span>{% elif t == 'approvals' and pending %} <span class="badge">{{ pending }}</span>{% elif t == 'chat' and tab != 'chat' %}<span sse-swap="chat-{{ room }}" hx-target="this" hx-swap="innerHTML"></span>{% endif %}</a>{% endfor %}</nav>
+<div class="tabbody">{% if error %}<p class="error">⚠️ {{ error }}</p>{% endif %}
 {% include "tab_" + tab + ".html" %}</div></div>

@@ -1,0 +1,248 @@
+"""The web UI's front door: Home (every room as a card, one list of what waits for a person), a room's Work tab
+(needs your response, the board, who is doing what, the plan) and its Chat tab."""
+
+import time
+
+import httpx
+import pytest
+
+from agentcollab.ui import lanes, mentions, since, steps
+
+from .conftest import ADMIN
+
+HX = {"HX-Request": "true"}
+
+
+def signed_in(hub, token=ADMIN):
+    c = httpx.Client(base_url=hub, follow_redirects=False)
+    assert c.post("/ui/login", data={"token": token}).status_code == 303
+    return c
+
+
+def between(page: str, start: str, end: str) -> str:
+    return page.split(start, 1)[1].split(end, 1)[0]
+
+
+def test_home_is_every_room_and_everything_that_waits(hub, admin, agent):
+    qwen = agent("qwen", "qwen-code", ["role:backend"])
+    admin.create_workspace("shop", "mahi80/shop")
+    t = admin.create_task("shop", "Cart API", requires=["role:backend"])
+    done = admin.create_task("shop", "Repo bootstrap")
+    admin.claim(task_id=done["id"])
+    admin.complete(done["id"], "ok")
+    qwen.claim(task_id=t["id"])
+    q = qwen.ask("shop", "Tax included in <prices>?", ["Yes", "No"], task_id=t["id"])
+    plain = qwen.request_approval("general", "Rotate the staging key?")
+    admin.say("general", "hello @here")
+
+    c = signed_in(hub)
+    page = c.get("/").text
+    assert 'id="home"' in page and 'id="sidebar" hx-disinherit="*"' in page and 'hx-ext="sse"' in page
+    assert 'id="panel"' not in page                                         # Home is not a room
+    needs = between(page, '<section class="needs">', "</section>")
+    assert "🔔 Needs you" in needs and needs.count("<article") == 2
+    assert "Tax included in &lt;prices&gt;?" in needs and "Rotate the staging key?" in needs     # escaped
+    assert needs.index("Tax included") < needs.index("Rotate the staging key")       # the longest wait first
+    assert "❓ Question" in needs and "🛂 Approval" in needs and 'href="/?room=shop"' in needs
+    assert needs.count("Send answer") == 1 and needs.count(">Approve<") == 1
+    assert "&#34;answer&#34;: &#34;Yes&#34;" in needs or '"answer": "Yes"' in needs      # one button per choice
+    cards = {between(x, 'href="/?room=', '"'): x for x in
+             between(page, '<div class="wall">', "</section>").split('<a class="roomcard')[1:]}
+    assert list(cards) == ["general", "shop"]               # somebody waits in both; general spoke last
+    shop, general = cards["shop"], cards["general"]
+    assert "🔔 Needs your input" in shop and "1 of 2 done, 1 in progress" in shop and "qwen working" in shop
+    assert "project" in shop and "No tasks yet" in general and "hello" not in shop
+    assert "hello @here" in general and "Tax included" in shop              # each room's latest line
+
+    # answer one from Home, approve the other: each comes back as Home without it
+    r = c.post(f"/ui/question/{q['id']}/answer?room=shop&back=home", data={"answer": "No"})
+    assert r.status_code == 403                                             # a write needs htmx's header
+    r = c.post(f"/ui/question/{q['id']}/answer?room=shop&back=home", data={"answer": "No"}, headers=HX)
+    assert r.status_code == 200 and r.text.startswith('<div id="home"') and "Tax included" not in between(
+        r.text, '<section class="needs">', "</section>")
+    assert admin.approval(q["id"])["reason"] == "No"
+    r = c.post(f"/ui/approval/{plain['id']}/decide?approve=1&room=general&back=home", headers=HX)
+    assert "✅ Nothing is waiting for you" in r.text and admin.approval(plain["id"])["status"] == "approved"
+    assert c.get("/ui/home").text.startswith('<div id="home"')
+    assert httpx.get(f"{hub}/ui/home").status_code == 401                   # not without signing in
+    assert 'id="home"' in c.get("/?room=no-such-room").text                 # an unknown room: the front page
+
+
+def test_work_from_home_as_one_task_or_planned_first(hub, admin, agent):
+    agent("architect", "claude-code", ["plan"])
+    admin.create_room("shop", "the shop")
+    c = signed_in(hub)
+    r = c.post("/ui/tasks?back=home", headers=HX, data={"title": "Invoice PDF", "in_room": "shop",
+                                                         "assignee": "any", "how": "task"})
+    assert r.text.startswith('<div id="home"') and "0 of 1 done" in r.text
+    assert [(t["title"], t["kind"]) for t in admin.tasks(room="shop")] == [("Invoice PDF", "work")]
+    r = c.post("/ui/tasks?back=home", headers=HX, data={"title": "Checkout flow", "in_room": "shop",
+                                                         "assignee": "architect", "how": "plan"})
+    plan = admin.tasks(room="shop")[-1]
+    assert (plan["title"], plan["kind"], plan["assignee"], plan["requires"]) == (
+        "Plan: Checkout flow", "plan", "architect", ["plan"])
+    r = c.post("/ui/tasks?back=home", headers=HX, data={"title": "Nowhere", "in_room": "gone"})
+    assert "⚠️ There is no room “gone”." in r.text and r.text.startswith('<div id="home"')
+    assert "⚠️ Pick a room for it." in c.post("/ui/tasks?back=home", headers=HX, data={"title": "Nowhere"}).text
+    assert len(admin.tasks()) == 2                                          # and nothing was created
+
+
+def test_a_room_opens_on_its_work_when_there_is_any(hub, admin, agent):
+    qwen = agent("qwen", "qwen-code")
+    c = signed_in(hub)
+    quiet = c.get("/?room=general").text
+    assert 'class="panel chat"' in quiet and 'sse-swap="msg-general"' in quiet and 'id="msgs"' in quiet
+    assert 'sse-swap="chat-general"' not in quiet                           # no "new messages" mark on the open chat
+    admin.create_task("general", "First task")
+    busy = c.get("/?room=general").text
+    assert 'class="panel work"' in busy and "First task" in busy and 'id="msgs"' not in busy
+    assert 'sse-swap="chat-general" hx-target="this"' in busy     # a new line marks the Chat tab, and only that
+    assert 'class="panel chat"' in c.get("/?room=general&tab=chat").text    # asked for by name
+    assert 'class="panel tasks"' in c.get("/?room=general&tab=tasks").text
+    assert c.get("/ui/panel/work?room=general").status_code == 200
+    assert c.get("/ui/panel/chat?room=general").status_code == 200
+    assert c.get("/ui/panel/nope?room=general").status_code == 404
+    admin.create_room("empty", "")
+    qwen.ask("empty", "Anything to do here?")
+    assert 'class="panel work"' in c.get("/?room=empty").text               # something waits: that is work too
+
+
+def test_the_board_puts_each_task_in_the_lane_its_state_says(hub, admin, agent, fake_github):
+    admin.create_workspace("app", "mahi80/app", ci_required=False)
+    qwen = agent("qwen", "qwen-code", ["code"], workspaces=["app"])
+    agent("claude", "claude-code", ["review"], workspaces=["app"])
+    todo = admin.create_task("app", "Write the docs")
+    admin.create_task("app", "Publish the docs", depends_on=[todo["id"]])
+    doing = admin.create_task("app", "Cart API", assignee="qwen")
+    qwen.claim(task_id=doing["id"])
+    qwen.heartbeat(doing["id"], "models done")
+    qwen.heartbeat(doing["id"], "<endpoints> next")
+    c = signed_in(hub)
+    page = c.get("/ui/panel/work?room=app").text
+    board = between(page, '<section class="board"', "</section>")
+    assert [x.split('"')[0] for x in board.split('class="lane ')[1:]] == ["todo", "doing", "review", "done"]
+
+    def lane(key, html=None):               # that lane's part of the board: up to where the next lane starts
+        return (html or board).split(f'class="lane {key}"')[1].split('<div class="lane ')[0]
+    assert "Write the docs" in lane("todo") and "Publish the docs" in lane("todo")
+    assert f"⏳ after #{todo['id']}" in lane("todo") and "Add a task" in lane("todo")
+    assert "Cart API" in lane("doing") and "qwen" in lane("doing") and "Cart API" not in lane("todo")
+    assert f'hx-get="/ui/task/{doing["id"]}?room=app"' in lane("doing")
+    work = between(page, "<h3>Agents at work</h3>", "<h3>Plan</h3>")
+    assert "<b>qwen</b>" in work and "<li>models done</li><li>&lt;endpoints&gt; next</li>" in work
+
+    qwen.open_pr(doing["id"])                               # review: its own task is not a second strip
+    page = c.get("/ui/panel/work?room=app").text
+    board = between(page, '<section class="board"', "</section>")
+    assert "Cart API" in lane("review", board) and board.count("Cart API") == 1 and "PR #1" in lane("review", board)
+    assert "Review PR" not in board and "Review" in admin.tasks(status="open")[-1]["title"]
+    admin.pause(todo["id"], "waiting for the brand guide")
+    page = c.get("/ui/panel/work?room=app").text
+    board = between(page, '<section class="board"', "</section>")
+    assert "⛔ Blocked" in board and "Write the docs" in lane("blocked", board)
+    assert "⛔ blocked" in lane("blocked", board)
+
+    modal = c.get(f"/ui/task/{doing['id']}?room=app").text  # a strip opens the task: its card and its log
+    assert "Cart API" in modal and "📜 Progress" in modal and "qwen: models done" in modal
+    assert f"/ui/task/{todo['id']}/resume?room=app&back=work" in c.get(f"/ui/task/{todo['id']}?room=app").text
+    r = c.post(f"/ui/task/{todo['id']}/resume?room=app&back=work", headers=HX)
+    assert 'class="panel work"' in r.text and "⛔ Blocked" not in r.text    # and back to the board it was opened from
+    r = c.post(f"/ui/task/{todo['id']}/pause?room=app", headers=HX)
+    assert 'class="panel tasks"' in r.text                                  # from the Tasks tab: back to Tasks
+
+
+def test_needs_your_response_in_a_room(hub, admin, agent):
+    qwen = agent("qwen", "qwen-code")
+    admin.create_room("shop", "")
+    here = qwen.ask("shop", "Dark mode in v1?", ["Yes", "Later"])
+    other = qwen.ask("general", "Unrelated?")
+    c = signed_in(hub)
+    page = c.get("/?room=shop").text
+    needs = between(page, '<section class="needs">', "</section>")
+    assert "🔔 Needs your response" in needs and "Dark mode in v1?" in needs and "Unrelated?" not in needs
+    assert "in <a" not in needs                                             # no need to say which room
+    tabs = between(page, '<nav class="tabs"', "</nav>")
+    assert 'Work <span class="badge">1</span>' in tabs and 'Approvals <span class="badge">2</span>' in tabs
+    r = c.post(f"/ui/question/{here['id']}/answer?room=shop&back=work", data={"text": "  "}, headers=HX)
+    assert "⚠️ Pick one of the choices or type an answer." in r.text and "Dark mode in v1?" in r.text
+    r = c.post(f"/ui/question/{here['id']}/answer?room=shop&back=work", data={"text": "Later, after launch"},
+               headers=HX)
+    assert 'class="panel work"' in r.text and "Dark mode in v1?" not in r.text
+    assert admin.approval(here["id"])["reason"] == "Later, after launch"
+    # the Approvals tab lists every room's; a question there is answered, and the tab stays on this room
+    tab = c.get("/ui/panel/approvals?room=shop").text
+    assert "Unrelated?" in tab and "Send answer" in tab and "Answer: Later, after launch" in tab
+    r = c.post(f"/ui/question/{other['id']}/answer?room=shop&back=approvals", data={"text": "No"}, headers=HX)
+    assert 'class="panel approvals"' in r.text and 'hx-get="/ui/panel/approvals?room=shop"' in r.text
+    assert admin.approval(other["id"])["status"] == "answered"
+
+
+def test_an_agent_signed_in_sees_what_waits_but_cannot_decide(hub, admin, agent):
+    qwen = agent("qwen", "qwen-code")
+    qwen.ask("general", "Which colour?", ["Red", "Blue"])
+    page = signed_in(hub, qwen.token).get("/").text
+    assert "Which colour?" in page and "Send answer" not in page and ">Red<" not in page
+
+
+def test_a_plan_and_a_stage_beside_the_board(hub, admin, agent):
+    arch = agent("architect", "claude-code", ["plan", "role:architect"])
+    admin.create_workspace("shop", "mahi80/shop")
+    c = signed_in(hub)
+    assert "No plan yet." in c.get("/ui/panel/work?room=shop").text
+    t = admin.new_requirement("shop", "CSV export", planner="architect")
+    assert "not started" in c.get("/ui/panel/work?room=shop").text
+    arch.claim(task_id=t["id"])
+    arch.submit_plan(t["id"], "Two small tasks.",
+                     [{"title": "Export endpoint", "role": "backend"}, {"title": "Download button"}])
+    plan = between(c.get("/ui/panel/work?room=shop").text, "<h3>Plan</h3>", "</section>")
+    assert "Plan: CSV export" in plan and "🔔 waiting for you" in plan and "Two small tasks." in plan
+    assert "<span>Export endpoint</span>" in plan and "role:backend" in plan and "anyone" in plan
+    admin.decide(admin.approvals("pending")[0]["id"], True)
+    page = c.get("/ui/panel/work?room=shop").text
+    assert "✅ approved" in between(page, "<h3>Plan</h3>", "</section>") and "Export endpoint" in between(
+        page, '<section class="board"', "</section>")
+    admin.create_workspace("big", "mahi80/big")
+    admin.start_project("big", "A big thing.")
+    stage = between(c.get("/ui/panel/work?room=big").text, "<h3>Plan</h3>", "</section>")
+    assert "🚦 Stage: Discovery" in stage and '<li class="on">discovery</li>' in stage
+    assert "Before the next gate" in stage
+
+
+def test_sse_tells_home_and_the_work_tab(hub, admin):
+    c = signed_in(hub)
+    got = []
+    with c.stream("GET", "/ui/events", timeout=10) as r:
+        admin.say("general", "live @here")
+        admin.create_task("general", "x")
+        for line in r.iter_lines():
+            got.append(line)
+            if line == "event: refresh-work":
+                break
+    assert "event: msg-general" in got and "event: chat-general" in got and "event: refresh-home" in got
+    assert got.index("event: msg-general") < got.index("event: refresh-work")
+
+
+def test_board_helpers():
+    def task(i, status, kind="work", updated=0.0, progress="", who=None):
+        return {"id": i, "status": status, "kind": kind, "updated_at": updated, "progress": progress,
+                "claimed_by": who}
+    got = lanes([task(1, "open"), task(2, "claimed"), task(3, "mr_review"), task(4, "review"),
+                 task(5, "changes_requested"), task(6, "approved"), task(7, "blocked"), task(8, "failed"),
+                 task(9, "done", updated=1), task(10, "merged", updated=2), task(11, "open", kind="review"),
+                 task(12, "something-new")])
+    assert {k: [t["id"] for t in v] for k, v in got.items()} == {
+        "todo": [1, 12], "doing": [2], "review": [3, 4, 5, 6], "blocked": [7, 8], "done": [10, 9]}
+    log = "[2026-11-30 10:00Z] qwen: one\n\n[2026-11-30 10:05Z] qwen: two\n[2026-11-30 10:09Z] mahi paused: wait\nfour"
+    assert steps(task(1, "claimed", progress=log, who="qwen")) == ["two", "mahi paused: wait", "four"]
+    assert steps(task(1, "open")) == []
+    now = time.time()
+    assert [since(now - s) for s in (5, 180, 2 * 3600, 86400, 3 * 86400)] == [
+        "just now", "3 min ago", "2 h ago", "1 day ago", "3 days ago"]
+    assert since(None) == "" and since(now - 40 * 86400)[:2] == "20"
+    assert str(mentions("**Stage <b>** for @qwen")) == (
+        '<b>Stage &lt;b&gt;</b> for <span class="mention">@qwen</span>')
+
+
+@pytest.mark.parametrize("path", ["/ui/question/1/answer", "/ui/tasks?back=home"])
+def test_writes_need_a_person_signed_in(hub, path):
+    assert httpx.post(f"{hub}{path}", data={"title": "x", "text": "x"}, headers=HX).status_code == 401
