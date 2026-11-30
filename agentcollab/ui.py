@@ -2,6 +2,7 @@
 
 Three places: Home (every room as a card, and everything that waits for a person), a room's Work tab (what
 needs a response, the board, who is doing what, the plan) and its Chat tab; the detailed tabs follow them.
+Who somebody is shows as a face: an emoji on the tint of their role (FACES), the same wherever they appear.
 
 Reads come straight from the store; every action goes through the JSON API (in-process), so the UI follows
 exactly the same rules as agents and the CLI. Auth: the operator's token in an HttpOnly SameSite=Strict
@@ -23,7 +24,7 @@ from urllib.parse import quote
 import httpx
 from fastapi import FastAPI, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse, Response, StreamingResponse
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import Environment, FileSystemLoader, pass_context
 from markupsafe import Markup, escape
 
 from .people import ACCESS, TRUSTED, decides, is_admin, may_run, who_decides
@@ -51,6 +52,19 @@ KIND_WORDS = {"question": "❓ Question", "merge": "🔀 Merge", "plan": "🗺�
               "permission": "🔐 Permission", "team": "👥 Team"}
 RUNTIMES = ["claude-code", "claude-desktop", "claude-code-ide", "codex-cli", "codex-app", "codex-ide", "qwen-code",
             "qoder", "qoder-cli", "gemini-cli", "copilot-cli", "cursor", "opencode", "claude-reasoning", "custom"]
+
+
+# A face for everybody: an emoji for the role, on the tint of the kind of work it is. Colour says who, so the
+# same agent looks the same in the list, on its task and in the chat.
+FACES = {"architect": ("🏛️", "violet"), "ml": ("🧠", "violet"), "writer": ("✍️", "violet"),
+         "backend": ("⚙️", "green"), "dba": ("🗄️", "green"), "data": ("📊", "green"),
+         "frontend": ("🎨", "blue"), "mobile": ("📱", "blue"), "ux": ("✏️", "blue"), "cloud": ("☁️", "blue"),
+         "network": ("🌐", "blue"), "qa": ("🧪", "peach"), "perf": ("⏱️", "peach"), "devops": ("🚀", "peach"),
+         "reviewer": ("🔎", "pink"), "secops": ("🛡️", "pink"), "iam": ("🪪", "pink")}
+# an agent that names no role, by what it says it can do
+ABLE = {"review": FACES["reviewer"], "plan": FACES["architect"], "orchestrate": FACES["architect"],
+        "code": FACES["backend"], "test": FACES["qa"]}
+PERSON, NOBODY = ("🙂", "sun"), ("🤖", "plain")
 
 
 def ago(t: float | None) -> str:
@@ -81,6 +95,19 @@ def since(t: float | None) -> str:
         days = int(s // 86400)
         return f"{days} day{'s' if days > 1 else ''} ago"
     return time.strftime("%Y-%m-%d", time.localtime(t))
+
+
+def face_of(who: dict | str | None) -> tuple[str, str]:
+    """The emoji and the tint for an agent, a person, or a bare "role:backend"."""
+    if isinstance(who, str):
+        return FACES.get(who.removeprefix("role:").split()[0] if who.strip() else "", NOBODY)
+    if not who:
+        return NOBODY
+    if who.get("kind") == "human":
+        return PERSON
+    can = list(who.get("capabilities") or [])
+    roles = list(who.get("roles") or []) + [c.removeprefix("role:") for c in can if c.startswith("role:")]
+    return next((FACES[r] for r in roles if r in FACES), next((ABLE[c] for c in can if c in ABLE), NOBODY))
 
 
 def lanes(tasks: list[dict]) -> dict[str, list[dict]]:
@@ -165,6 +192,31 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
     env.globals["asset"] = {f.name: f"/static/{f.name}?v={hashlib.sha256(f.read_bytes()).hexdigest()[:12]}"
                             for f in static.iterdir() if f.suffix in (".css", ".js")}
 
+    @pass_context
+    def face(ctx, who: dict | str | None, size: str = "") -> Markup:
+        """An avatar: for an agent or a person, a member of a team, a name (found among everybody the page
+        knows, or looked up when the page did not say), or a bare "role:qa" a task still waits for."""
+        if isinstance(who, str) and not who.startswith("role:"):
+            known = ctx.get("faces")
+            emoji, tint = (known.get(who) if known is not None else face_of(store.get_agent(who))) or NOBODY
+        else:
+            emoji, tint = face_of(who)
+        return Markup(  # noqa: S704 # nosec B704 — nothing of the caller's goes in: the table's emoji, a class
+            f'<span class="av t-{tint}{" sm" if size == "sm" else ""}" aria-hidden="true">{emoji}</span>')
+    env.filters["face"] = face
+
+    def faces(everyone: list[dict]) -> dict[str, tuple[str, str]]:
+        return {a["name"]: face_of(a) for a in everyone}
+
+    def rail(ws: str | None) -> list[tuple[str, str]]:
+        """A project's stages as the header shows them: the ones behind it, the one it is at, the ones ahead."""
+        from .sdlc import STAGE_KEYS
+        at = ((store.get_workspace(ws) or {}).get("stage") or "") if ws else ""
+        if at not in STAGE_KEYS:
+            return []
+        i = STAGE_KEYS.index(at)
+        return [(k, "past" if n < i else "on" if n == i else "") for n, k in enumerate(STAGE_KEYS)]
+
     def render(name: str, **ctx) -> str:
         return env.get_template(name).render(**ctx)
 
@@ -234,13 +286,14 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
         fleet_of = {f["agent"]: f for f in view["agents"]}
         owner_of = {m["name"]: m["owner"] for m in view["machines"]}
         mine = [m for m in view["machines"] if m["online"] and m["owner"] == me["name"]]
-        agents = [a for a in store.list_agents() if not a["disabled"]]     # a removed person is not listed
+        everyone = store.list_agents()
+        agents = [a for a in everyone if not a["disabled"]]                 # a removed person is not listed
         for a in agents:
             f = fleet_of.get(a["name"])
             a["can_start"] = bool(mine) and may_run(me, a)
             a["can_stop"] = bool(f) and (may_run(me, a) or me["decides"] or owner_of.get(f["machine"]) == me["name"])
         return {"fleet_of": fleet_of, "side_error": side_error, "machines_online": mine, "agents": agents,
-                "people": {p["name"]: p for p in store.people()}}
+                "people": {p["name"]: p for p in store.people()}, "faces": faces(everyone)}
 
     def side(me: dict, room: str, side_error: str | None = None) -> HTMLResponse:
         return HTMLResponse(render("sidebar.html", me=me, room=room, rooms=store.list_rooms(),
@@ -282,7 +335,6 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
                 "waiting": needs, "pending": len(needs), **side_ctx(me)}
 
     async def work_ctx(request: Request, me: dict, room: str, ws: str | None) -> dict:
-        from .sdlc import STAGE_KEYS
         tasks = store.list_tasks(room=room)
         by_id = {t["id"]: t for t in tasks}
         for t in tasks:     # an open task that waits for another one says so on its strip
@@ -300,15 +352,17 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
             t["steps"] = steps(t)
         plans = [t for t in tasks if t["kind"] == "plan"]
         return {"waiting": waiting(me, room), "columns": columns, "working": working, "any_tasks": bool(tasks),
-                "plan": plans[-1] if plans else None, "stage_keys": STAGE_KEYS,
+                "plan": plans[-1] if plans else None,
                 "stage": (await api(request, "GET", f"/api/workspaces/{ws}/stage"))[1] if ws else None,
                 "team": (await api(request, "GET", f"/api/workspaces/{ws}/team"))[1] if ws else None}
 
     async def panel_ctx(request: Request, me: dict, tab: str, room: str, error: str | None = None) -> dict:
         ws = room_ws(room)
         pending = waiting(me)       # what this person may answer: the numbers beside Work and Approvals
-        ctx: dict = {"me": me, "tab": tab, "tabs": TABS, "room": room, "error": error, "agents": store.list_agents(),
-                     "pending": len(pending), "here": sum(1 for a in pending if a["room"] == room), "ws": ws}
+        everyone = store.list_agents()
+        ctx: dict = {"me": me, "tab": tab, "tabs": TABS, "room": room, "error": error, "agents": everyone,
+                     "pending": len(pending), "here": sum(1 for a in pending if a["room"] == room), "ws": ws,
+                     "faces": faces(everyone), "rail": rail(ws)}
         if tab == "work":
             ctx.update(await work_ctx(request, me, room, ws))
         elif tab == "chat":

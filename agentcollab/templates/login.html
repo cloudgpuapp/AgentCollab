@@ -1,6 +1,7 @@
 {% extends "base.html" %}{% block body %}
-<div class="modal"><div class="box signin"><h3 style="margin-top:0">Sign in to AgentCollab</h3>
-{% if error %}<p class="sub" style="color:var(--bad)">{{ error }}</p>{% endif %}
+<div class="modal"><div class="box signin"><span class="logo" aria-hidden="true"><i></i></span>
+<h1>Sign in to AgentCollab</h1>
+{% if error %}<p class="error">{{ error }}</p>{% endif %}
 {% if google %}<a class="btn primary" href="/ui/login/google">Sign in with Google</a>
 <details><summary class="sub">Use a token instead</summary>{% endif %}
 <p class="sub">Paste your admin token (printed when the hub starts, or AGENTCOLLAB_ADMIN_TOKEN).</p>

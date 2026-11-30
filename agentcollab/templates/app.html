@@ -2,13 +2,32 @@
 <div class="app" hx-ext="sse" sse-connect="/ui/events">
   <aside id="sidebar" hx-disinherit="*" hx-get="/ui/sidebar?room={{ room|urlencode }}" hx-trigger="sse:refresh-sidebar throttle:1s, every 30s"
          hx-swap="innerHTML">{% include "sidebar.html" %}</aside>
-  <div class="shade" onclick="document.body.classList.remove('nav')"></div>
+  <div class="shade" onclick="go()"></div>
   <main>{% if home %}{% include "home.html" %}{% else %}{% include "room.html" %}{% endif %}</main>
+  <nav class="dock" aria-label="Go to"><a href="/"{% if home %} class="on" aria-current="page"{% endif %}><span aria-hidden="true">🏠</span>Home<span class="badge hidden" id="dock-count"></span></a>
+    <button type="button" data-go="side-rooms"{% if not home %} class="on"{% endif %} aria-controls="sidebar" aria-expanded="false" onclick="go(this.dataset.go)"><span aria-hidden="true">#</span>Rooms</button>
+    <button type="button" data-go="side-agents" aria-controls="sidebar" aria-expanded="false" onclick="go(this.dataset.go)"><span aria-hidden="true">🤖</span>Agents</button>
+    <button type="button" data-go="side-you" aria-controls="sidebar" aria-expanded="false" onclick="go(this.dataset.go)"><span aria-hidden="true">🙂</span>You</button></nav>
 </div>
 <dialog id="modal"><div id="modal-body"></div>
   <div class="row"><button onclick="document.getElementById('modal').close()">Close</button></div></dialog>
 <script>
 const modal = document.getElementById("modal");
+// On a phone the list of rooms, agents and yourself is a drawer: a button of the dock opens it at its part,
+// and the same button, or a tap beside the drawer, closes it.
+window.go = (id) => {
+  const b = document.body, shut = !id || (b.classList.contains("nav") && b.dataset.at === id);
+  b.classList.toggle("nav", !shut);
+  b.dataset.at = shut ? "" : id;
+  document.querySelectorAll(".dock [data-go]").forEach((x) => {
+    const open = !shut && x.dataset.go === id;
+    x.classList.toggle("open", open);
+    x.setAttribute("aria-expanded", open);
+  });
+  const part = shut ? null : document.getElementById(id);
+  if (part) part.scrollIntoView({ block: "start" });
+};
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && document.body.classList.contains("nav")) go(); });
 const bottom = () => { const m = document.getElementById("msgs"); if (m) m.scrollTop = m.scrollHeight; };
 // A list is not redrawn under someone who is typing in it, or who has typed or ticked something and not sent it yet.
 window.busy = (sel) => !!document.querySelector(sel + " :focus") ||
@@ -34,6 +53,8 @@ function waitingCount() {
   if (can && waited >= 0 && n > waited && document.hidden && Notification.permission === "granted")
     new Notification("AgentCollab needs you", { body: n + " waiting for your answer", tag: "agentcollab" });
   waited = n;
+  const dock = document.getElementById("dock-count");
+  if (dock) { dock.textContent = n || ""; dock.classList.toggle("hidden", !n); }
   const ask = document.querySelector("#sidebar .notify");
   if (ask) ask.classList.toggle("hidden", !(can && Notification.permission === "default"));
 }

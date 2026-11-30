@@ -1,12 +1,13 @@
 """The web UI's front door: Home (every room as a card, one list of what waits for a person), a room's Work tab
 (needs your response, the board, who is doing what, the plan) and its Chat tab."""
 
+import re
 import time
 
 import httpx
 import pytest
 
-from agentcollab.ui import lanes, mentions, since, steps
+from agentcollab.ui import face_of, lanes, mentions, since, steps
 
 from .conftest import ADMIN
 
@@ -52,7 +53,7 @@ def test_home_is_every_room_and_everything_that_waits(hub, admin, agent):
     shop, general = cards["shop"], cards["general"]
     assert "🔔 Needs your input" in shop and "1 of 2 done, 1 in progress" in shop and "qwen working" in shop
     assert "project" in shop and "No tasks yet" in general and "hello" not in shop
-    assert "hello @here" in general and "Tax included" in shop              # each room's latest line
+    assert 'hello <span class="mention">@here</span>' in general and "Tax included" in shop    # each room's last line
 
     # answer one from Home, approve the other: each comes back as Home without it
     r = c.post(f"/ui/question/{q['id']}/answer?room=shop&back=home", data={"answer": "No"})
@@ -219,9 +220,67 @@ def test_a_plan_and_a_stage_beside_the_board(hub, admin, agent):
         page, '<section class="board"', "</section>")
     admin.create_workspace("big", "mahi80/big")
     admin.start_project("big", "A big thing.")
-    stage = between(c.get("/ui/panel/work?room=big").text, "<h3>Plan</h3>", "</section>")
-    assert "🚦 Stage: Discovery" in stage and '<li class="on">discovery</li>' in stage
-    assert "Before the next gate" in stage
+    page = c.get("/ui/panel/work?room=big").text
+    stage = between(page, "<h3>Plan</h3>", "</section>")
+    assert "🚦 Stage: Discovery" in stage and "Before the next gate" in stage
+    rail = between(page, '<ol class="rail"', "</ol>")             # the stages are in the room's head, on every tab
+    assert '<li class="on" aria-current="step">Discovery</li><li>Architecture</li>' in rail
+    assert '<ol class="rail"' in c.get("/ui/panel/chat?room=big").text
+    assert '<ol class="rail"' not in c.get("/ui/panel/work?room=shop").text     # no stages yet: nothing to show
+
+
+def test_everybody_has_a_face(hub, admin, agent):
+    """Colour says who: each role has an emoji on its tint, the same in the list, on a task and in the chat."""
+    assert face_of({"kind": "agent", "roles": ["backend"]}) == ("⚙️", "green")
+    assert face_of({"kind": "agent", "capabilities": ["code", "role:qa"]}) == ("🧪", "peach")       # a role comes first
+    assert face_of({"kind": "agent", "capabilities": ["review"]}) == ("🔎", "pink")
+    assert face_of({"kind": "human", "roles": ["backend"]}) == ("🙂", "sun")
+    assert face_of("role:architect role:lead") == ("🏛️", "violet") and face_of("role:unheard-of") == ("🤖", "plain")
+    assert face_of({"kind": "agent"}) == face_of(None) == face_of("") == ("🤖", "plain")
+    qwen = agent("qwen", "qwen-code", ["role:backend"])
+    admin.create_workspace("shop", "mahi80/shop")
+    mine = admin.create_task("shop", "Cart API", requires=["role:backend"])
+    admin.create_task("shop", "Test plan", requires=["role:qa"])
+    admin.create_task("shop", "Tidy the readme")
+    qwen.claim(task_id=mine["id"])
+    qwen.say("shop", "on it")
+    c = signed_in(hub)
+    page = c.get("/?room=shop&tab=work").text
+    backend, tester, person, nobody = ('<span class="av t-green{}" aria-hidden="true">⚙️</span>',
+                                       '<span class="av t-peach{}" aria-hidden="true">🧪</span>',
+                                       '<span class="av t-sun{}" aria-hidden="true">🙂</span>',
+                                       '<span class="av t-plain{}" aria-hidden="true">🤖</span>')
+    side = between(page, '<aside id="sidebar"', "</aside>")
+    assert backend.format("") + '<span class="dot ' in side and person.format("") in side
+    board = between(page, '<section class="board"', "</section>")
+    assert backend.format(" sm") + "<span>qwen</span>" in board               # whose it is
+    assert tester.format(" sm") + "<span>role:qa</span>" in board             # whom it still waits for
+    assert nobody.format(" sm") + "<span>anyone</span>" in board
+    assert backend.format("") + "<b>qwen</b>" in between(page, "<h3>Agents at work</h3>", "<h3>Plan</h3>")
+    chat = c.get("/ui/panel/chat?room=shop").text
+    assert backend.format(" sm") + '<div class="said-by"><span class="who ">qwen</span>' in chat
+    assert backend.format(" sm") in between(c.get("/").text, '<div class="wall">', "</section>")    # on the room's card
+
+
+def test_the_frame_a_phone_and_a_keyboard_can_use(hub, admin):
+    admin.create_room("shop", "")
+    c = signed_in(hub)
+    page = c.get("/?room=shop").text
+    dock = between(page, '<nav class="dock"', "</nav>")              # a phone's way to Home, the rooms, the agents, you
+    for part in ("side-rooms", "side-agents", "side-you"):
+        assert f'data-go="{part}"' in dock and f'<h2 id="{part}">' in page
+    assert '<a href="/">' in dock and 'data-go="side-rooms" class="on"' in dock
+    assert '<a href="/" class="on" aria-current="page">' in between(c.get("/").text, '<nav class="dock"', "</nav>")
+    tabs = between(page, '<nav class="tabs"', "</nav>")              # a tab is a link: the keyboard reaches it
+    assert 'href="/?room=shop&amp;tab=tasks"' in tabs and tabs.count("<a ") == tabs.count(" href=") == 11
+    assert 'class="active" href="/?room=shop&amp;tab=chat" aria-current="page"' in tabs
+    # every file the pages and the stylesheet name is served by the hub itself: nothing comes from elsewhere
+    css = c.get("/static/app.css").text
+    names = set(re.findall(r'url\("(/static/[^"]+)"\)', css)) | set(re.findall(r'href="(/static/[^"?]+)', page))
+    assert len(names) >= 4 and all(n.endswith(".woff2") for n in names if "app.css" not in n)
+    for name in names:
+        assert c.get(name).status_code == 200, name
+    assert "http://" not in css and "https://" not in css and "@import" not in css
 
 
 def test_sse_tells_home_and_the_work_tab(hub, admin):

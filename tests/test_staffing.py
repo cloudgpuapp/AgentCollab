@@ -561,7 +561,8 @@ def test_the_team_on_the_work_tab(machine, admin, hub):
     page = c.get("/ui/panel/work?room=shop").text
     card = page.split('<article class="card team">')[1].split("</article>")[0]
     assert "2 backend, 1 qa" in card and "asked for by shop-architect: APIs side by side, then tests" in card
-    assert '<li class="idle"><span class="dot online"></span>' in card and "backend, qwen on laptop" in card
+    assert '<li class="idle"><span class="avwrap">' in card and '<span class="dot online"></span></span>' in card
+    assert '<span class="av t-green sm" aria-hidden="true">⚙️</span>' in card and "backend, qwen on laptop" in card
     assert "🤖 hub</span>" in card and "🔔 The team needs more agents than may run" in card
     assert f"#{orphan['id']} Threat model" in card and "nobody on the team can take it" in card
     needs = page.split('<section class="needs">')[1].split("</section>")[0]
@@ -579,7 +580,7 @@ def test_the_team_on_the_work_tab(machine, admin, hub):
         {"agent": "shop-backend", "workspace": "", "command": "worker", "state": "cannot run", "restarts": 0,
          "error": "`qwen` is not on this machine's PATH"}], [], accept=16)
     card = c.get("/ui/panel/work?room=shop").text.split('<article class="card team">')[1]
-    assert '<li class="cannot-run"><span class="dot bad"></span>' in card
+    assert '<li class="cannot-run"><span class="avwrap">' in card and '<span class="dot bad"></span></span>' in card
     assert "⚠️ cannot run: `qwen` is not on this machine&#39;s PATH" in card
     assert "⚠️ shop-backend cannot run on laptop: `qwen` is not on this machine&#39;s PATH" in card
 

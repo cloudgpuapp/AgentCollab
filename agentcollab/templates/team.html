@@ -6,7 +6,7 @@
   {% elif team.limit %}<p class="sub">The architect says which team a plan needs; the hub adds and starts it.</p>
   {% elif not team.members %}<p class="sub">Nobody is on this project yet. Add agents with + beside Agents, or let the hub run them: an architect then plans the work and says which team it needs.</p>{% endif %}
   {% if team.ask %}<p class="wait">🔔 The team needs more agents than may run: your answer is asked for above.</p>{% endif %}
-  {% if team.members %}<ul class="roster">{% for m in team.members %}<li class="{{ m.state|replace(' ', '-') }}"><span class="dot {{ dots.get(m.state, '') }}"></span>
+  {% if team.members %}<ul class="roster">{% for m in team.members %}<li class="{{ m.state|replace(' ', '-') }}"><span class="avwrap">{{ m|face('sm') }}<span class="dot {{ dots.get(m.state, '') }}"></span></span>
     <span class="who"><b>{{ m.name }}</b> <span class="sub">{{ m.roles|join(', ') or 'no role' }}, {{ m.preset or m.runtime }}{% if m.machine %} on {{ m.machine }}{% endif %}</span></span>
     {% if m.managed %}<span class="pill" title="The hub starts it when there is work it can take, and stops it when there has been none for {{ team.idle_minutes }} min">🤖 hub</span>{% else %}<span class="pill" title="You start and stop it">you</span>{% endif %}
     <span class="doing">{% if m.state in ('cannot run', 'restarting') %}⚠️ {{ 'keeps stopping' if m.state == 'restarting' else 'cannot run' }}{% if m.error %}: {{ m.error|truncate(160) }}{% endif %}
@@ -15,10 +15,10 @@
       {%- elif m.state in ('waiting for a machine', 'waiting for the machine') %}⏳ waiting for a machine that runs the daemon
       {%- elif m.state == 'online' %}online: no worker of its own is running
       {%- else %}{{ m.state }}{% endif %}{% if m.supervisor == 'running' %} · 🧭 supervising{% endif %}</span></li>{% endfor %}</ul>{% endif %}
-  {% if team.waiting %}<p class="sub">⏳ {{ team.waiting|length }} task{{ 's' if team.waiting|length > 1 else '' }} wait{{ '' if team.waiting|length > 1 else 's' }}:</p>
-  <ul class="sub todo">{% for w in team.waiting[:4] %}<li>#{{ w.id }} {{ w.title }} <span class="sub">({{ w.needs }})</span>: {{ whys[w.why] }}</li>{% endfor %}{% if team.waiting|length > 4 %}<li>and {{ team.waiting|length - 4 }} more</li>{% endif %}</ul>{% endif %}
+  {% if team.waiting %}<div class="waits"><p>⏳ {{ team.waiting|length }} task{{ 's' if team.waiting|length > 1 else '' }} wait{{ '' if team.waiting|length > 1 else 's' }}:</p>
+  <ul class="todo">{% for w in team.waiting[:4] %}<li>#{{ w.id }} {{ w.title }} <span class="sub">({{ w.needs }})</span>: {{ whys[w.why] }}</li>{% endfor %}{% if team.waiting|length > 4 %}<li>and {{ team.waiting|length - 4 }} more</li>{% endif %}</ul></div>{% endif %}
   {% for a in team.attention if a.kind in ('worker', 'machine') %}<p class="error">⚠️ {{ a.text }}</p>{% endfor %}
-  {% set laptops = team.machines|selectattr('has_clone')|list %}{% if team.limit and laptops %}<p class="sub laptops">💻 {% for m in laptops %}<b>{{ m.name }}</b> ({{ m.owner or 'nobody' }}’s{{ '' if m.online else ', away' }}): {% if m.takes %}takes {{ m.accept }} of the hub’s agents, {{ m.load }} now{% else %}takes none of the hub’s agents{% endif %}{{ ' · ' if not loop.last else '' }}{% endfor %}</p>{% endif %}
+  {% set laptops = team.machines|selectattr('has_clone')|list %}{% if team.limit and laptops %}<p class="laptops">{% for m in laptops %}<span class="laptop">💻 <b>{{ m.name }}</b> ({{ m.owner or 'nobody' }}’s{{ '' if m.online else ', away' }}): {% if m.takes %}takes {{ m.accept }} of the hub’s agents, {{ m.load }} now{% else %}takes none of the hub’s agents{% endif %}</span>{% endfor %}</p>{% endif %}
   {% if me.decides %}<details class="limit"{% if not team.limit and not team.members %} open{% endif %}><summary>{{ 'Change the limit' if team.limit else 'Let the hub run the team' }}</summary>
   <form class="stack" hx-post="/ui/workspace/{{ ws|urlencode }}/staffing?room={{ room|urlencode }}&back=work" hx-target="#panel" hx-swap="outerHTML">
     <label class="check">Agents the hub may run at once <input type="number" name="max_agents" min="0" max="16" value="{{ team.limit }}" aria-label="Agents the hub may run at once"></label>

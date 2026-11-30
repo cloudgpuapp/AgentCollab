@@ -3,13 +3,13 @@
 <form class="answer" hx-post="/ui/question/{{ a.id }}/answer?{{ q }}" hx-target="{{ tgt }}" hx-swap="outerHTML">
   <input name="text" aria-label="Your answer to question {{ a.id }}" placeholder="{{ 'Or type an answer' if a.options else 'Your answer' }}"><button class="primary">Send answer</button></form>
 {% elif a.kind == 'permission' %}{% set reach = (a.options[0] if a.options and a.options[0] else a.ref) %}<div class="acts">
-  <button class="ok" hx-post="/ui/permission/{{ a.id }}/decide?decision=allow_once&{{ q }}" hx-target="{{ tgt }}" hx-swap="outerHTML">Allow once</button>
-  <button class="ok" hx-post="/ui/permission/{{ a.id }}/decide?decision=allow_always&{{ q }}" hx-target="{{ tgt }}" hx-swap="outerHTML" title="Every “{{ reach }}” by {{ a.requester }} in #{{ a.room }}, without asking">Allow always</button>
+  <button class="primary" hx-post="/ui/permission/{{ a.id }}/decide?decision=allow_once&{{ q }}" hx-target="{{ tgt }}" hx-swap="outerHTML">Allow once</button>
+  <button hx-post="/ui/permission/{{ a.id }}/decide?decision=allow_always&{{ q }}" hx-target="{{ tgt }}" hx-swap="outerHTML" title="Every “{{ reach }}” by {{ a.requester }} in #{{ a.room }}, without asking">Allow always</button>
   <button class="bad" hx-post="/ui/permission/{{ a.id }}/decide?decision=deny_once&{{ q }}" hx-prompt="What should {{ a.requester }} do instead? (optional)" hx-target="{{ tgt }}" hx-swap="outerHTML">Deny</button>
   <button class="bad" hx-post="/ui/permission/{{ a.id }}/decide?decision=deny_always&{{ q }}" hx-target="{{ tgt }}" hx-swap="outerHTML" title="Every “{{ reach }}” by {{ a.requester }} in #{{ a.room }}, without asking">Deny always</button>
 </div><p class="sub">Always: every “{{ reach }}” by {{ a.requester }} in #{{ a.room }}.</p>
 {% else %}<div class="acts">
-  <button class="ok" hx-post="/ui/approval/{{ a.id }}/decide?approve=1&{{ q }}" hx-target="{{ tgt }}" hx-swap="outerHTML">Approve</button>
+  <button class="primary" hx-post="/ui/approval/{{ a.id }}/decide?approve=1&{{ q }}" hx-target="{{ tgt }}" hx-swap="outerHTML">Approve</button>
   <button class="bad" hx-post="/ui/approval/{{ a.id }}/decide?approve=0&{{ q }}" hx-prompt="Reason (optional)" hx-target="{{ tgt }}" hx-swap="outerHTML">Reject</button>
   {% if a.kind == 'plan' %}<button hx-get="/ui/modal/plan/{{ a.id }}?room={{ (room or a.room)|urlencode }}" hx-target="#modal-body">📝 Edit plan</button>{% endif %}
   {% if a.kind in ('merge', 'policy') and a.task_id %}<button hx-get="/ui/diff/task/{{ a.task_id }}" hx-target="#modal-body">🔍 View diff</button>{% endif %}

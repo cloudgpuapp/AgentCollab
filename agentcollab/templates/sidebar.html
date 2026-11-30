@@ -1,17 +1,17 @@
-<h1>Agent<span>Collab</span></h1>
-<a class="item{{ '' if room else ' active' }}" href="/">🏠 Home{% if pending %} <span class="badge">{{ pending }}</span>{% endif %}</a>
-<h2>Rooms <button hx-get="/ui/modal/new-room" hx-target="#modal-body" title="New room" aria-label="New room">+</button></h2>
-{% for r in rooms %}<a class="item{{ ' active' if r.name == room else '' }}" href="/?room={{ r.name|urlencode }}"># {{ r.name }}{% if r.workspace %} <span class="pill">project</span>{% endif %}</a>{% endfor %}
-<h2>Agents {% if me.kind == 'human' %}<button hx-get="/ui/modal/library" hx-target="#modal-body" title="Add agents: a team or one" aria-label="Add agents">+</button>{% endif %}</h2>
+<div class="brand"><span class="logo" aria-hidden="true"><i></i></span><b>AgentCollab</b></div>
+<a class="item{{ '' if room else ' active' }}" href="/"{% if not room %} aria-current="page"{% endif %}><span aria-hidden="true">🏠</span><span class="grow">Home</span>{% if pending %} <span class="badge">{{ pending }}</span>{% endif %}</a>
+<h2 id="side-rooms">Rooms <button hx-get="/ui/modal/new-room" hx-target="#modal-body" title="New room" aria-label="New room">+</button></h2>
+{% for r in rooms %}<a class="item{{ ' active' if r.name == room else '' }}" href="/?room={{ r.name|urlencode }}"{% if r.name == room %} aria-current="page"{% endif %}><span class="hash" aria-hidden="true">#</span><span class="grow">{{ r.name }}</span>{% if r.workspace %} <span class="pill">project</span>{% endif %}</a>{% endfor %}
+<h2 id="side-agents">Agents {% if me.kind == 'human' %}<button hx-get="/ui/modal/library" hx-target="#modal-body" title="Add agents: a team or one" aria-label="Add agents">+</button>{% endif %}</h2>
 {% if side_error %}<p class="error">⚠️ {{ side_error }}</p>{% endif %}
-{% for a in agents %}{% set f = fleet_of.get(a.name) %}<div class="item who" title="{{ a.capabilities|join(', ') }}"><span class="dot {{ a.status }}"></span>
-  <div>{{ a.name }}<div class="sub">{% if a.kind == 'human' %}{{ a.access }}, {{ a.status }}{% else %}{{ a.runtime }}, {{ a.status }}{% endif %}</div>
-  {% if f %}<div class="sub">{{ '⚠️ ' if f.state in ('restarting', 'cannot run') else '' }}{{ f.state }}{% if f.machine %} on {{ f.machine }}{% endif %}{% if f.error %}: {{ f.error|truncate(110) }}{% endif %}</div>{% endif %}
-  {% if f and f.managed %}<div class="sub" title="The hub starts it when its project has work for it, on a laptop whose owner takes the hub's agents. A lead changes the limit on the project's Work tab.">🤖 run by the hub</div>
-  {% elif a.kind == 'agent' %}{% if a.owner and a.owner != 'agentcollab' %}<div class="sub" title="Its owner starts it, on their own laptop">👤 {{ 'yours' if a.owner == me.name else a.owner ~ '’s' }}</div>{% endif %}
+{% for a in agents %}{% set f = fleet_of.get(a.name) %}<div class="item who" title="{{ a.capabilities|join(', ') }}"><span class="avwrap">{{ a|face }}<span class="dot {{ a.status }}"></span></span>
+  <div class="grow"><b>{{ a.name }}</b><div class="sub">{% if a.kind == 'human' %}{{ a.access }}, {{ a.status }}{% else %}{{ a.runtime }}, {{ a.status }}{% endif %}</div>
+  {% if f %}<div class="state {{ f.state|replace(' ', '-') }}">{{ '⚠️ ' if f.state in ('restarting', 'cannot run') else '' }}{{ f.state }}{% if f.machine %} on {{ f.machine }}{% endif %}{% if f.error %}: {{ f.error|truncate(110) }}{% endif %}</div>{% endif %}
+  {% if f and f.managed %}<div class="own" title="The hub starts it when its project has work for it, on a laptop whose owner takes the hub's agents. A lead changes the limit on the project's Work tab.">🤖 run by the hub</div>
+  {% elif a.kind == 'agent' %}{% if a.owner and a.owner != 'agentcollab' %}<div class="own" title="Its owner starts it, on their own laptop">👤 {{ 'yours' if a.owner == me.name else a.owner ~ '’s' }}</div>{% endif %}
   {% if f and f.desired == 'run' %}{% if a.can_stop %}<button class="quiet" hx-post="/ui/fleet/{{ a.name|urlencode }}/stop?room={{ room|urlencode }}" hx-target="#sidebar" hx-swap="innerHTML">⏹ Stop</button>{% endif %}{% elif a.can_start %}<button class="quiet" hx-post="/ui/fleet/{{ a.name|urlencode }}/start?room={{ room|urlencode }}" hx-target="#sidebar" hx-swap="innerHTML">▶ Start{% if machines_online|length == 1 %} on {{ machines_online[0].name }}{% endif %}</button>{% endif %}{% endif %}</div></div>{% endfor %}
-<h2>You</h2><div class="item who"><span class="dot online"></span><div>{{ me.name }}{% if me.kind == 'human' %} <span class="pill" title="developer: takes part and runs their own agents · lead: also decides for a project · admin: also decides who is here">{{ me.access }}</span>{% endif %}
-  <form class="inline" method="post" action="/ui/logout"><button class="quiet">Sign out</button></form>
-  {% if me.kind == 'human' %}<button class="quiet" hx-get="/ui/modal/tokens" hx-target="#modal-body">🔑 Tokens and laptops</button>
+<h2 id="side-you">You</h2><div class="item who"><span class="avwrap">{{ me|face }}<span class="dot online"></span></span><div class="grow"><b>{{ me.name }}</b>{% if me.kind == 'human' %} <span class="pill" title="developer: takes part and runs their own agents · lead: also decides for a project · admin: also decides who is here">{{ me.access }}</span>{% endif %}
+  <div class="links">{% if me.kind == 'human' %}<button class="quiet" hx-get="/ui/modal/tokens" hx-target="#modal-body">🔑 Tokens and laptops</button>
   <button class="quiet" hx-get="/ui/modal/people" hx-target="#modal-body">👥 People</button>{% endif %}
-  <button class="quiet notify hidden" onclick="Notification.requestPermission().then(() => this.classList.add('hidden'))">🔔 Notify me</button></div></div>
+  <button class="quiet notify hidden" onclick="Notification.requestPermission().then(() => this.classList.add('hidden'))">🔔 Notify me</button>
+  <form class="inline" method="post" action="/ui/logout"><button class="quiet">Sign out</button></form></div></div></div>

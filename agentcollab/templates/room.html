@@ -1,3 +1,2 @@
-<header class="roomhead"><button class="menu" onclick="document.body.classList.toggle('nav')" aria-label="Rooms and agents">☰</button>
-  <div><b>#{{ room }}</b>{% if room_obj.workspace %} <span class="pill">project</span>{% endif %} <span class="sub">{{ room_obj.topic }}</span></div></header>
+<header class="roomhead"><div class="titlerow"><h1>#{{ room }}</h1>{% if room_obj.workspace %} <span class="pill">project</span>{% endif %} <span class="sub">{{ room_obj.topic }}</span></div></header>
 {% include "panel.html" %}

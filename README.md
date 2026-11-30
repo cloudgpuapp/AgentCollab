@@ -301,7 +301,7 @@ Run here end to end with three daemons as three people's laptops (a lead's and t
 
 ## The web UI: Home, Work, Chat
 
-![Home: documents to approve, questions with their choices and a permission request; Start and Stop beside each agent; a form to hand out work; a card per room](docs/media/ui-home.png)
+![Home: a request for a bigger team, a question with its choices and a permission request; everybody with their face on the left; a form to hand out work; a tile per room](docs/media/ui-home.png)
 
 | Place | What is on it |
 |---|---|
@@ -310,17 +310,20 @@ Run here end to end with three daemons as three people's laptops (a lead's and t
 | A room's **Chat** tab | The conversation. `@name` hands work to that agent, `@here` reaches everyone. A 💬 marks the tab when a line arrives while you are on another one |
 | The other tabs | Changes (diffs), Docs, Progress, Tasks, Approvals (every room's, with their history), Twin, Live, Locks, Audit |
 
-![A room's Work tab: what needs a response, then the board](docs/media/ui-work.png)
+![A room's Work tab: what needs a response on sun yellow, then the board with one tinted lane per state](docs/media/ui-work.png)
 
 - A room opens on Work when it has tasks or something waiting, otherwise on Chat.
-- A strip on the board opens its task: the detail, the progress log, the diff, pause and resume.
+- A card on the board opens its task: the detail, the progress log, the diff, pause and resume.
+- A project's stages are in the head of its room, on every tab: the ones behind it, the one it is at, the ones ahead.
 - Everything updates live over one SSE stream. A list you are typing in is not redrawn under you.
-- Light background, black text. An emoji marks what wants your attention (🔔 ❓ ⛔ ❌ ⚠️) or opens the detail behind a line (🔍 📝 📜).
-- On a phone the page is one column, and the rooms and agents slide in from the ☰ button.
+- Soft tiles on a light ground, black text, black pills for what you press. Sun yellow is kept for one thing: this waits for a person. An emoji marks what wants your attention (🔔 ❓ ⛔ ❌ ⚠️) or opens the detail behind a line (🔍 📝 📜).
+- Colour says who: every role has a face, an emoji on its own tint (⚙️ backend on green, 🎨 frontend on blue, 🧪 QA on peach, 🔎 reviewer on pink, 🏛️ architect on violet, 🙂 a person on yellow), the same in the list of agents, on a task, in the team and in the chat.
+- On a phone the page is one column with a dock at the bottom: Home, and the rooms, the agents and your own part, which slide in from the left.
+- A tab is a link, so the keyboard reaches it and it opens in a new browser tab; what has the focus shows a ring. The two typefaces (Bricolage Grotesque for headings, Figtree for the rest) are served by the hub, like the scripts: a page fetches nothing from another host.
 - **New project** on Home takes a name and a GitHub repository, and optionally a team and what it should build: the project, its room, its agents and a plan to approve, in one go.
 - The browser tab's title carries the number of things waiting for you. **🔔 Notify me** (beside your name) lets the browser tell you when that number rises while the tab is not in front.
 
-<img src="docs/media/ui-phone.png" alt="The board on a phone: one lane under the other" width="300">
+<img src="docs/media/ui-phone.png" alt="The board on a phone: one lane under the other, and the dock at the bottom" width="300">
 
 The pictures show sample data: the “shop” project of the demo, with scripted agents.
 
@@ -403,7 +406,7 @@ What the hub can ask of a daemon is an agent's name and one of seven CLIs (`clau
 
 ### The architect staffs the project
 
-![A project the hub staffs: the question about the limit, the board, the agents at work and the team](docs/media/ui-team.png)
+![A project the hub staffs: the board, the agents at work, and the team with what each agent is doing, what waits and which laptop takes how many](docs/media/ui-team.png)
 
 Give a project a number, and the architect decides how many sub-agents the work needs, the hub starts them, hands them the work and watches them. The number is yours: how many agents the hub may run for that project at once. `0` (the default) means none, and everything works as before.
 
@@ -917,6 +920,7 @@ cd deploy/local && AGENTCOLLAB_ADMIN_TOKEN=secret docker compose up -d    # hub 
 
 | Version | What it added |
 |---|---|
+| 0.17 | **A new look for the web UI**: soft tiles on a light ground, black pills, sun yellow for what waits for a person · **a face for everybody**: an emoji on the tint of the role, the same in the list, on a task, in the team and in the chat · a project's **stages in the head of its room**, on every tab · a **dock** on a phone · tabs are links a keyboard reaches · Bricolage Grotesque and Figtree, served by the hub |
 | 0.16 | **Several people on one hub**: access (developer, lead, admin) for every person, an owner for every agent and every laptop · **invites** from the web UI (👥 People, `ac people`) · **a person's own tokens** (`ac token`) and **a laptop's own token** for its daemon (`ac laptop add`), which can do nothing else · **each laptop's say**: a worker is started there by its owner only, and the hub starts its own only as far as `daemon --accept N` allows · 🔔 Needs you shows each person what they may answer · a review goes to another person's agent first |
 | 0.15 | **The architect staffs the project**: it says in its plan which team the work needs, the hub registers what is missing and starts and stops workers through the daemon as work comes and goes, within the number of agents you allow per project (`ac staff`, the Team card, `team_status`, `propose_team`, `assign_task`) · **skills for every sub-agent**: a skill is a document you approve, every brief lists the approved ones, a worker lays them out in each task's worktree, `ac skill add owner/repo --skill name` fetches one · the hub **asks for the stage gate** itself as soon as nothing holds it up, and a gate says what was asked for and is not built or tested |
 | 0.14 | **Agents over ACP**: `agentcollab worker --acp "<command>"` runs any agent that speaks the Agent Client Protocol; what it asks permission for waits for you on the hub, and its plan shows as the task's steps · 0.14.1: a PDF's text is read on a default install (`pypdf` is now a dependency; before, agents were handed a note to install it) |
@@ -943,7 +947,7 @@ Coming from 0.15: the people who were here are admins, and a laptop that reporte
 ## Development
 
 ```bash
-pip install -e ".[dev,postgres]" && pytest     # 286 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
+pip install -e ".[dev,postgres]" && pytest     # 288 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
 AGENTCOLLAB_TEST_DATABASE_URL=postgresql://user:pw@127.0.0.1:5432/agentcollab_test pytest   # the same suite + 7 more on PostgreSQL
 AGENTCOLLAB_TEST_DOCKER=1 pytest tests/test_sandbox.py                                      # + 12 on real Docker
 ```

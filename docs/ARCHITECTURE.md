@@ -61,7 +61,7 @@ flowchart LR
 | Leases + heartbeats | A crashed or stuck agent's work returns to the queue with its branch and notes. |
 | Agents never hold the GitHub token | The hub alone opens PRs/merges; agents only push their own branches → least privilege. |
 | Deterministic policy engine + LLM supervisor | Hard guarantees (secrets, protected paths, scope, budgets) don't depend on a model's judgement. |
-| HTMX + SSE UI | Server-rendered, no build step, live updates over one stream; same API rules as agents. Home lists what waits for a person and shows a card per room; a room has a board (Work) and a chat. Its type (B612) is served from the hub, like the two scripts. |
+| HTMX + SSE UI | Server-rendered, no build step, live updates over one stream; same API rules as agents. Home lists what waits for a person and shows a card per room; a room has a board (Work) and a chat. Its two typefaces (Bricolage Grotesque, Figtree) are served from the hub, like the two scripts; who somebody is shows as a face (an emoji on the tint of their role, `FACES` in `ui.py`). |
 | The twin reconciles, it does not forward events | Each pass compares the hub with what every link last pushed or saw and closes the gap. A crash, a restart or an Atlassian outage therefore loses nothing, and repeating a pass changes nothing. |
 | Sandbox evidence comes from the worker | The model can claim its tests passed; the worker actually ran them in a fresh environment and recorded the output. Reviewers and gates rely on the record, and CI stays the independent check. |
 

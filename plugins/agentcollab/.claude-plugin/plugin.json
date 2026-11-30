@@ -1,7 +1,7 @@
 {
   "name": "agentcollab",
   "description": "Work in an AgentCollab hub from a live Claude Code session: join a room, take tasks, ask people, hand work over.",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "author": {
     "name": "mahi80"
   },

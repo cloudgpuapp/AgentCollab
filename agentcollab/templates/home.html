@@ -1,9 +1,9 @@
 <div id="home" hx-disinherit="*" hx-get="/ui/home" hx-trigger="sse:refresh-home[!busy('#home')] throttle:2s, every 45s[!busy('#home')]" hx-swap="outerHTML">
-<header class="roomhead"><button class="menu" onclick="document.body.classList.toggle('nav')" aria-label="Rooms and agents">☰</button>
-  <div><b>Home</b> <span class="sub">Every room, and what is waiting for you</span></div></header>
+<header class="roomhead solo"><div class="brand" aria-hidden="true"><span class="logo"><i></i></span><b>AgentCollab</b></div>
+  <div class="titlerow"><h1>Home</h1> <span class="sub">Every room, and what is waiting for you</span></div></header>
 <div class="homebody">{% if error %}<p class="error">⚠️ {{ error }}</p>{% endif %}
 <section class="needs"><h3>{% if waiting %}🔔 {% endif %}Needs you{% if waiting %} <span class="badge">{{ waiting|length }}</span>{% endif %}</h3>
-  {% if waiting %}{% with back = 'home' %}{% include "needs.html" %}{% endwith %}
+  {% if waiting %}<div class="needgrid">{% with back = 'home' %}{% include "needs.html" %}{% endwith %}</div>
   {% else %}<p class="sub">✅ Nothing is waiting for you. Approvals and agents’ questions from every room land here.</p>{% endif %}</section>
 {% if me.kind == 'human' and not (agents|selectattr('kind', 'equalto', 'agent')|list) %}<section class="start"><h3>Start with a team</h3>
   <p>No agents are registered yet. Pick a ready-made team (or one agent), then start its workers where the code is.</p>
@@ -21,6 +21,6 @@
   {% if r.total %}<div class="bar" role="img" aria-label="{{ r.done }} of {{ r.total }} tasks done"><div style="width:{{ (100 * r.done / r.total)|round|int }}%"></div></div>
   <p class="sub">{{ r.done }} of {{ r.total }} done{% if r.doing %}, {{ r.doing }} in progress{% endif %}{% if r.review %}, {{ r.review }} in review{% endif %}{% if r.blocked %}, <span class="bad">⛔ {{ r.blocked }} blocked</span>{% endif %}</p>
   {% else %}<p class="sub">No tasks yet</p>{% endif %}
-  {% if r.agents %}<p class="sub"><span class="dot busy"></span> {{ r.agents|join(', ') }} working</p>{% endif %}
-  {% if r.last %}<p class="last"><b>{{ r.last.sender }}</b> <span class="sub">{{ r.last.created_at|since }}</span><br><span class="sub">{{ r.last.text|truncate(120) }}</span></p>{% endif %}</a>{% endfor %}</div></section>
+  {% if r.agents %}<p class="crew">{% for n in r.agents[:6] %}{{ n|face('sm') }}{% endfor %}<span>{{ r.agents|join(', ') }} working</span></p>{% endif %}
+  {% if r.last %}<p class="last"><b>{{ r.last.sender }}</b> <span class="sub">{{ r.last.created_at|since }}</span><br><span class="sub">{{ r.last.text|truncate(120)|mentions }}</span></p>{% endif %}</a>{% endfor %}</div></section>
 </div></div>
