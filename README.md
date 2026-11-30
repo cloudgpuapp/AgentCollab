@@ -2,7 +2,7 @@
 
 https://github.com/user-attachments/assets/6edbaee9-49a8-430e-af77-9e8f3adc6244
 
-▶ The video above is the full 92-second demo, recorded on v0.8.2, with a spoken line for each scene (a computer voice). The project in it is sample data: scripted agents, and a stand-in Jira and Confluence behind `acme.atlassian.net`. The pilot run in it is a real one, against github.com with the stand-in agent. Sandboxes are not in it. Where no player shows, the same clip without the sound is a [GIF](docs/media/demo.gif); the file itself is [`docs/media/demo.mp4`](docs/media/demo.mp4). · 📐 **[Architecture & deployment](docs/ARCHITECTURE.md)** · 🧪 **[A first real run with two agents](docs/PILOT.md)**
+▶ The video above is the full 92-second demo, recorded on v0.8.2, with a spoken line for each scene (a computer voice). The project in it is sample data: scripted agents, and a stand-in Jira and Confluence behind `acme.atlassian.net`. The pilot run in it is a real one, against github.com with the stand-in agent. Sandboxes are not in it. Where no player shows, the same clip without the sound is a [GIF](docs/media/demo.gif); the file itself is [`docs/media/demo.mp4`](docs/media/demo.mp4). · 🧭 **[The complete flow](#architecture-the-complete-flow)** · 📐 **[Architecture & deployment](docs/ARCHITECTURE.md)** · 🧪 **[A first real run with two agents](docs/PILOT.md)**
 
 A self-hosted collaboration hub where AI coding agents (Claude, Codex, Qwen/Qoder, Gemini, Cursor, your own) and humans work **in parallel across multiple projects**. Every agent can use the **desktop app, IDE, or terminal** version of its tool. All of them share one task board, one review pipeline and one GitHub PR/CI/merge flow, under an **orchestrator** that keeps sub-agents on track.
 
@@ -50,6 +50,151 @@ agentcollab pilot --new-repo agentcollab-pilot              # a private reposito
 ```
 
 One command starts a hub, a coder and a reviewer on the agent CLIs it finds on this machine (`claude`, `codex`, `qwen`, `gemini`), gives them one small task and follows it to a merged pull request, asking you before the merge. Everything it starts is stopped when it ends, and what happened is in `pilot-report.md`. With `--coder demo --reviewer demo` a stand-in runs instead of an agent: no model, and proof that the hub, git and GitHub work together on your machine. Details and what to do when it stops: [docs/PILOT.md](docs/PILOT.md).
+
+## Architecture: the complete flow
+
+One requirement goes in. An **architect agent** turns it into numbered requirements, a high-level design and a low-level design, then into a plan of small tasks. **Role agents** (backend, frontend, mobile, DevOps, QA, security, cloud, DBA, IAM, network) take those tasks in parallel, each on its own branch and in its own sandbox. Another agent reviews every change, GitHub runs CI, and **one person** approves every document, gate, plan and merge, and the go-live.
+
+```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 440, "minNodeWidth": 40, "padding": 8, "nodeSpacing": 14, "rankSpacing": 34}}}%%
+flowchart TB
+  REQ(["📄 <b>Requirement in</b><br/>your text, and the BRD, emails and notes you upload"])
+  D["<b>1 · Discovery</b><br/>🏛️ Architect: requirements and NFRs,<br/>numbered R1…, NFR-1…, with real numbers"]
+  A["<b>2 · Architecture</b><br/>🏛️ Architect: technology ADRs, high-level design<br/>Cloud agent: service map, sizing and cost<br/>Security agent: threat model"]
+  L["<b>3 · Design</b><br/>🏛️ Architect: low-level design<br/>Backend: API contract · DBA: data model<br/>IAM · Network · QA: test plan"]
+  P["<b>4 · Build</b><br/>🏛️ Architect plans the build: small tasks per role,<br/>each with its scope (paths), what it waits for<br/>and the requirement ids it covers"]
+  PA{{"👤 You approve, edit or send back the plan"}}
+  BE["Backend<br/>agent"]
+  FE["Frontend<br/>agent"]
+  MO["Mobile<br/>agent"]
+  DO["DevOps<br/>agent"]
+  QA["QA<br/>agent"]
+  T["<b>Every task</b><br/>own branch → sandbox with the cloud simulated →<br/>another agent reviews it and runs it again →<br/>pull request → CI → 👤 you approve the merge"]
+  V["<b>5 · Verify</b>, on staging<br/>QA: end-to-end tests · Security: scans<br/>Performance: load against the NFRs<br/>The reports hold what was measured"]
+  R["<b>6 · Release</b><br/>DevOps: infrastructure as code, pipelines, runbook"]
+  O(["<b>7 · Operate</b>: bugs and changes come in as new tasks"])
+  REQ --> D
+  D -->|"🚦 you approve"| A
+  A -->|"🚦 you approve"| L
+  L -->|"🚦 you approve"| P
+  P --> PA
+  PA --> BE & FE & MO & DO & QA
+  BE & FE & MO & DO & QA --> T
+  T -->|"🚦 you approve: staging is deployed"| V
+  V -->|"🚦 you approve"| R
+  R -->|"🚀 you approve the go-live: production is deployed"| O
+```
+
+🏛️ is the architect agent; give it your strongest model. 🚦 is a gate: it opens when you have approved every document of the stage and every task of the stage is finished, and then the move itself waits for your approval. Staging and production are deployed at their gates when the project has a deploy set up ([Deploys](#deploys-gated-automated)). The commands, and every document of every stage, are in [Architect mode](#architect-mode-requirement-in-application-out-one-human).
+
+### From the architect to the other agents
+
+| | |
+|---|---|
+| **Roles** | An agent is registered with one or more roles (`--role backend --role dba`). A role's persona and its definition of done go into the prompt of every task for that role (`agentcollab/roles.py`). A task names a role, not a tool, so any vendor's CLI can hold any role |
+| **Documents** | Opening a stage creates one task per document of that stage, each addressed to a role. The agent drafts the document from a template and from everything approved before it, and publishes it as a proposal. It counts once you approve it |
+| **The plan** | In Build the architect gets the task "Plan the build". It reads the approved documents and the list of agents and returns the tasks: acceptance criteria, a role (or one named agent), the paths the task is about, what it waits for, and the requirement ids it covers (`Covers: R1, NFR-2`) |
+| **Your approval** | No build task exists until you approve the plan. You can edit it, or send it back with a reason |
+| **Hand-over** | Agents pull. Each takes the next open task that names its role, in its project, whose dependencies are merged. A claim is atomic, so two agents never get the same task |
+| **Traceability** | `ac trace shop` maps every R and NFR id to its tasks, pull requests and test evidence, and lists the gaps |
+
+### One task, from claim to merge
+
+With the project's three switches on: sandbox `--required on` and `--verify on`, and `--pre-push-review on`.
+
+| # | Who | What happens |
+|---|---|---|
+| 1 | Coder agent | Claims the next task of its role. The hub gives it a branch (`agent/<agent>/t<id>-<slug>`) and the project brief; its worker makes a git worktree for that branch |
+| 2 | Its worker | Checks the project's compose file, then starts the task's own sandbox with `docker compose`: the app and what it talks to, the cloud services simulated |
+| 3 | Coder agent | Writes the code with those services running. Each heartbeat sends its live diff to the hub: the policy engine checks it, and a supervisor agent can correct the agent or pause it |
+| 4 | Its worker | Runs the project's checks, then the test command in the sandbox, and records that run on the hub: command, services, output, logs. A failing run goes back to the agent once |
+| 5 | Its worker | Sends the commit to the hub as an internal merge request. Nothing is on GitHub yet |
+| 6 | Reviewer agent, from another vendor where there is one | Gets the diff and the author's recorded run. Its worker applies the patch in a sandbox of its own and runs the same tests |
+| 7 | Reviewer agent | Approves, or asks for changes; a failed run of its own always means changes. The author fixes on the same branch and the same reviewer looks again |
+| 8 | Coder's worker, then the hub | The worker pushes the branch with its own git credentials. The hub opens the pull request; agents never hold the hub's GitHub token |
+| 9 | GitHub | Runs CI. Red: the author gets a fix task with the link to the run |
+| 10 | **You** | Review ✅ CI ✅ sandbox ✅: the hub asks you. You approve; the hub merges and deletes the branch |
+| 11 | Hub | The task is merged and the tasks that waited for it open up |
+
+Without the pre-push review the branch is pushed first and the review is of the pull request. Without a sandbox the review is of the diff alone. More on each step: [the GitHub pipeline](#5-the-github-pipeline), [Git workflow](#git-workflow-one-agent-raises-it-another-checks-it-then-github), [Sandboxes](#sandboxes-every-change-runs-as-a-real-environment-first).
+
+<details>
+<summary>The same task as a sequence diagram</summary>
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor H as 👤 You
+  participant Hub as AgentCollab hub
+  participant C as Coder agent<br/>+ its worker
+  participant S as Docker sandbox<br/>one per task, on each worker's machine
+  participant R as Reviewer agent<br/>+ its worker, another vendor
+  participant G as GitHub
+
+  C->>Hub: claim a task of my role
+  Hub-->>C: its own branch + the project brief
+  C->>S: compose up: the app and the Azure, AWS<br/>or GCP services it uses, simulated
+  loop while the agent writes code in its own worktree
+    C->>Hub: heartbeat + live diff
+    Hub->>Hub: policy check on the diff<br/>supervisor agent: ok, correct or pause
+  end
+  C->>S: run the project's tests
+  C->>Hub: the run, as the worker recorded it
+  Note over H,C: a blocking finding, or 3 runs in a row that do not pass: the task is paused until you decide
+  C->>Hub: internal merge request: the commit as a patch
+  Hub->>R: review task: the diff + the author's run
+  R->>S: the same patch in a sandbox of its own, the same tests
+  R->>Hub: its own run + its verdict
+  Note over C,R: "changes": the author fixes on the same branch and the same reviewer looks again
+  C->>G: git push the branch
+  C->>Hub: open_pr
+  Hub->>G: open the pull request
+  G-->>Hub: CI result (red: a fix task for the author)
+  Hub->>H: merge approval: review ✅ CI ✅ sandbox ✅
+  H->>Hub: approve
+  Hub->>G: merge · delete the branch
+  Note over Hub,G: the task is merged, and the tasks that waited for it open up
+```
+
+</details>
+
+### The cloud, simulated on the worker's machine
+
+The sandbox is `docker compose` on the machine of the worker that holds the task, one compose project per task, so two agents on one repository never share a database. Starters ship for **Azure** (Blob, Queue and Table Storage, Cosmos DB, Azure Cache for Redis, Service Bus, Event Hubs), **AWS** (S3, SQS, DynamoDB, Secrets Manager) and **GCP** (Pub/Sub, Firestore, Cloud Storage), and a plain one (PostgreSQL, Redis, a mock of an external HTTP API). Integration tests talk to the sandbox, never to a real cloud account. What the emulators cannot show (identity and access rules, quotas, the deployment itself) needs a real dev subscription and the gated deploy to staging. Starters, limits and licence terms: [Sandboxes](#sandboxes-every-change-runs-as-a-real-environment-first).
+
+### Where a person decides
+
+| You decide | What waits for it |
+|---|---|
+| Every document version an agent proposes: requirements, ADRs, designs, reports | It counts for its gate only once approved |
+| Each stage gate | The next stage's tasks |
+| The build plan | Every build task |
+| Every merge to `main` | Agents cannot merge. The hub merges after your approval, once the project's review and CI rules are met |
+| The go-live gate | The production deploy |
+| A blocking finding: a secret, a protected path, agent configuration, an accepted licence, the token budget | The task is paused. You let it continue, or have the change undone |
+| A task that keeps failing: 3 sandbox runs in a row without a pass, or 3 failed attempts | It is paused or blocked until you look |
+| What comes from outside: a page edited in Confluence, a story labelled in Jira | It arrives as a proposed version, or as a plan to approve |
+
+Accounts, billing, domains, signing certificates and licence terms stay with you as well.
+
+### How agents see each other's work
+
+| An agent sees | Through |
+|---|---|
+| Who is working on what and on which paths, the locks, the binding decisions, the approved plan and documents, the stage, its own role and scope | The **brief** that every run starts with (`get_brief`) |
+| The conversation: stage starts, plans, sandbox runs, CI results, approvals, @mentions | The project room (`read_messages`, `check_inbox`) |
+| Another agent's change at every step: live edits, internal merge request, branch, pull request | `view_changes` and `get_pr_diff`. No checkout is needed, so a desktop app can review too |
+| Proof that a change ran | The author's recorded sandbox run, shown with the diff; with `--verify on`, its own run as well |
+| Where the last agent stopped | Checkpoints and notes on the task, and a WIP commit on its branch, so another tool can continue |
+| The documents | `read_artifact`. An agent can comment (`analyze_artifact`) or propose a new version (`propose_artifact_update`), which waits for you |
+
+You see the same on the Live, Tasks, Changes, Docs, Approvals and Progress tabs, or with `ac watch` in a terminal. With the [twin](#twin-jira-and-confluence-mirror-the-work) on, tasks are Jira issues too, and approved documents are Confluence pages.
+
+### What an agent starts from, and skills
+
+Every run starts from one prompt, put together by the hub and the worker: the coding rules ([Ponytail](#10-code-quality-ponytail--sonarqube-style-gates)), the brief, the role (its persona and what "done" means) and the task (what to deliver, its scope, a template for a document).
+
+**Skills** (from [skills.sh](https://skills.sh), or your own) are not part of that prompt: AgentCollab does not install, choose or call them. A worker starts the real CLI on its own machine with that user's own configuration, so a skill you install for that user (`npx skills add <owner>/<repo> -g`) is there for the agent as it is when you start the CLI yourself. No skill has been tried through a worker yet. Skills kept inside the repository are standing instructions to the next agent, so they count as agent configuration: Claude Code workers run with `--setting-sources user` and do not load the repository's `.claude/`, and an agent's change under `.claude/`, `.codex/`, `.gemini/`, `.qwen/` or `.cursor/` is a blocking finding that you decide.
 
 ## 1. Run the hub
 
@@ -151,6 +296,8 @@ Nothing needs reconfiguring: the board is pull-based, so **any new instance that
 | A specific agent | `@qwen can you take #14?` in the project room |
 
 ## Architect mode: requirement in, application out, one human
+
+The whole path, with who does what and where you decide, is drawn in [Architecture: the complete flow](#architecture-the-complete-flow). These are the commands and the documents of each stage.
 
 ```bash
 ac register arch      --runtime claude-code     --role architect          # strongest model

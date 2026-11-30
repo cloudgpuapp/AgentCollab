@@ -96,6 +96,8 @@ sequenceDiagram
 
 ## 3. Architect mode (SDLC)
 
+The same path with who does what at every stage, one task step by step and where a person decides is in the README: [Architecture: the complete flow](../README.md#architecture-the-complete-flow).
+
 ```mermaid
 flowchart LR
   R[Requirement + BRD/notes] --> D[Discovery<br/>NFRs]
