@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import re
@@ -156,6 +157,11 @@ def diff_html(text: str) -> Markup:
 def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, many small handlers
     env = Environment(loader=FileSystemLoader(Path(__file__).parent / "templates"), autoescape=True)
     env.filters.update(ago=ago, since=since, mentions=mentions, urlencode=lambda v: quote(str(v or ""), safe=""))
+    # A page asks for its stylesheet and scripts by what is in them, so a browser that kept the files of an
+    # older version does not dress a new page in the old stylesheet.
+    static = Path(__file__).parent / "static"
+    env.globals["asset"] = {f.name: f"/static/{f.name}?v={hashlib.sha256(f.read_bytes()).hexdigest()[:12]}"
+                            for f in static.iterdir() if f.suffix in (".css", ".js")}
 
     def render(name: str, **ctx) -> str:
         return env.get_template(name).render(**ctx)

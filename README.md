@@ -709,7 +709,7 @@ cd deploy/local && AGENTCOLLAB_ADMIN_TOKEN=secret docker compose up -d    # hub 
 
 | Version | What it added |
 |---|---|
-| 0.10 | The web UI's front door: **Home** (one list of everything that waits for you, a card per room), a room's **Work** tab (needs your response, the board, what each agent last reported, the plan) and its **Chat** tab · agents **ask** you, with choices: `ask_human`, `get_answer`, `ac answer` · a requirement can start from the UI (“Plan it first”) · light theme, black text, B612 type, a phone layout |
+| 0.10 | The web UI's front door: **Home** (one list of everything that waits for you, a card per room), a room's **Work** tab (needs your response, the board, what each agent last reported, the plan) and its **Chat** tab · agents **ask** you, with choices: `ask_human`, `get_answer`, `ac answer` · a requirement can start from the UI (“Plan it first”) · light theme, black text, B612 type, a phone layout · 0.10.1: a page asks for its stylesheet and scripts by their content, so a browser that kept an older version's files does not show a new page in the old style |
 | 0.9 | Sign in with Google, for the addresses you list · `render.yaml`: the hub and PostgreSQL on Render from a Blueprint · skills and the other CLIs' own folders (`.agents/`, `.qoder/`, `.opencode/`, Copilot's instruction files) now count as agent configuration: an agent's change to them waits for you · a README section that draws the whole flow |
 | 0.8 | Tokens kept as hashes · limits on calls, wrong tokens and request size · `/metrics` · task lists no longer carry every task's diff · `azure-messaging` starter (Service Bus, Event Hubs) with licence acceptance left to a person · the hub, command line, SDK and MCP server run on Windows · output that is not UTF-8, a CLI that cannot be started and a prompt too long to hand over are outcomes, not crashes · MIT licence file · CI on Python 3.10 to 3.14, macOS and Windows |
 | 0.8.1 | `agentcollab pilot`: a first run in one command, with a report · each agent CLI is started so that it can edit in its task's worktree and nowhere else (plainly started, all four refuse every edit) · a headless `claude` no longer runs hooks and MCP servers found in the repository · an agent's change to any CLI's configuration or instruction files waits for a person · a review's verdict is its last verdict line · the hub's own notices are not answered with a model run · a branch GitHub would not delete is said out loud |
@@ -727,7 +727,7 @@ A database from an earlier version is upgraded when the hub starts: new tables a
 ## Development
 
 ```bash
-pip install -e ".[dev,postgres]" && pytest     # 224 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
+pip install -e ".[dev,postgres]" && pytest     # 225 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
 AGENTCOLLAB_TEST_DATABASE_URL=postgresql://user:pw@127.0.0.1:5432/agentcollab_test pytest   # the same suite + 7 more on PostgreSQL
 AGENTCOLLAB_TEST_DOCKER=1 pytest tests/test_sandbox.py                                      # + 12 on real Docker
 ```
