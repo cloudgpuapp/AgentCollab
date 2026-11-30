@@ -24,6 +24,7 @@ button.bad { border-color: var(--bad); color: var(--bad); }
 button.quiet { border: 0; background: none; padding: 0; color: var(--muted); font-size: 12px; text-decoration: underline; }
 input, textarea, select { padding: 7px 9px; width: 100%; }
 h3 { font-size: 14px; margin: 0 0 10px; }
+h3 button { font-size: 12px; font-weight: 400; margin-left: 8px; padding: 2px 8px; }
 h4 { font-size: 13px; margin: 0 0 8px; }
 p { margin: 0 0 8px; }
 pre { background: var(--well); border: 1px solid var(--line); border-radius: 6px; padding: 8px; overflow: auto; font-size: 12px; }

@@ -22,7 +22,21 @@ document.body.addEventListener("htmx:afterSwap", (e) => {
 document.body.addEventListener("htmx:afterSettle", (e) => {
   const to = ((e.detail || {}).target || {}).id;
   if (to === "panel" || to === "msgs") bottom();
+  if (to === "sidebar") waitingCount();
 });
+// How many things wait for a person: in the tab's title, and as a notification when the tab is not in front.
+let waited = -1;
+function waitingCount() {
+  const badge = document.querySelector("#sidebar a.item .badge"), n = badge ? parseInt(badge.textContent, 10) || 0 : 0;
+  document.title = (n ? "(" + n + ") " : "") + "AgentCollab";
+  const can = "Notification" in window;
+  if (can && waited >= 0 && n > waited && document.hidden && Notification.permission === "granted")
+    new Notification("AgentCollab needs you", { body: n + " waiting for your answer", tag: "agentcollab" });
+  waited = n;
+  const ask = document.querySelector("#sidebar .notify");
+  if (ask) ask.classList.toggle("hidden", !(can && Notification.permission === "default"));
+}
+window.addEventListener("load", waitingCount);
 document.body.addEventListener("htmx:sseBeforeMessage", () => setTimeout(bottom, 30));
 window.addEventListener("load", bottom);
 </script>{% endblock %}

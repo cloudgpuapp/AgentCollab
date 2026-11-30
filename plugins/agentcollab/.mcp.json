@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "agentcollab": {
+      "command": "agentcollab",
+      "args": [
+        "mcp"
+      ],
+      "env": {
+        "AGENTCOLLAB_URL": "${AGENTCOLLAB_URL}",
+        "AGENTCOLLAB_TOKEN": "${AGENTCOLLAB_TOKEN}",
+        "AGENTCOLLAB_CLIENT": "claude-code-plugin"
+      }
+    }
+  }
+}

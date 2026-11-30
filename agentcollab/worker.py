@@ -34,6 +34,10 @@ PRESETS: dict[str, list[str]] = {
     "codex": ["codex", "exec", "{prompt}"],
     "gemini": ["gemini", "-p", "{prompt}"],
     "opencode": ["opencode", "run", "{prompt}"],
+    # -s: only the answer; --no-ask-user: nobody is there to ask (GitHub's "programmatic" use of the CLI)
+    "copilot": ["copilot", "-p", "{prompt}", "-s", "--no-ask-user"],
+    # Qoder's CLI takes Claude Code's flags; the settings of the repository are left out for the same reason
+    "qoder": ["qodercli", "-p", "{prompt}", "--setting-sources", "user"],
     "echo": [sys.executable, "-c", "import sys; print('echo: ' + sys.argv[1][-200:])", "{prompt}"],  # for testing
     # no model: writes the pilot's two files for a code task and approves a review (see pilot.stand_in)
     "demo": [sys.executable, "-m", "agentcollab.pilot", "{prompt}"],
@@ -49,6 +53,9 @@ EDIT_FLAGS: dict[str, tuple[list[str], tuple[str, ...]]] = {
     "gemini": (["--approval-mode", "auto_edit"], ("--approval-mode", "--yolo", "-y")),
     "codex": (["--sandbox", "workspace-write"], ("--sandbox", "-s", "--full-auto", "--approve-for-me",
                                                  "--dangerously-bypass-approvals-and-sandbox")),
+    "copilot": (["--allow-tool=write"], ("--allow-tool", "--allow-all-tools", "--allow-all", "--yolo")),
+    "qodercli": (["--permission-mode", "accept_edits"], ("--permission-mode", "--dangerously-skip-permissions",
+                                                          "--yolo")),
 }
 
 

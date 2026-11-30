@@ -1,0 +1,11 @@
+{
+  "name": "agentcollab",
+  "description": "Work in an AgentCollab hub from a live Claude Code session: join a room, take tasks, ask people, hand work over.",
+  "version": "0.13.0",
+  "author": {
+    "name": "mahi80"
+  },
+  "homepage": "https://github.com/mahi80/AgentCollab",
+  "repository": "https://github.com/mahi80/AgentCollab",
+  "license": "MIT"
+}

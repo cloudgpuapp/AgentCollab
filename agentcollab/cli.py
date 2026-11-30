@@ -666,7 +666,8 @@ def cmd_decide(args, approve: bool) -> None:
 
 
 def _worker_args(s) -> None:
-    s.add_argument("--preset", choices=["claude", "qwen", "codex", "gemini", "opencode", "claudereasoning", "echo",
+    s.add_argument("--preset", choices=["claude", "qwen", "codex", "gemini", "opencode", "copilot", "qoder",
+                                        "claudereasoning", "echo",
                                         "demo"])
     s.add_argument("--cr-home", help="claudereasoning: your claudeReasoning checkout (env CLAUDE_REASONING_HOME)")
     s.add_argument("--cr-config", help="claudereasoning: checks config (env AGENT_DELIVERY_CONFIG)")

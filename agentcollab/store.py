@@ -30,6 +30,7 @@ RUNTIMES: dict[str, tuple[str, str]] = {
     "qoder-cli": ("alibaba", "terminal"),
     "qwen-code": ("alibaba", "terminal"),
     "gemini-cli": ("google", "terminal"),
+    "copilot-cli": ("github", "terminal"),
     "cursor": ("cursor", "ide"),
     "opencode": ("opencode", "terminal"),
     "claude-reasoning": ("self-hosted", "terminal"),   # github.com/mahi80/claudeReasoning on open models

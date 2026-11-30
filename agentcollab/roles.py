@@ -154,7 +154,7 @@ ROLES: dict[str, dict] = {
 # Ready-made teams: who is on them, and which CLI each runs on by default. The names can be prefixed, the CLI
 # changed; a review is always done by a different tool than the one that wrote the change.
 PRESET_RUNTIME = {"claude": "claude-code", "codex": "codex-cli", "qwen": "qwen-code", "gemini": "gemini-cli",
-                  "opencode": "opencode"}
+                  "opencode": "opencode", "copilot": "copilot-cli", "qoder": "qoder-cli"}
 TIER_PRESET = {"strong": "claude", "standard": "qwen", "light": "gemini"}
 TEAMS: dict[str, dict] = {
     "pair": {"title": "Coder and reviewer",

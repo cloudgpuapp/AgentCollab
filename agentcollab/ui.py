@@ -49,7 +49,7 @@ KIND_WORDS = {"question": "❓ Question", "merge": "🔀 Merge", "plan": "🗺�
               "policy": "⚠️ Policy", "artifact": "📄 Document", "generic": "🛂 Approval",
               "permission": "🔐 Permission"}
 RUNTIMES = ["claude-code", "claude-desktop", "claude-code-ide", "codex-cli", "codex-app", "codex-ide", "qwen-code",
-            "qoder", "qoder-cli", "gemini-cli", "cursor", "opencode", "claude-reasoning", "custom"]
+            "qoder", "qoder-cli", "gemini-cli", "copilot-cli", "cursor", "opencode", "claude-reasoning", "custom"]
 
 
 def ago(t: float | None) -> str:
@@ -597,19 +597,56 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
             return HTMLResponse(f'<p style="color:var(--bad)">{escape(err(status, body))}</p>')
         return HTMLResponse(render("modal_agent_token.html", agent=body["agent"], token=body["token"]))
 
-    async def started(request: Request, made: list[dict], ws: str, machine: str = "") -> HTMLResponse:
+    async def started(request: Request, made: list[dict], ws: str, machine: str = "",
+                      project: str = "") -> HTMLResponse:
         """What registering agents ends with: a machine's daemon starts their workers, or (no daemon) their
         tokens and the commands that start them."""
         if machine:     # the daemon gets each its own token, so the ones made here are not shown
             for m in made:
                 await api(request, "PUT", f"/api/fleet/{quote(m['agent']['name'], safe='')}", json={
                     "machine": machine, "preset": m["preset"], "ask_permission": m["preset"] == "claude"})
-            return HTMLResponse(render("modal_team.html", made=made, url="", error=None, machine=machine))
+            return HTMLResponse(render("modal_team.html", made=made, url="", error=None, machine=machine,
+                                       project=project))
         for m in made:
             m["start"] = (f"AGENTCOLLAB_TOKEN={m['token']} agentcollab worker --preset {m['preset']} --repo ."
                           + (f" --workspace {ws}" if ws else "")
                           + (" --ask-permission" if m["preset"] == "claude" else ""))
-        return HTMLResponse(render("modal_team.html", made=made, url=public_url(request), error=None))
+        return HTMLResponse(render("modal_team.html", made=made, url=public_url(request), error=None,
+                                   project=project))
+
+    @app.post("/ui/projects", include_in_schema=False)
+    async def new_project(request: Request, name: str = Form(...), repo: str = Form(...), team: str = Form(""),
+                          start: str = Form(""), requirement: str = Form(""), ci: str = Form("")):
+        """A project in one go: its repository and room, a team if one was picked, and what it should build."""
+        from .roles import library
+        need(request, mutate=True)
+        name, repo, requirement = name.strip(), repo.strip(), requirement.strip()
+
+        def again(why: str) -> HTMLResponse:
+            return HTMLResponse(render(
+                "modal_new_project.html", lib=library(), error=why,
+                v={"name": name, "repo": repo, "team": team, "requirement": requirement},
+                machines=[m for m in store.list_machines() if m["online"]]))
+        status, body = await api(request, "POST", "/api/workspaces", json={"name": name, "repo": repo,
+                                                                          "ci_required": bool(ci)})
+        if status >= 400:
+            return again(err(status, body))
+        made = []
+        if team:
+            status, body = await api(request, "POST", "/api/library/team", json={
+                "team": team, "workspace": name, "prefix": f"{name}-"})
+            if status >= 400:       # the project is there; say what did not happen
+                return again(f"Project {name} was created, but its team was not: {err(status, body)}")
+            made = body["agents"]
+        if requirement:
+            title = requirement.splitlines()[0][:80]
+            await api(request, "POST", "/api/requirements", json={"room": name, "title": title,
+                                                                 "detail": requirement, "workspace": name})
+        if made and not start:      # nobody starts them for you: here is how, with the way into the project
+            return await started(request, made, name, project=name)
+        if made:
+            await started(request, made, name, start)
+        return HTMLResponse("", headers={"HX-Redirect": f"/?room={quote(name)}"})
 
     @app.post("/ui/library/team", include_in_schema=False)
     async def library_team(request: Request, team: str = Form(...), ws: str = Form(""), prefix: str = Form(""),
@@ -654,6 +691,10 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
             return HTMLResponse(render("modal_new_agent.html", runtimes=RUNTIMES))
         if name == "upload-doc":
             return HTMLResponse(render("modal_upload.html", room=room, ws=room_ws(room)))
+        if name == "new-project":
+            from .roles import library
+            return HTMLResponse(render("modal_new_project.html", lib=library(), error=None, v={},
+                                       machines=[m for m in store.list_machines() if m["online"]]))
         if name == "library":
             from .roles import library
             return HTMLResponse(render("modal_library.html", lib=library(), workspaces=store.list_workspaces(),

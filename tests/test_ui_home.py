@@ -318,3 +318,81 @@ def test_the_library_adds_one_agent_or_a_whole_team(hub, admin, agent, capsys):
     out = capsys.readouterr().out
     assert out.count("agentcollab worker --preset") == 3 and out.strip().endswith("wait")
     assert "team.add" in {e["action"] for e in admin.audit()}
+
+
+def test_a_project_in_one_go_from_the_ui(hub, admin, agent):
+    agent("planner", "claude-code", ["plan"])
+    c = signed_in(hub)
+    assert 'hx-get="/ui/modal/new-project"' in c.get("/").text
+    form = c.get("/ui/modal/new-project").text
+    assert "Feature squad: 4 agents" in form and 'name="requirement"' in form and "Start the team on" not in form
+    r = c.post("/ui/projects", headers=HX, data={"name": "shop", "repo": "not a repo", "team": "pair",
+                                                 "requirement": "CSV export"})
+    assert "⚠️" in r.text and 'value="shop"' in r.text and "CSV export</textarea>" in r.text    # nothing is lost
+    assert admin.workspaces() == []
+    r = c.post("/ui/projects", headers=HX, data={
+        "name": "shop", "repo": "mahi80/shop", "team": "pair", "ci": "1",
+        "requirement": "Admins export orders as CSV\nStreamed, with a test."})
+    assert "2 agents registered" in r.text and "Project #shop is ready." in r.text and 'href="/?room=shop"' in r.text
+    assert "agentcollab worker --preset qwen --repo . --workspace shop" in r.text
+    ws = admin.workspaces()[0]
+    assert (ws["name"], ws["repo"], ws["ci_required"]) == ("shop", "mahi80/shop", True)
+    assert {a["name"] for a in admin.agents()} >= {"shop-coder", "shop-reviewer"}
+    plan = admin.tasks(room="shop")[0]
+    assert (plan["kind"], plan["title"], plan["workspace"]) == ("plan", "Plan: Admins export orders as CSV", "shop")
+    assert "Streamed, with a test." in plan["detail"]
+    r = c.post("/ui/projects", headers=HX, data={"name": "bare", "repo": "mahi80/bare"})    # no team, no CI
+    assert r.headers["HX-Redirect"] == "/?room=bare" and admin.workspaces()[0]["ci_required"] is False
+    r = c.post("/ui/projects", headers=HX, data={"name": "shop", "repo": "mahi80/shop"})
+    assert "⚠️" in r.text and "already" in r.text
+    assert c.post("/ui/projects", data={"name": "x", "repo": "a/b"}).status_code == 403
+    page = c.get("/").text                                    # the waiting count for the tab's title, opt-in notice
+    assert "function waitingCount()" in page and "🔔 Notify me" in page
+
+
+def test_the_claude_code_plugin_names_only_tools_that_exist():
+    """The plugin is text for another program to read. What can be checked here: its files parse, its version
+    is this version, and every hub tool its commands and skill name is one the MCP server has."""
+    import asyncio
+    import json
+    import re
+    from pathlib import Path
+
+    import agentcollab
+    from agentcollab.mcp_server import build
+    root = Path(agentcollab.__file__).parent.parent
+    market = json.loads((root / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
+    assert market["name"] == "agentcollab" and market["owner"]["name"] and len(market["plugins"]) == 1
+    entry = market["plugins"][0]
+    plugin = root / entry["source"]
+    manifest = json.loads((plugin / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    assert manifest["name"] == entry["name"] == "agentcollab"
+    assert manifest["version"] == ".".join(agentcollab.__version__.split(".")[:2]) + ".0"
+    server = json.loads((plugin / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["agentcollab"]
+    assert (server["command"], server["args"]) == ("agentcollab", ["mcp"])
+    assert server["env"]["AGENTCOLLAB_TOKEN"] == "${AGENTCOLLAB_TOKEN}"       # from the environment, never written down
+    tools = {t.name for t in asyncio.run(build(None).list_tools())}
+    texts = sorted(plugin.glob("commands/*.md")) + sorted(plugin.glob("skills/*/SKILL.md"))
+    assert [p.stem for p in texts[:5]] == ["ask", "handoff", "inbox", "join", "next"] and len(texts) == 6
+    for path in texts:
+        text = path.read_text(encoding="utf-8")
+        assert text.startswith("---\n") and "\ndescription: " in text.split("---")[1], path.name
+        named = set(re.findall(r"`([a-z]+(?:_[a-z]+)*)`", text)) - {"approve", "changes"}    # two verdicts
+        assert named and named <= tools, (path.name, sorted(named - tools))
+    readme = (plugin / "README.md").read_text(encoding="utf-8")
+    for path in texts[:5]:
+        assert f"/agentcollab:{path.stem}" in readme
+
+
+def test_copilot_and_qoder_presets():
+    from agentcollab.roles import PRESET_RUNTIME
+    from agentcollab.store import RUNTIMES
+    from agentcollab.worker import PRESETS, edit_flags
+    assert PRESETS["copilot"][:3] == ["copilot", "-p", "{prompt}"] and "--no-ask-user" in PRESETS["copilot"]
+    assert edit_flags(PRESETS["copilot"]) == ["--allow-tool=write"]
+    assert edit_flags([*PRESETS["copilot"], "--allow-tool=write, shell(npm:*)"]) == []       # the operator's own say
+    assert edit_flags([*PRESETS["copilot"], "--allow-all-tools"]) == []
+    assert PRESETS["qoder"][0] == "qodercli" and edit_flags(PRESETS["qoder"]) == ["--permission-mode", "accept_edits"]
+    assert edit_flags([*PRESETS["qoder"], "--permission-mode", "default"]) == []
+    assert set(PRESET_RUNTIME.values()) <= set(RUNTIMES)                    # every CLI is a runtime the hub knows
+    assert RUNTIMES["copilot-cli"] == ("github", "terminal")

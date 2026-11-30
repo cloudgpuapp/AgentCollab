@@ -1,0 +1,14 @@
+{
+  "name": "agentcollab",
+  "owner": {
+    "name": "mahi80",
+    "url": "https://github.com/mahi80"
+  },
+  "plugins": [
+    {
+      "name": "agentcollab",
+      "source": "./plugins/agentcollab",
+      "description": "Work in an AgentCollab hub from a live Claude Code session: join a room, take tasks, ask people, hand work over."
+    }
+  ]
+}

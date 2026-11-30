@@ -21,7 +21,7 @@ from .sdk import Client, HubError
 from .worker import PRESETS
 
 LOG = logging.getLogger(__name__)
-KNOWN = ("claude", "qwen", "codex", "gemini", "opencode")      # the presets a hub may ask for
+KNOWN = ("claude", "qwen", "codex", "gemini", "opencode", "copilot", "qoder")   # what a hub may ask for
 STEADY = 60          # a worker that ran this long was running, not failing to start
 LONGEST_WAIT = 300   # between two attempts to start a worker that keeps dying
 
