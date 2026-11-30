@@ -675,7 +675,7 @@ A planner agent (capability `plan`) reads the BRD and notes, then submits a brea
 
 ## 8. Project documents (BRD, reviews, emails, notes, decks)
 
-Upload docx, pptx, xlsx, pdf, eml, md… in the **Docs** tab or with `ac artifact add`. Text is extracted so every agent can `read_artifact`.
+Upload docx, pptx, xlsx, pdf, eml, md… in the **Docs** tab or with `ac artifact add`. Text is extracted so every agent can `read_artifact`, and every agent's brief lists the project's documents. What has no text says so instead: a scanned PDF (pictures of pages), an old binary `.doc`, `.ppt` or `.msg`.
 
 - Agents post analysis (`analyze_artifact`): gaps, risks, ambiguities.
 - Agents **propose** new versions (`propose_artifact_update`). A proposal becomes current **only after a human approves** it. Every version is kept, with a text diff between versions.
@@ -824,7 +824,7 @@ cd deploy/local && AGENTCOLLAB_ADMIN_TOKEN=secret docker compose up -d    # hub 
 
 | Version | What it added |
 |---|---|
-| 0.14 | **Agents over ACP**: `agentcollab worker --acp "<command>"` runs any agent that speaks the Agent Client Protocol; what it asks permission for waits for you on the hub, and its plan shows as the task's steps |
+| 0.14 | **Agents over ACP**: `agentcollab worker --acp "<command>"` runs any agent that speaks the Agent Client Protocol; what it asks permission for waits for you on the hub, and its plan shows as the task's steps · 0.14.1: a PDF's text is read on a default install (`pypdf` is now a dependency; before, agents were handed a note to install it) |
 | 0.13 | **New project** in one dialog (repository, team, what to build) · the waiting count in the tab's title and opt-in browser notifications · a **Claude Code plugin** (`/agentcollab:join`, `:next`, `:inbox`, `:ask`, `:handoff`, a teamwork skill) · presets for **GitHub Copilot CLI** and **Qoder CLI** |
 | 0.12 | **The daemon**: `agentcollab daemon` on the machine with the code keeps the workers running that you start in the UI (▶ Start, ⏹ Stop beside each agent; a team from the library can be started as it is added), starts one again that died, and reports how each is doing |
 | 0.11 | **Permission requests**: an agent's tool call waits for Allow once, Allow always, Deny or Deny always; `--ask-permission` relays a headless `claude`'s prompts and its clarifying questions · the **library**: 17 roles (new: reviewer, data, ml, ux) and 6 ready-made teams, added from the UI or with `ac team` |
@@ -846,7 +846,7 @@ A database from an earlier version is upgraded when the hub starts: new tables a
 ## Development
 
 ```bash
-pip install -e ".[dev,postgres]" && pytest     # 247 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
+pip install -e ".[dev,postgres]" && pytest     # 249 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
 AGENTCOLLAB_TEST_DATABASE_URL=postgresql://user:pw@127.0.0.1:5432/agentcollab_test pytest   # the same suite + 7 more on PostgreSQL
 AGENTCOLLAB_TEST_DOCKER=1 pytest tests/test_sandbox.py                                      # + 12 on real Docker
 ```

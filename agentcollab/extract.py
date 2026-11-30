@@ -1,7 +1,7 @@
 """Text extraction for project artifacts so agents can read them: BRDs, review docs, emails, notes, decks.
 
 Dependency-free for docx/pptx/xlsx/eml/text (Office files are zip + XML; we pull text runs with regexes rather
-than parsing untrusted XML). PDF uses pypdf when installed.
+than parsing untrusted XML). PDF uses pypdf (a scanned PDF is pictures: it has no text to read).
 """
 
 from __future__ import annotations
