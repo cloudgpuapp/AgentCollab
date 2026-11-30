@@ -215,6 +215,17 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
         r = store.get_room(room)
         return r["workspace"] if r else None
 
+    def side_ctx(side_error: str | None = None) -> dict:
+        """What the list of agents shows beside each: where it is asked to run, and how that is going."""
+        view = store.fleet_view()
+        return {"fleet_of": {f["agent"]: f for f in view["agents"]}, "side_error": side_error,
+                "machines_online": [m for m in view["machines"] if m["online"]]}
+
+    def side(me: dict, room: str, side_error: str | None = None) -> HTMLResponse:
+        return HTMLResponse(render("sidebar.html", me=me, room=room, rooms=store.list_rooms(),
+                                   agents=store.list_agents(), pending=len(store.list_approvals("pending")),
+                                   **side_ctx(side_error)))
+
     def waiting(room: str | None = None) -> list[dict]:
         """What waits for a person, the longest wait first: approvals and questions, here or everywhere."""
         out = [a for a in reversed(store.list_approvals("pending")) if not room or a["room"] == room]
@@ -244,7 +255,7 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
         # a room where somebody waits for you comes first, then the one that moved last
         cards.sort(key=lambda c: (-c["waiting"], -(c["last"]["created_at"] if c["last"] else 0), c["name"]))
         return {"me": me, "home": True, "room": "", "error": error, "rooms": rooms, "cards": cards,
-                "waiting": needs, "pending": len(needs), "agents": store.list_agents()}
+                "waiting": needs, "pending": len(needs), "agents": store.list_agents(), **side_ctx()}
 
     async def work_ctx(request: Request, room: str, ws: str | None) -> dict:
         from .sdlc import STAGE_KEYS
@@ -301,6 +312,7 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
             ctx["twin"] = (await api(request, "GET", f"/api/workspaces/{ws}/twin"))[1] if ws else None
         elif tab == "live":
             ctx["sessions"] = store.list_sessions()
+            ctx["machines"] = store.list_machines()
         elif tab == "locks":
             ctx["locks"] = store.list_locks()
         elif tab == "audit":
@@ -332,7 +344,7 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
             busy = store.list_tasks(room=room) or any(a["room"] == room for a in store.list_approvals("pending"))
             tab = "work" if busy else "chat"
         ctx = await panel_ctx(request, me, tab, room)
-        ctx.update(rooms=store.list_rooms(), room_obj=room_obj)
+        ctx.update(rooms=store.list_rooms(), room_obj=room_obj, **side_ctx())
         return HTMLResponse(render("app.html", **ctx))
 
     @app.get("/ui/home", include_in_schema=False)
@@ -412,9 +424,33 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
 
     @app.get("/ui/sidebar", include_in_schema=False)
     async def sidebar(request: Request, room: str = ""):
-        me = need(request)
-        return HTMLResponse(render("sidebar.html", me=me, room=room, rooms=store.list_rooms(),
-                                   agents=store.list_agents(), pending=len(store.list_approvals("pending"))))
+        return side(need(request), room)
+
+    @app.post("/ui/fleet/{agent}/{action}", include_in_schema=False)
+    async def fleet_action(request: Request, agent: str, action: str, room: str = ""):
+        """Start or Stop beside an agent: ask a machine's daemon to run its worker, or to stop running it."""
+        from .roles import PRESET_RUNTIME
+        me = need(request, mutate=True)
+        view = store.fleet_view()
+        row = next((f for f in view["agents"] if f["agent"] == agent), None)
+        who = store.get_agent(agent) or {}
+        online = [m["name"] for m in view["machines"] if m["online"]]
+        preset = (row or {}).get("preset") or next((p for p, r in PRESET_RUNTIME.items() if r == who.get("runtime")),
+                                                   None)
+        machine = row["machine"] if row and (row["machine"] in online or not online) else (online or [""])[0]
+        if action not in ("start", "stop"):
+            raise HTTPException(404, "unknown action")
+        if not preset:
+            return side(me, room, f"{agent} runs on {who.get('runtime', 'a tool')} that a worker cannot start. "
+                                  "Add it from the library to say which CLI it runs.")
+        if not machine:
+            return side(me, room, "No machine has a daemon running. On the machine with the code: "
+                                  "agentcollab daemon --repo .")
+        status, body = await api(request, "PUT", f"/api/fleet/{quote(agent, safe='')}", json={
+            "machine": machine, "preset": preset, "desired": "run" if action == "start" else "stop",
+            "parallel": (row or {}).get("parallel", 1),
+            "ask_permission": row["ask_permission"] if row else preset == "claude"})
+        return side(me, room, err(status, body))
 
     @app.get("/ui/panel/{tab}", include_in_schema=False)
     async def get_panel(request: Request, tab: str, room: str = "general"):
@@ -561,8 +597,14 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
             return HTMLResponse(f'<p style="color:var(--bad)">{escape(err(status, body))}</p>')
         return HTMLResponse(render("modal_agent_token.html", agent=body["agent"], token=body["token"]))
 
-    def started(request: Request, made: list[dict], ws: str) -> HTMLResponse:
-        """What registering agents ends with: their tokens, and the commands that start their workers."""
+    async def started(request: Request, made: list[dict], ws: str, machine: str = "") -> HTMLResponse:
+        """What registering agents ends with: a machine's daemon starts their workers, or (no daemon) their
+        tokens and the commands that start them."""
+        if machine:     # the daemon gets each its own token, so the ones made here are not shown
+            for m in made:
+                await api(request, "PUT", f"/api/fleet/{quote(m['agent']['name'], safe='')}", json={
+                    "machine": machine, "preset": m["preset"], "ask_permission": m["preset"] == "claude"})
+            return HTMLResponse(render("modal_team.html", made=made, url="", error=None, machine=machine))
         for m in made:
             m["start"] = (f"AGENTCOLLAB_TOKEN={m['token']} agentcollab worker --preset {m['preset']} --repo ."
                           + (f" --workspace {ws}" if ws else "")
@@ -570,17 +612,18 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
         return HTMLResponse(render("modal_team.html", made=made, url=public_url(request), error=None))
 
     @app.post("/ui/library/team", include_in_schema=False)
-    async def library_team(request: Request, team: str = Form(...), ws: str = Form(""), prefix: str = Form("")):
+    async def library_team(request: Request, team: str = Form(...), ws: str = Form(""), prefix: str = Form(""),
+                           start: str = Form("")):
         need(request, mutate=True)
         status, body = await api(request, "POST", "/api/library/team", json={
             "team": team, "workspace": ws or None, "prefix": prefix.strip()})
         if status >= 400:
             return HTMLResponse(render("modal_team.html", made=[], error=err(status, body)))
-        return started(request, body["agents"], ws)
+        return await started(request, body["agents"], ws, start)
 
     @app.post("/ui/library/agent", include_in_schema=False)
     async def library_agent(request: Request, role: str = Form(...), name: str = Form(...),
-                            preset: str = Form("qwen"), ws: str = Form("")):
+                            preset: str = Form("qwen"), ws: str = Form(""), start: str = Form("")):
         from .roles import PRESET_RUNTIME
         need(request, mutate=True)
         status, body = await api(request, "POST", "/api/agents", json={
@@ -588,7 +631,7 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
             "workspaces": [ws] if ws else []})
         if status >= 400:
             return HTMLResponse(render("modal_team.html", made=[], error=err(status, body)))
-        return started(request, [{**body, "preset": preset}], ws)
+        return await started(request, [{**body, "preset": preset}], ws, start)
 
     @app.post("/ui/docs", include_in_schema=False)
     async def upload_doc(request: Request, file: UploadFile, room: str = "general", name: str = Form(...),
@@ -613,7 +656,8 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
             return HTMLResponse(render("modal_upload.html", room=room, ws=room_ws(room)))
         if name == "library":
             from .roles import library
-            return HTMLResponse(render("modal_library.html", lib=library(), workspaces=store.list_workspaces()))
+            return HTMLResponse(render("modal_library.html", lib=library(), workspaces=store.list_workspaces(),
+                                       machines=[m for m in store.list_machines() if m["online"]]))
         raise HTTPException(404, "no such modal")
 
     @app.get("/ui/modal/plan/{aid}", include_in_schema=False)

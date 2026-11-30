@@ -1,5 +1,7 @@
 <h3 style="margin-top:0">{% if error %}⚠️ {{ error }}{% else %}{{ made|length }} agent{{ 's' if made|length != 1 else '' }} registered{% endif %}</h3>
-{% if made %}<p>Tokens are shown this once. Run this in the project's main clone, on the machine that has the CLIs:</p>
+{% if made and machine %}<p>▶ The daemon on <b>{{ machine }}</b> is starting {{ 'them' if made|length > 1 else 'it' }}. How each is doing shows beside its name; Stop and Start are there too.</p>
+<ul class="members">{% for m in made %}<li><b>{{ m.agent.name }}</b> <span class="sub">{{ m.agent.roles|join(', ') }} on {{ m.preset }}</span></li>{% endfor %}</ul>
+{% elif made %}<p>Tokens are shown this once. Run this in the project's main clone, on the machine that has the CLIs:</p>
 <pre>export AGENTCOLLAB_URL={{ url }}
 {% for m in made %}{{ m.start }}{{ ' &' if made|length > 1 else '' }}
 {% endfor %}{% if made|length > 1 %}wait{% endif %}</pre>

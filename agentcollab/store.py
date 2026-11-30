@@ -197,6 +197,24 @@ create table if not exists approvals(
     created_at real not null,
     decided_at real
 );
+create table if not exists fleet(               -- the agents a machine's daemon is asked to keep running
+    agent text primary key,
+    machine text not null,
+    preset text not null,                         -- the CLI its worker runs: claude | qwen | codex | gemini | opencode
+    parallel integer not null default 1,
+    ask_permission integer not null default 0,
+    desired text not null default 'run',          -- run | stop
+    updated_by text not null,
+    updated_at real not null
+);
+create table if not exists machines(            -- a daemon on somebody's computer, as it last reported
+    name text primary key,
+    host text not null default '',
+    version text not null default '',
+    repos text not null default '{}',             -- project -> where its clone is on that machine
+    report text not null default '[]',            -- per worker: agent, project, state, since, restarts, error
+    last_seen real not null
+);
 create table if not exists permission_rules(    -- a person's standing answer to an agent's permission requests
     id integer primary key,
     agent text not null,
@@ -359,19 +377,19 @@ def _row(r: dict | None) -> dict[str, Any] | None:
         return None
     d = dict(r)
     for k in ("capabilities", "mentions", "depends_on", "requires", "workspaces", "required_checks", "paths",
-              "violations", "roles", "options"):
+              "violations", "roles", "options", "report"):
         if k in d and isinstance(d[k], str):
             d[k] = json.loads(d[k])
     if d.get("plan"):
         d["plan"] = json.loads(d["plan"])
     if isinstance(d.get("policy"), str):
         d["policy"] = json.loads(d["policy"])
-    for k in ("deploy", "twin", "sandbox", "synced"):
+    for k in ("deploy", "twin", "sandbox", "synced", "repos"):
         if isinstance(d.get(k), str):
             d[k] = json.loads(d[k])
     if isinstance(d.get("services"), str):
         d["services"] = json.loads(d["services"])
-    for k in ("ci_required", "review_required", "pre_push_review", "has_live_diff"):
+    for k in ("ci_required", "review_required", "pre_push_review", "has_live_diff", "ask_permission"):
         if k in d:
             d[k] = bool(d[k])
     d.pop("token", None)
@@ -1456,6 +1474,58 @@ class Store:
         self._x("update approvals set status='answered', decided_by=?, reason=?, decided_at=? where id=?",
                 (by, answer, _now(), aid))
         return self.get_approval(aid)
+
+    # ---------- machines and the workers they keep running ----------
+    MACHINE_ALIVE = 30      # seconds without a report after which a machine counts as away
+
+    def set_fleet(self, agent: str, machine: str, preset: str, by: str, parallel: int = 1,
+                  ask_permission: bool = False, desired: str = "run") -> dict:
+        a = self.get_agent(agent)
+        if not a or a["kind"] != "agent":
+            raise StoreError(f"no agent {agent!r}", 404)
+        if desired not in ("run", "stop"):
+            raise StoreError("desired must be run or stop")
+        check_name(machine, "machine name")
+        self._x("delete from fleet where agent=?", (agent,))
+        self._x("insert into fleet(agent, machine, preset, parallel, ask_permission, desired, updated_by, updated_at)"
+                " values(?,?,?,?,?,?,?,?)",
+                (agent, machine, preset, parallel, int(ask_permission), desired, by, _now()))
+        return _row(self._q("select * from fleet where agent=?", (agent,))[0])
+
+    def list_fleet(self, machine: str | None = None) -> list[dict]:
+        rows = self._q("select * from fleet where machine=? order by agent", (machine,)) if machine else \
+            self._q("select * from fleet order by agent")
+        return [_row(r) for r in rows]
+
+    def remove_fleet(self, agent: str) -> None:
+        self._x("delete from fleet where agent=?", (agent,))
+
+    def machine_seen(self, name: str, host: str, version: str, repos: dict, report: list) -> dict:
+        check_name(name, "machine name")
+        self._x("delete from machines where name=?", (name,))
+        self._x("insert into machines(name, host, version, repos, report, last_seen) values(?,?,?,?,?,?)",
+                (name, host[:200], version[:40], json.dumps(repos), json.dumps(report), _now()))
+        return self.list_machines()[[m["name"] for m in self.list_machines()].index(name)]
+
+    def list_machines(self) -> list[dict]:
+        out = [_row(r) for r in self._q("select * from machines order by name")]
+        for m in out:
+            m["online"] = _now() - m["last_seen"] < self.MACHINE_ALIVE
+        return out
+
+    def fleet_view(self) -> dict:
+        """Who is asked to run where, and how each worker is doing as its machine last said."""
+        machines = self.list_machines()
+        said = {(m["name"], w.get("agent")): w for m in machines for w in m["report"] if m["online"]}
+        agents = []
+        for f in self.list_fleet():
+            w = said.get((f["machine"], f["agent"]))
+            online = any(m["name"] == f["machine"] and m["online"] for m in machines)
+            state = (w or {}).get("state") or ("waiting for the machine" if not online else
+                                               "stopped" if f["desired"] == "stop" else "starting")
+            agents.append({**f, "state": state, "error": (w or {}).get("error", ""),
+                           "restarts": (w or {}).get("restarts", 0), "since": (w or {}).get("since")})
+        return {"machines": machines, "agents": agents}
 
     # ---------- permissions ----------
     def find_rule(self, agent: str, room: str, tool: str, command: str) -> dict | None:

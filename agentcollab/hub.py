@@ -270,6 +270,21 @@ class AnswerIn(BaseModel):
     answer: str = Field(min_length=1, max_length=4000)
 
 
+class FleetIn(BaseModel):
+    machine: str                                         # the daemon that should run this agent's worker
+    preset: str                                          # the CLI: claude | qwen | codex | gemini | opencode
+    desired: str = "run"                                 # run | stop
+    parallel: int = Field(default=1, ge=1, le=8)
+    ask_permission: bool = False
+
+
+class MachineIn(BaseModel):
+    host: str = ""
+    version: str = ""
+    repos: dict[str, str] = Field(default_factory=dict)  # project -> where its clone is on that machine
+    agents: list[dict] = Field(default_factory=list, max_length=200)    # how each worker is doing
+
+
 class TeamIn(BaseModel):
     team: str                                            # a key of roles.TEAMS
     workspace: str | None = None                         # the project its agents may work in (none: any)
@@ -1663,6 +1678,40 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         return created
 
     # ---------- architect mode: roles + SDLC stage gates ----------
+    # ---------- machines: a daemon keeps the workers running that people start here ----------
+    @app.get("/api/fleet")
+    async def fleet(_: dict = Depends(principal)):
+        return store.fleet_view()
+
+    @app.put("/api/fleet/{agent}")
+    async def set_fleet(agent: str, body: FleetIn, me: dict = Depends(human)):
+        """Ask a machine's daemon to run (or stop running) this agent's worker."""
+        from .roles import PRESET_RUNTIME
+        if body.preset not in PRESET_RUNTIME:
+            raise StoreError(f"unknown CLI {body.preset!r}; known: {', '.join(PRESET_RUNTIME)}")
+        row = store.set_fleet(agent, body.machine, body.preset, me["name"], body.parallel, body.ask_permission,
+                              body.desired)
+        await log(me["name"], f"fleet.{body.desired}", agent, {"machine": body.machine, "preset": body.preset})
+        await events.emit("agent", store.get_agent(agent))
+        return row
+
+    @app.delete("/api/fleet/{agent}")
+    async def unset_fleet(agent: str, me: dict = Depends(human)):
+        store.remove_fleet(agent)
+        await log(me["name"], "fleet.remove", agent)
+        await events.emit("agent", {"name": agent})
+        return {"removed": agent}
+
+    @app.post("/api/machines/{name}/heartbeat")
+    async def machine_heartbeat(name: str, body: MachineIn, me: dict = Depends(human)):
+        """A daemon says how its workers are doing and learns which ones it should be running. It runs as the
+        operator, on the operator's machine; what it is told to run is a preset's name, never a command."""
+        before = {(m["name"], json.dumps(m["report"], sort_keys=True)) for m in store.list_machines() if m["online"]}
+        m = store.machine_seen(name, body.host, body.version, body.repos, body.agents[:200])
+        if (name, json.dumps(m["report"], sort_keys=True)) not in before:   # only a change is news
+            await events.emit("agent", {"machine": name})
+        return {"agents": store.list_fleet(name), "interval": 5}
+
     @app.get("/api/library")
     async def library_(_: dict = Depends(principal)):
         """What an operator picks from: every role as an agent to add, and the ready-made teams."""

@@ -597,6 +597,26 @@ def cmd_answer(args) -> None:
     print(f"question #{a['id']} answered: {a['reason']}")
 
 
+def cmd_daemon(args) -> None:
+    """Keep running the workers that people start from the web UI, on this machine."""
+    from . import gitutil
+    from .daemon import Daemon
+    c = _client(args)
+    if c.me()["kind"] != "human":
+        sys.exit("the daemon runs as the operator: give it the admin token (it gets each agent its own)")
+    known, repos = c.workspaces(), {}
+    for spec in args.repo or ["."]:
+        name, _, path = spec.rpartition("=")
+        path = os.path.abspath(path)
+        name = name or gitutil.detect_workspace(known, path)
+        if not name:
+            sys.exit(f"{path}: not the clone of a project on this hub. Add it (agentcollab workspace add NAME "
+                     "OWNER/REPO) or say which it is: --repo NAME=PATH")
+        repos[name] = path
+    d = Daemon(c, repos, **({"name": args.name} if args.name else {}))
+    d.run(once=args.once)
+
+
 def cmd_team(args) -> None:
     c = _client(args)
     if not args.team:
@@ -975,6 +995,12 @@ def main(argv: list[str] | None = None) -> None:
         s.add_argument("id", type=int)
         s.add_argument("--reason", default="")
         s.set_defaults(fn=lambda a, v=val: cmd_decide(a, v))
+    s = sub.add_parser("daemon", help="on the machine with the code: keep running the workers people start in the UI")
+    s.add_argument("--repo", action="append", metavar="[NAME=]PATH",
+                   help="a project's main clone here (repeatable; default: the current directory)")
+    s.add_argument("--name", help="what this machine is called on the hub (default: its host name)")
+    s.add_argument("--once", action="store_true", help="one round, then exit (workers keep running)")
+    s.set_defaults(fn=cmd_daemon)
     s = sub.add_parser("team", help="ready-made teams: list them, or register one and print how to start it")
     s.add_argument("team", nargs="?", help="pair, feature, product, platform, hardening or data-ai")
     s.add_argument("--workspace", help="the project its agents work in")

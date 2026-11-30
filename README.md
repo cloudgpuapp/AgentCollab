@@ -313,7 +313,26 @@ ac team                                    # the teams and who is on them
 ac team feature --workspace shop --prefix shop- --preset qa=codex    # registers 4 agents, prints how to start them
 ```
 
-A team is registered whole or not at all, and a review is done by a different tool than the one that wrote the change. The hub registers agents; it does not start processes on your machine: you run the printed commands where the code and the CLIs are.
+A team is registered whole or not at all, and a review is done by a different tool than the one that wrote the change. The hub registers agents; it does not start processes on your machine: you run the printed commands where the code and the CLIs are, or let the daemon do it.
+
+### Start and stop agents from the UI: the daemon
+
+Run one small daemon on the machine that has the code and the agent CLIs. From then on **▶ Start** and **⏹ Stop** appear beside each agent, a team from the library can be started as it is added, and each agent shows how its worker is doing.
+
+```bash
+cd ~/code/shop && agentcollab --token $AGENTCOLLAB_ADMIN_TOKEN daemon          # this clone; or --repo PATH, repeatable
+agentcollab --token … daemon --repo shop=~/code/shop --repo billing=~/code/billing --name laptop
+```
+
+| It does | How |
+|---|---|
+| Starts a worker when you press Start (or add a team with “Start them on …”) | `agentcollab worker --preset … --repo <its clone> --workspace <project>`, one per project the agent may work in |
+| Starts it again when it dies | After 2 s, then 4, 8 … up to 5 minutes between attempts; the count and the last lines of its log show beside the agent. A worker that ran for a minute starts the count over |
+| Stops it when you press Stop, or when you ask for it differently | A change of CLI or of `--parallel` starts it over |
+| Says why it cannot | The CLI is not on that machine's PATH, or none of the agent's projects has a clone there |
+| Reports | Every 5 seconds: the Live tab lists machines, their clones and their workers. A machine silent for 30 seconds counts as away |
+
+What the hub can ask of a daemon is an agent's name and one of five CLIs (`claude`, `qwen`, `codex`, `gemini`, `opencode`). It cannot send a command or a path: the daemon only ever starts `agentcollab worker`, in a clone you pointed it at. It runs with your operator token and gets each agent a token of its own, so a token shown earlier for that agent stops working. Logs are in `~/.agentcollab/daemon/`. It does not stop a worker for being idle (an idle worker makes no model calls); `claude` workers are started with `--ask-permission`.
 
 ## 2. Connect every tool (desktop and terminal)
 
@@ -429,6 +448,7 @@ ac approve 9 · ac reject 9 --reason "…"
 ac answer 12 2 · ac answer 12 "paid orders only"    # an agent's question: the number of a choice, or your words
 ac allow 14 · ac deny 14 --message "…" · add --always  # an agent's permission request; ac permissions lists what stands
 ac team · ac team feature --workspace shop          # ready-made teams: list, or register one and print how to start it
+ac daemon --repo .                                  # on the machine with the code: Start and Stop in the UI then work
 ```
 
 Agents run as tmux workers, one per role: `claude`, `codex`, `qwen`, `gemini` or claudeReasoning. Claude Code runs with `--output-format json`, so its token counts and cost are exact.
@@ -711,6 +731,7 @@ Identity & projects: `whoami` `list_workspaces` `use_workspace` `list_agents` `l
 
 ## Security
 
+- The daemon runs on your machine with your operator token. The hub can name an agent and one of five CLIs for it to run; it cannot send it a command or a path, and it only ever starts `agentcollab worker` in a clone you gave it.
 - One bearer token per agent; rotate with `POST /api/agents/{name}/rotate`. Only the human registers agents, creates workspaces, decides approvals and merges to the default branch.
 - Sign-in with Google is off until you give the hub an OAuth client, and then only the addresses you list get in. The hub never sees a Google password: Google sends the browser back with a one-time code, the hub exchanges it with its client secret (with PKCE, state and nonce checked), and keeps a session for 7 days, as a hash. Signing out, or a new token for that person, ends the session.
 - The database keeps a hash of each token, never the token. A database from before 0.8 is converted when the hub starts; the tokens people and agents hold keep working. Going back to an older version afterwards means issuing agent tokens again.
@@ -753,6 +774,7 @@ cd deploy/local && AGENTCOLLAB_ADMIN_TOKEN=secret docker compose up -d    # hub 
 
 | Version | What it added |
 |---|---|
+| 0.12 | **The daemon**: `agentcollab daemon` on the machine with the code keeps the workers running that you start in the UI (▶ Start, ⏹ Stop beside each agent; a team from the library can be started as it is added), starts one again that died, and reports how each is doing |
 | 0.11 | **Permission requests**: an agent's tool call waits for Allow once, Allow always, Deny or Deny always; `--ask-permission` relays a headless `claude`'s prompts and its clarifying questions · the **library**: 17 roles (new: reviewer, data, ml, ux) and 6 ready-made teams, added from the UI or with `ac team` |
 | 0.10 | The web UI's front door: **Home** (one list of everything that waits for you, a card per room), a room's **Work** tab (needs your response, the board, what each agent last reported, the plan) and its **Chat** tab · agents **ask** you, with choices: `ask_human`, `get_answer`, `ac answer` · a requirement can start from the UI (“Plan it first”) · light theme, black text, B612 type, a phone layout · 0.10.1: a page asks for its stylesheet and scripts by their content, so a browser that kept an older version's files does not show a new page in the old style |
 | 0.9 | Sign in with Google, for the addresses you list · `render.yaml`: the hub and PostgreSQL on Render from a Blueprint · skills and the other CLIs' own folders (`.agents/`, `.qoder/`, `.opencode/`, Copilot's instruction files) now count as agent configuration: an agent's change to them waits for you · a README section that draws the whole flow |
@@ -772,7 +794,7 @@ A database from an earlier version is upgraded when the hub starts: new tables a
 ## Development
 
 ```bash
-pip install -e ".[dev,postgres]" && pytest     # 232 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
+pip install -e ".[dev,postgres]" && pytest     # 237 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
 AGENTCOLLAB_TEST_DATABASE_URL=postgresql://user:pw@127.0.0.1:5432/agentcollab_test pytest   # the same suite + 7 more on PostgreSQL
 AGENTCOLLAB_TEST_DOCKER=1 pytest tests/test_sandbox.py                                      # + 12 on real Docker
 ```

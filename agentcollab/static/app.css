@@ -96,6 +96,9 @@ a.item:hover { background: var(--well); }
 .lib .card { margin: 0; }
 .members { margin: 6px 0; padding-left: 18px; }
 .start { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px; max-width: 760px; }
+label.check { display: flex; gap: 6px; align-items: center; margin-top: 8px; font-size: 13px; }
+label.check input { width: auto; }
+aside .error { margin: 6px 12px; font-size: 12px; }
 .rule { padding: 6px 0; border-top: 1px solid var(--line); margin-top: 6px; }
 details.card summary { cursor: pointer; font-weight: 700; }
 

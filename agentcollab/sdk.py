@@ -368,6 +368,30 @@ class Client:
     def answer(self, question_id: int, answer: str) -> dict:
         return self._call("POST", f"/api/questions/{question_id}/answer", json={"answer": answer})
 
+    def rotate_token(self, name: str) -> str:
+        """A new token for an agent (operator only); the old one stops working."""
+        return self._call("POST", f"/api/agents/{name}/rotate")["token"]
+
+    def fleet(self) -> dict:
+        """Machines with a daemon, and the agents they are asked to run with how each is doing."""
+        return self._call("GET", "/api/fleet")
+
+    def start_agent(self, agent: str, machine: str, preset: str, parallel: int = 1,
+                    ask_permission: bool = False) -> dict:
+        return self._call("PUT", f"/api/fleet/{agent}", json={"machine": machine, "preset": preset, "desired": "run",
+                                                             "parallel": parallel, "ask_permission": ask_permission})
+
+    def stop_agent(self, agent: str) -> dict:
+        row = next((f for f in self.fleet()["agents"] if f["agent"] == agent), None)
+        if not row:
+            raise HubError(f"{agent} is not run by a machine")
+        kept = {k: row[k] for k in ("machine", "preset", "parallel", "ask_permission")}
+        return self._call("PUT", f"/api/fleet/{agent}", json={**kept, "desired": "stop"})
+
+    def machine_heartbeat(self, name: str, host: str, version: str, repos: dict, agents: list) -> dict:
+        return self._call("POST", f"/api/machines/{name}/heartbeat", json={"host": host, "version": version,
+                                                                          "repos": repos, "agents": agents})
+
     def library(self) -> dict:
         """Every role as an agent to add, and the ready-made teams."""
         return self._call("GET", "/api/library")
