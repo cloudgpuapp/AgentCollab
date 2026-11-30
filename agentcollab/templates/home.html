@@ -5,6 +5,9 @@
 <section class="needs"><h3>{% if waiting %}🔔 {% endif %}Needs you{% if waiting %} <span class="badge">{{ waiting|length }}</span>{% endif %}</h3>
   {% if waiting %}{% with back = 'home' %}{% include "needs.html" %}{% endwith %}
   {% else %}<p class="sub">✅ Nothing is waiting for you. Approvals and agents’ questions from every room land here.</p>{% endif %}</section>
+{% if me.kind == 'human' and not (agents|selectattr('kind', 'equalto', 'agent')|list) %}<section class="start"><h3>Start with a team</h3>
+  <p>No agents are registered yet. Pick a ready-made team (or one agent), then start its workers where the code is.</p>
+  <button class="primary" hx-get="/ui/modal/library" hx-target="#modal-body">Add agents</button></section>{% endif %}
 <section><h3>Give the team work</h3>
   <form class="assign" hx-post="/ui/tasks?back=home" hx-target="#home" hx-swap="outerHTML">
     <input name="title" placeholder="What needs doing?" aria-label="What needs doing" required>

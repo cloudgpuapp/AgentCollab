@@ -16,14 +16,14 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Web
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
-from . import __version__, gitutil, metrics
+from . import __version__, gitutil, metrics, permissions
 from . import sandbox as sandboxes
 from .atlassian import Confluence, Jira
 from .db import DatabaseUnavailable, is_postgres
 from .github import GitHub, GitHubError, verify_signature
 from .limits import Failures, Gate, Rate, retry_after
 from .signin import Google
-from .store import Store, StoreError
+from .store import Store, StoreError, check_name
 from .twin import Twin, check_config
 
 STATIC = Path(__file__).parent / "static"
@@ -268,6 +268,25 @@ class QuestionIn(BaseModel):
 
 class AnswerIn(BaseModel):
     answer: str = Field(min_length=1, max_length=4000)
+
+
+class TeamIn(BaseModel):
+    team: str                                            # a key of roles.TEAMS
+    workspace: str | None = None                         # the project its agents may work in (none: any)
+    prefix: str = Field(default="", max_length=24)       # "shop-" makes shop-architect, shop-backend, …
+    presets: dict[str, str] = Field(default_factory=dict)   # member name -> CLI, where not the team's default
+
+
+class PermissionIn(BaseModel):
+    tool: str = Field(min_length=1, max_length=200)      # as the agent's own tool is called: Bash, Write, …
+    input: dict = Field(default_factory=dict)            # what the tool would be called with
+    room: str | None = None                              # default: the task's room, else general
+    task_id: int | None = None
+
+
+class PermissionDecideIn(BaseModel):
+    decision: str                                        # allow_once | allow_always | deny_once | deny_always
+    message: str = Field(default="", max_length=2000)    # what the agent is told, most useful with a denial
 
 
 class MemoryIn(BaseModel):
@@ -1644,6 +1663,39 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         return created
 
     # ---------- architect mode: roles + SDLC stage gates ----------
+    @app.get("/api/library")
+    async def library_(_: dict = Depends(principal)):
+        """What an operator picks from: every role as an agent to add, and the ready-made teams."""
+        from .roles import library
+        return library()
+
+    @app.post("/api/library/team")
+    async def add_team(body: TeamIn, me: dict = Depends(human)):
+        """Register a ready-made team: one agent per member, each with its roles. Tokens are shown this once."""
+        from .roles import PRESET_RUNTIME, TEAMS
+        if body.team not in TEAMS:
+            raise StoreError(f"no team {body.team!r}; known: {', '.join(TEAMS)}", 404)
+        if body.workspace:
+            store.require_workspace(body.workspace)
+        unknown = sorted(set(body.presets.values()) - set(PRESET_RUNTIME))
+        if unknown:
+            raise StoreError(f"unknown CLI {unknown[0]!r}; known: {', '.join(PRESET_RUNTIME)}")
+        names = [check_name(body.prefix + n, "agent name") for n, _, _ in TEAMS[body.team]["members"]]
+        taken = [n for n in names if store.get_agent(n)]
+        if taken:       # all or none: half a team is of no use to anyone
+            raise StoreError(f"already registered: {', '.join(taken)}. Give the team a prefix.", 409)
+        made = []
+        for (member, roles, default), name in zip(TEAMS[body.team]["members"], names):   # noqa: B905  same length
+            preset = body.presets.get(member, default)
+            agent, token = store.register_agent(name, PRESET_RUNTIME[preset], [], "agent",
+                                                workspaces=[body.workspace] if body.workspace else [], roles=roles)
+            if body.workspace and store.get_room(body.workspace):
+                store.join_room(body.workspace, name)
+            await events.emit("agent", agent)
+            made.append({"agent": agent, "token": token, "preset": preset})
+        await log(me["name"], "team.add", body.team, {"agents": names, "workspace": body.workspace})
+        return {"team": body.team, "workspace": body.workspace, "agents": made}
+
     @app.get("/api/roles")
     async def roles_(_: dict = Depends(principal)):
         from .roles import ROLES, TIER_HINT
@@ -2054,6 +2106,49 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         await events.emit("approval", a)
         await say(a["room"], f"💬 @{a['requester']} answer to #{aid}: {a['reason']}", sender=me["name"])
         return a
+
+    @app.post("/api/permissions")
+    async def ask_permission(body: PermissionIn, me: dict = Depends(principal)):
+        """An agent asks whether it may make a tool call it cannot make on its own. A standing answer decides at
+        once (status approved or rejected, no id); otherwise it waits for a person like any approval."""
+        task = store.require_task(body.task_id) if body.task_id is not None else None
+        room = store.require_room(body.room or (task["room"] if task else "general"))["name"]
+        line = permissions.summary(body.tool, body.input)
+        rule = store.find_rule(me["name"], room, body.tool, permissions.command_of(body.input))
+        if rule:
+            await log(me["name"], f"permission.{rule['behavior']}", f"rule:{rule['id']}", {"what": line[:200]})
+            return {"id": None, "kind": "permission", "room": room, "action": line, "rule": rule["id"],
+                    "status": "approved" if rule["behavior"] == "allow" else "rejected",
+                    "decided_by": rule["created_by"],
+                    "reason": f"standing answer #{rule['id']}: {rule['behavior']} {rule['pattern'] or body.tool}"}
+        a = store.request_approval(room, me["name"], line, permissions.detail(body.input), kind="permission",
+                                   task_id=body.task_id, ref=body.tool, options=[permissions.scope(body.input)])
+        await log(me["name"], "permission.asked", f"approval:{a['id']}", {"what": line[:200]})
+        await events.emit("approval", a)
+        await say(room, f"🔐 Permission #{a['id']} @here: {me['name']} wants to use {line}", sender=me["name"])
+        return a
+
+    @app.post("/api/permissions/{aid}/decide")
+    async def decide_permission(aid: int, body: PermissionDecideIn, me: dict = Depends(human)):
+        a, rule = store.decide_permission(aid, me["name"], body.decision, body.message)
+        await log(me["name"], f"permission.{body.decision}", f"approval:{aid}", {"rule": rule["id"] if rule else None})
+        await events.emit("approval", a)
+        always = f" from now on ({rule['pattern'] or rule['tool']})" if rule else ""
+        await say(a["room"], f"🔐 Permission #{aid} {'allowed ✅' if a['status'] == 'approved' else 'denied ⛔'}"
+                             f"{always} @{a['requester']}" + (f": {body.message}" if body.message else ""),
+                  sender=me["name"])
+        return {**a, "rule": rule}
+
+    @app.get("/api/permissions/rules")
+    async def permission_rules(_: dict = Depends(principal)):
+        return store.list_rules()
+
+    @app.delete("/api/permissions/rules/{rid}")
+    async def remove_permission_rule(rid: int, me: dict = Depends(human)):
+        store.delete_rule(rid)
+        await log(me["name"], "permission.rule_removed", f"rule:{rid}")
+        await events.emit("approval", {"rule": rid})
+        return {"removed": rid}
 
     @app.get("/api/approvals/{aid}")
     async def approval(aid: int, wait: float = Query(0, ge=0, le=60), _: dict = Depends(principal)):

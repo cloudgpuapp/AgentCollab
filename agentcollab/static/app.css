@@ -92,6 +92,12 @@ a.item:hover { background: var(--well); }
 .answer { display: flex; gap: 6px; margin-top: 8px; }
 .answer input { flex: 1; min-width: 0; }
 .answer button { flex: none; }
+.lib { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); gap: 10px; align-items: start; margin-bottom: 16px; }
+.lib .card { margin: 0; }
+.members { margin: 6px 0; padding-left: 18px; }
+.start { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px; max-width: 760px; }
+.rule { padding: 6px 0; border-top: 1px solid var(--line); margin-top: 6px; }
+details.card summary { cursor: pointer; font-weight: 700; }
 
 /* ---- the board: one strip per task, in the lane its state puts it in ---- */
 .board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 12px; align-items: start; }

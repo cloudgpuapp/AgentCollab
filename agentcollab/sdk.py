@@ -368,6 +368,34 @@ class Client:
     def answer(self, question_id: int, answer: str) -> dict:
         return self._call("POST", f"/api/questions/{question_id}/answer", json={"answer": answer})
 
+    def library(self) -> dict:
+        """Every role as an agent to add, and the ready-made teams."""
+        return self._call("GET", "/api/library")
+
+    def add_team(self, team: str, workspace: str | None = None, prefix: str = "",
+                 presets: dict[str, str] | None = None) -> dict:
+        """Register a ready-made team (operator only). Each agent's token is in the result, this once."""
+        return self._call("POST", "/api/library/team", json={"team": team, "workspace": workspace, "prefix": prefix,
+                                                             "presets": presets or {}})
+
+    def request_permission(self, tool: str, tool_input: dict | None = None, room: str | None = None,
+                           task_id: int | None = None) -> dict:
+        """Ask whether a tool call may run. 'status' is approved or rejected at once when a person's standing
+        answer covers it; while it is pending, wait_for_approval(id) returns the person's decision."""
+        return self._call("POST", "/api/permissions", json={"tool": tool, "input": tool_input or {}, "room": room,
+                                                            "task_id": task_id})
+
+    def decide_permission(self, request_id: int, decision: str, message: str = "") -> dict:
+        """decision: allow_once | allow_always | deny_once | deny_always."""
+        return self._call("POST", f"/api/permissions/{request_id}/decide",
+                          json={"decision": decision, "message": message})
+
+    def permission_rules(self) -> list[dict]:
+        return self._call("GET", "/api/permissions/rules")
+
+    def remove_permission_rule(self, rule_id: int) -> dict:
+        return self._call("DELETE", f"/api/permissions/rules/{rule_id}")
+
     def approvals(self, status: str | None = None) -> list[dict]:
         return self._call("GET", "/api/approvals", params={"status": status} if status else {})
 

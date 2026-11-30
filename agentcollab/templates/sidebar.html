@@ -2,7 +2,7 @@
 <a class="item{{ '' if room else ' active' }}" href="/">🏠 Home{% if pending %} <span class="badge">{{ pending }}</span>{% endif %}</a>
 <h2>Rooms <button hx-get="/ui/modal/new-room" hx-target="#modal-body" title="New room" aria-label="New room">+</button></h2>
 {% for r in rooms %}<a class="item{{ ' active' if r.name == room else '' }}" href="/?room={{ r.name|urlencode }}"># {{ r.name }}{% if r.workspace %} <span class="pill">project</span>{% endif %}</a>{% endfor %}
-<h2>Agents {% if me.kind == 'human' %}<button hx-get="/ui/modal/new-agent" hx-target="#modal-body" title="Register an agent" aria-label="Register an agent">+</button>{% endif %}</h2>
+<h2>Agents {% if me.kind == 'human' %}<button hx-get="/ui/modal/library" hx-target="#modal-body" title="Add agents: a team or one" aria-label="Add agents">+</button>{% endif %}</h2>
 {% for a in agents %}<div class="item who" title="{{ a.capabilities|join(', ') }}"><span class="dot {{ a.status }}"></span>
   <div>{{ a.name }}<div class="sub">{{ a.runtime }}, {{ a.status }}</div></div></div>{% endfor %}
 <h2>You</h2><div class="item who"><span class="dot online"></span><div>{{ me.name }}

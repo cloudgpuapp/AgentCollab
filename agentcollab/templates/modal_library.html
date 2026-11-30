@@ -1,0 +1,19 @@
+<h3 style="margin-top:0">Add agents</h3>
+<p class="sub">Pick a ready-made team or one agent. Each gets its role, a name and a token; you start it on the machine that has the code.</p>
+<h4>A team</h4><div class="lib">{% for t in lib.teams %}<form class="card" hx-post="/ui/library/team" hx-target="#modal-body">
+  <header><b>{{ t.title }}</b><span class="sub">{{ t.members|length }} agents</span></header>
+  <p class="sub">{{ t.about }}</p>
+  <ul class="members">{% for m in t.members %}<li><b>{{ m.name }}</b> <span class="sub">{{ m.roles|join(', ') }} on {{ m.preset }}</span></li>{% endfor %}</ul>
+  <input type="hidden" name="team" value="{{ t.key }}">
+  <div class="row"><select name="ws" aria-label="Project"><option value="">Any project</option>{% for w in workspaces %}<option>{{ w.name }}</option>{% endfor %}</select>
+  <input name="prefix" placeholder="Name prefix, e.g. shop-" aria-label="Name prefix" pattern="[A-Za-z0-9_.\-]*"></div>
+  <div class="row"><button class="primary">Add this team</button></div></form>{% endfor %}</div>
+<h4>One agent</h4><div class="lib">{% for a in lib.agents %}<form class="card" hx-post="/ui/library/agent" hx-target="#modal-body">
+  <header><b>{{ a.title }}</b><span class="pill">{{ a.tier }}</span></header>
+  <p class="sub">{{ a.about }}</p><p class="sub">Done when: {{ a.done }}</p>
+  <input type="hidden" name="role" value="{{ a.role }}">
+  <div class="row"><input name="name" value="{{ a.role }}" aria-label="Agent name" required pattern="[A-Za-z0-9_.\-]+">
+  <select name="preset" aria-label="CLI">{% for p in lib.presets %}<option{% if p == a.preset %} selected{% endif %}>{{ p }}</option>{% endfor %}</select>
+  <select name="ws" aria-label="Project"><option value="">Any project</option>{% for w in workspaces %}<option>{{ w.name }}</option>{% endfor %}</select></div>
+  <div class="row"><button class="primary">Add {{ a.role }}</button></div></form>{% endfor %}</div>
+<p class="sub">A tool that is not a hands-off worker (Claude Desktop, an IDE)? <a hx-get="/ui/modal/new-agent" hx-target="#modal-body">Register it by hand</a>.</p>

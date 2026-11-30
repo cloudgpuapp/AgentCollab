@@ -147,6 +147,7 @@ def cmd_worker(args) -> None:
     w = Worker(
         client=client, command=command, rooms=args.room or [], cwd=args.cwd or args.repo, timeout=args.timeout,
         require_approval=args.require_approval, max_agent_hops=args.max_hops, mcp=args.mcp,
+        ask_permission=args.ask_permission,
         repo=args.repo, workspace=args.workspace, parallel=args.parallel, checks=args.checks,
         supervisor=args.command == "orchestrate", adapter=adapter, poll_wait=args.poll,
     )
@@ -429,6 +430,11 @@ def cmd_approvals(args) -> None:
         print(f"{BOLD}#{a['id']}{RESET} [{a['kind']}] {a['action']}  {DIM}by {a['requester']}{RESET}")
         for line in (a["detail"] or "").splitlines()[:12]:
             print(f"    {line}")
+        if a["kind"] == "permission":       # allowed or denied, once or from now on
+            reach = a["options"][0] if a["options"] and a["options"][0] else a["ref"]
+            print(f"    {DIM}allow {a['id']} | deny {a['id']} --message … | add --always for every “{reach}” "
+                  f"by {a['requester']} in #{a['room']}{RESET}")
+            continue
         if a["kind"] == "question":         # answered, not approved: in words, or by the number of a choice
             for i, choice in enumerate(a["options"], 1):
                 print(f"    {i}. {choice}")
@@ -591,6 +597,49 @@ def cmd_answer(args) -> None:
     print(f"question #{a['id']} answered: {a['reason']}")
 
 
+def cmd_team(args) -> None:
+    c = _client(args)
+    if not args.team:
+        lib = c.library()
+        for t in lib["teams"]:
+            print(f"{BOLD}{t['key']}{RESET}  {t['title']}: {t['about']}")
+            for m in t["members"]:
+                print(f"    {m['name']}  {DIM}{', '.join(m['roles'])} on {m['preset']}{RESET}")
+        print(f"\n{DIM}agentcollab team KEY --workspace PROJECT [--prefix shop-] [--preset MEMBER=CLI]{RESET}")
+        return
+    presets = dict(p.split("=", 1) for p in args.preset or [])
+    made = c.add_team(args.team, args.workspace, args.prefix, presets)
+    print(f"export AGENTCOLLAB_URL={args.url or os.environ.get('AGENTCOLLAB_URL', '')}")
+    for m in made["agents"]:
+        print(f"AGENTCOLLAB_TOKEN={m['token']} agentcollab worker --preset {m['preset']} --repo ."
+              + (f" --workspace {args.workspace}" if args.workspace else "")
+              + (" --ask-permission" if m["preset"] == "claude" else "") + " &")
+    print("wait")
+
+
+def cmd_permit(args, allow: bool) -> None:
+    decision = ("allow" if allow else "deny") + ("_always" if args.always else "_once")
+    a = _client(args).decide_permission(args.id, decision, args.message)
+    rule = a.get("rule")
+    print(f"permission #{a['id']} {a['status']}" + (f"; standing answer #{rule['id']}: {rule['behavior']} "
+                                                   f"{rule['pattern'] or rule['tool']} for {rule['agent']} in "
+                                                   f"#{rule['room']}" if rule else ""))
+
+
+def cmd_permissions(args) -> None:
+    c = _client(args)
+    if args.remove:
+        c.remove_permission_rule(args.remove)
+        print(f"standing answer #{args.remove} removed")
+        return
+    rules = c.permission_rules()
+    for r in rules:
+        print(f"{BOLD}#{r['id']}{RESET} {r['behavior']} {r['tool']}" + (f" “{r['pattern']}”" if r["pattern"] else "")
+              + f"  {DIM}{r['agent']} in #{r['room']}, by {r['created_by']}{RESET}")
+    if not rules:
+        print("no standing answers: every permission request waits for you")
+
+
 def cmd_decide(args, approve: bool) -> None:
     a = _client(args).decide(args.id, approve, args.reason)
     print(f"approval #{a['id']} {a['status']}")
@@ -616,6 +665,9 @@ def _worker_args(s) -> None:
     s.add_argument("--poll", type=float, default=20, help="seconds to wait for a mention before looking for a "
                                                           "task again (default 20)")
     s.add_argument("--mcp", action="store_true", help="give the CLI the agentcollab MCP tools (claude preset)")
+    s.add_argument("--ask-permission", action="store_true",
+                   help="what the CLI may not do on its own (a shell command, say) waits for your Allow or Deny on "
+                        "the hub instead of being refused (claude preset; includes --mcp)")
     s.add_argument("--require-approval", action="store_true", help="ask a human before running each task")
     s.add_argument("--max-hops", type=int, default=6, help="stop agent-to-agent ping-pong after N messages")
     s.add_argument("--once", action="store_true", help="one iteration, then exit")
@@ -923,6 +975,21 @@ def main(argv: list[str] | None = None) -> None:
         s.add_argument("id", type=int)
         s.add_argument("--reason", default="")
         s.set_defaults(fn=lambda a, v=val: cmd_decide(a, v))
+    s = sub.add_parser("team", help="ready-made teams: list them, or register one and print how to start it")
+    s.add_argument("team", nargs="?", help="pair, feature, product, platform, hardening or data-ai")
+    s.add_argument("--workspace", help="the project its agents work in")
+    s.add_argument("--prefix", default="", help="put before each agent's name, e.g. shop-")
+    s.add_argument("--preset", action="append", metavar="MEMBER=CLI", help="run a member on another CLI")
+    s.set_defaults(fn=cmd_team)
+    for verb, val in (("allow", True), ("deny", False)):
+        s = sub.add_parser(verb, help=f"{verb} an agent's permission request (listed by `approvals`)")
+        s.add_argument("id", type=int)
+        s.add_argument("--always", action="store_true", help="and every request like it from that agent in that room")
+        s.add_argument("--message", default="", help="what the agent is told")
+        s.set_defaults(fn=lambda a, v=val: cmd_permit(a, v))
+    s = sub.add_parser("permissions", help="your standing answers to permission requests; --remove ID")
+    s.add_argument("--remove", type=int, metavar="ID")
+    s.set_defaults(fn=cmd_permissions)
     s = sub.add_parser("answer", help="answer a question an agent asked (listed by `approvals`)")
     s.add_argument("id", type=int)
     s.add_argument("answer", nargs="+", help="your answer, or the number of one of the question's choices")

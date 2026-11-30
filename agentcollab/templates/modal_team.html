@@ -1,0 +1,8 @@
+<h3 style="margin-top:0">{% if error %}⚠️ {{ error }}{% else %}{{ made|length }} agent{{ 's' if made|length != 1 else '' }} registered{% endif %}</h3>
+{% if made %}<p>Tokens are shown this once. Run this in the project's main clone, on the machine that has the CLIs:</p>
+<pre>export AGENTCOLLAB_URL={{ url }}
+{% for m in made %}{{ m.start }}{{ ' &' if made|length > 1 else '' }}
+{% endfor %}{% if made|length > 1 %}wait{% endif %}</pre>
+<table class="grid"><tr><th>Agent</th><th>Roles</th><th>CLI</th><th>Token</th></tr>
+{% for m in made %}<tr><td><b>{{ m.agent.name }}</b></td><td>{{ m.agent.roles|join(', ') }}</td><td>{{ m.preset }}</td><td><code>{{ m.token }}</code></td></tr>{% endfor %}</table>
+<p class="sub">Each worker takes the tasks its roles fit, in its own git worktree. A <code>claude</code> worker started with <code>--ask-permission</code> sends what it may not do on its own to 🔔 Needs you.</p>{% endif %}

@@ -262,3 +262,59 @@ def test_board_helpers():
 @pytest.mark.parametrize("path", ["/ui/question/1/answer", "/ui/tasks?back=home"])
 def test_writes_need_a_person_signed_in(hub, path):
     assert httpx.post(f"{hub}{path}", data={"title": "x", "text": "x"}, headers=HX).status_code == 401
+
+
+def test_the_library_adds_one_agent_or_a_whole_team(hub, admin, agent, capsys):
+    from agentcollab import cli
+    from agentcollab.roles import ROLES, TEAMS
+    from agentcollab.sdk import Client, HubError
+    lib = admin.library()
+    assert [a["role"] for a in lib["agents"]] == list(ROLES) and len(lib["agents"]) == 17
+    assert [t["key"] for t in lib["teams"]] == list(TEAMS) and len(lib["teams"]) == 6
+    for t in lib["teams"]:                                  # every member's roles exist and its CLI is known
+        for m in t["members"]:
+            assert set(m["roles"]) <= set(ROLES) and m["preset"] in lib["presets"], (t["key"], m)
+    c = signed_in(hub)
+    home = c.get("/").text
+    assert "Start with a team" in home and 'hx-get="/ui/modal/library"' in home     # nobody registered yet
+    modal = c.get("/ui/modal/library").text
+    assert "Feature squad" in modal and "Code reviewer" in modal and modal.count('hx-post="/ui/library/team"') == 6
+
+    admin.create_workspace("shop", "mahi80/shop")
+    r = c.post("/ui/library/team", data={"team": "feature", "ws": "shop", "prefix": "shop-"}, headers=HX)
+    assert "4 agents registered" in r.text and "export AGENTCOLLAB_URL=" + hub in r.text
+    assert "agentcollab worker --preset claude --repo . --workspace shop --ask-permission &amp;" in r.text
+    assert "agentcollab worker --preset qwen --repo . --workspace shop &amp;" in r.text
+    team = {a["name"]: a for a in admin.agents() if a["name"].startswith("shop-")}
+    assert sorted(team) == ["shop-architect", "shop-backend", "shop-frontend", "shop-qa"]
+    assert team["shop-architect"]["runtime"] == "claude-code" and "plan" in team["shop-architect"]["capabilities"]
+    assert team["shop-backend"]["workspaces"] == ["shop"] and "role:backend" in team["shop-backend"]["capabilities"]
+    assert "shop-qa" in next(r for r in admin.rooms() if r["name"] == "shop")["members"]
+    token = r.text.split("AGENTCOLLAB_TOKEN=")[1].split(" ")[0]                     # a token that works
+    assert Client(hub, token).me()["name"] == "shop-architect"
+    assert "Start with a team" not in c.get("/").text
+    r = c.post("/ui/library/team", data={"team": "feature", "ws": "shop", "prefix": "shop-"}, headers=HX)
+    assert "⚠️ already registered: shop-architect" in r.text and len(admin.agents()) == 5   # all or none
+    r = c.post("/ui/library/agent", data={"role": "reviewer", "name": "rev", "preset": "codex", "ws": ""},
+               headers=HX)
+    assert "1 agent registered" in r.text and "--preset codex --repo ." in r.text and "&amp;" not in r.text
+    rev = next(a for a in admin.agents() if a["name"] == "rev")
+    assert rev["runtime"] == "codex-cli" and "review" in rev["capabilities"] and rev["roles"] == ["reviewer"]
+    assert c.post("/ui/library/team", data={"team": "pair"}).status_code == 403     # a write needs htmx's header
+
+    with pytest.raises(HubError, match="403"):
+        agent("x").add_team("pair")                                                 # the operator's to do
+    with pytest.raises(HubError, match="no team"):
+        admin.add_team("nope")
+    with pytest.raises(HubError, match="unknown CLI"):
+        admin.add_team("pair", presets={"coder": "emacs"})
+    made = admin.add_team("pair", prefix="p-", presets={"coder": "gemini"})
+    assert [(m["agent"]["name"], m["preset"]) for m in made["agents"]] == [("p-coder", "gemini"),
+                                                                           ("p-reviewer", "claude")]
+    cli.main(["--url", hub, "--token", ADMIN, "team"])
+    listed = capsys.readouterr().out
+    assert "hardening" in listed and "Security and performance pass: " in listed and "perf on qwen" in listed
+    cli.main(["--url", hub, "--token", ADMIN, "team", "hardening", "--workspace", "shop", "--prefix", "h-"])
+    out = capsys.readouterr().out
+    assert out.count("agentcollab worker --preset") == 3 and out.strip().endswith("wait")
+    assert "team.add" in {e["action"] for e in admin.audit()}

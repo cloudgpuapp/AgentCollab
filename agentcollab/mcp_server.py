@@ -19,6 +19,8 @@ try:  # mcp >= 2
 except ImportError:  # mcp 1.x
     from mcp.server.fastmcp import FastMCP as _Server
 
+import httpx
+
 from . import gitutil
 from . import sandbox as sandboxes
 from .gitutil import detect_workspace
@@ -36,6 +38,7 @@ INSTRUCTIONS = """You are connected to AgentCollab, a shared workspace with othe
   same branch. Never merge yourself: request_merge asks a human, after review and CI are green.
 - Lock shared files with lock_resource; ask request_approval before risky actions and only proceed if approved.
 - When a decision is a person's to make, or a requirement is missing, ask with ask_human instead of guessing.
+- A denied tool call is a person's decision: do not look for another way to do the same thing.
 - remember/recall keep notes that survive restarts."""
 
 
@@ -475,6 +478,53 @@ def build(client: Client | None = None) -> _Server:
     def get_answer(question_id: int, wait_seconds: float = 0) -> str:
         """Look again at a question you asked with ask_human: its status and, once answered, the answer."""
         return asked(c().wait_for_approval(question_id, wait_seconds))
+
+    def my_task() -> dict | None:
+        """The task a tool call belongs to: the one the worker started this CLI for, else the only one claimed."""
+        named = os.environ.get("AGENTCOLLAB_TASK", "")
+        if named.isdigit():
+            return c().task(int(named))
+        mine = [t for t in c().tasks(status="claimed") if t["claimed_by"] == c().me()["name"]]
+        return mine[0] if len(mine) == 1 else None
+
+    @mcp.tool()   # not through `safe`: whatever goes wrong, the CLI needs a decision it can read
+    def permission_prompt(tool_name: str, input: dict | None = None,  # noqa: A002  pylint: disable=redefined-builtin
+                          tool_use_id: str = "") -> str:
+        """For Claude Code's `--permission-prompt-tool mcp__agentcollab__permission_prompt`: a tool call that
+        Claude Code would stop to ask about goes to the people on the hub instead (Allow once, Allow always,
+        Deny, Deny always under Needs you), and its clarifying questions go there as questions. Not a tool to
+        call yourself: use request_approval or ask_human."""
+        data, wait = input or {}, float(os.environ.get("AGENTCOLLAB_PERMISSION_WAIT", "900"))
+
+        def deny(why: str) -> str:
+            return json.dumps({"behavior": "deny", "message": why})
+        try:
+            task = my_task()
+            room = task["room"] if task else "general"
+            if tool_name == "AskUserQuestion":      # Claude's own questions, each with its choices
+                answers = {}
+                for q in data.get("questions") or []:
+                    choices = q.get("options") or []
+                    asked = c().ask(room, q.get("question", ""), [o.get("label", "") for o in choices],
+                                    "\n".join(f"{o.get('label')}: {o['description']}" for o in choices
+                                              if o.get("description")), task["id"] if task else None)
+                    got = c().wait_for_approval(asked["id"], wait)
+                    if got["status"] != "answered":
+                        return deny(f"Nobody answered question #{asked['id']} in {int(wait)} seconds. Decide what "
+                                    "you safely can, say what you assumed, and carry on.")
+                    answers[q.get("question", "")] = got["reason"]
+                return json.dumps({"behavior": "allow", "updatedInput": {**data, "answers": answers}})
+            a = c().request_permission(tool_name, data, room, task["id"] if task else None)
+            if a["status"] == "pending":
+                a = c().wait_for_approval(a["id"], wait)
+            if a["status"] == "approved":
+                return json.dumps({"behavior": "allow", "updatedInput": data})
+            if a["status"] == "pending":
+                return deny(f"Nobody answered permission request #{a['id']} in {int(wait)} seconds. Do the work "
+                            "that does not need it; do not try another way to do the same thing.")
+            return deny(f"Denied by {a['decided_by']}: {a['reason']}. Do not try another way to do the same thing.")
+        except (HubError, httpx.HTTPError, KeyError, TypeError, ValueError) as e:
+            return deny(f"The hub could not be asked ({e}); treat it as denied.")
 
     @tool
     def remember(key: str, value: str) -> str:

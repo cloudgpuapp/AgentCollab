@@ -15,6 +15,7 @@ import time
 from typing import Any
 
 from .db import add_missing_columns, connect, schema_columns
+from .permissions import DECISIONS, SAID, allows, denies
 
 # runtime -> (vendor, surface). Desktop and terminal versions of one tool are separate agents.
 RUNTIMES: dict[str, tuple[str, str]] = {
@@ -186,15 +187,25 @@ create table if not exists approvals(
     requester text not null,
     action text not null,
     detail text not null default '',
-    kind text not null default 'generic',         -- generic | merge | plan | artifact | policy | stage | question
-    options text not null default '[]',           -- a question's choices; empty: any answer
-    ref text,                                     -- e.g. the workspace a stage approval is for
+    kind text not null default 'generic',         -- generic|merge|plan|artifact|policy|stage|question|permission
+    options text not null default '[]',           -- a question's choices; a permission: how far "always" reaches
+    ref text,                                     -- the workspace of a stage approval; the tool of a permission
     task_id integer,
     status text not null default 'pending',
     decided_by text,
     reason text,
     created_at real not null,
     decided_at real
+);
+create table if not exists permission_rules(    -- a person's standing answer to an agent's permission requests
+    id integer primary key,
+    agent text not null,
+    room text not null,
+    tool text not null,
+    pattern text not null default '',             -- a command's first words ("git push"); '' = every use of the tool
+    behavior text not null,                       -- allow | deny
+    created_by text not null,
+    created_at real not null
 );
 create table if not exists artifacts(           -- project documents: BRD, reviews, emails, notes, decks
     id integer primary key,
@@ -1445,6 +1456,46 @@ class Store:
         self._x("update approvals set status='answered', decided_by=?, reason=?, decided_at=? where id=?",
                 (by, answer, _now(), aid))
         return self.get_approval(aid)
+
+    # ---------- permissions ----------
+    def find_rule(self, agent: str, room: str, tool: str, command: str) -> dict | None:
+        """The standing answer that covers this tool call, if a person gave one. A deny wins over an allow."""
+        rows = [_row(r) for r in self._q(
+            "select * from permission_rules where agent=? and room=? and tool=? order by id", (agent, room, tool))]
+        for behavior, covers in (("deny", denies), ("allow", allows)):
+            for r in rows:
+                if r["behavior"] == behavior and covers(r["pattern"], command):
+                    return r
+        return None
+
+    def list_rules(self) -> list[dict]:
+        return [_row(r) for r in self._q("select * from permission_rules order by id desc")]
+
+    def delete_rule(self, rid: int) -> None:
+        if not self._x("delete from permission_rules where id=?", (rid,)):
+            raise StoreError(f"no standing answer {rid}", 404)
+
+    def decide_permission(self, aid: int, by: str, decision: str, message: str = "") -> tuple[dict, dict | None]:
+        """A person's answer to a permission request. "Always" also becomes a standing answer for that agent,
+        that room and that tool (for a command: what begins the same way)."""
+        a = self.get_approval(aid)
+        if not a or a["kind"] != "permission":
+            raise StoreError(f"no permission request {aid}", 404)
+        if a["status"] != "pending":
+            raise StoreError(f"permission request {aid} is already {a['status']}", 409)
+        if decision not in DECISIONS:
+            raise StoreError(f"decision must be one of {', '.join(DECISIONS)}")
+        allow, rule = decision.startswith("allow"), None
+        if decision.endswith("always"):
+            rid = self._insert(
+                "insert into permission_rules(agent, room, tool, pattern, behavior, created_by, created_at)"
+                " values(?,?,?,?,?,?,?)",
+                (a["requester"], a["room"], a["ref"] or "", (a["options"] or [""])[0], "allow" if allow else "deny",
+                 by, _now()))
+            rule = _row(self._q("select * from permission_rules where id=?", (rid,))[0])
+        self._x("update approvals set status=?, decided_by=?, reason=?, decided_at=? where id=?",
+                ("approved" if allow else "rejected", by, message.strip() or SAID[decision], _now(), aid))
+        return self.get_approval(aid), rule
 
     def pending_merge_approval(self, task_id: int) -> dict | None:
         r = self._q("select * from approvals where kind='merge' and task_id=? and status='pending'", (task_id,))

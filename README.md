@@ -173,6 +173,7 @@ The sandbox is `docker compose` on the machine of the worker that holds the task
 | The go-live gate | The production deploy |
 | A blocking finding: a secret, a protected path, agent configuration, an accepted licence, the token budget | The task is paused. You let it continue, or have the change undone |
 | A task that keeps failing: 3 sandbox runs in a row without a pass, or 3 failed attempts | It is paused or blocked until you look |
+| A tool call an agent may not make on its own, when its worker runs with `--ask-permission` | That call: allow or deny it, once or from now on |
 | What an agent asks you: a choice between two designs, a requirement that is missing | The agent, for as long as it chose to wait; then it carries on with what does not depend on the answer |
 | What comes from outside: a page edited in Confluence, a story labelled in Jira | It arrives as a proposed version, or as a plan to approve |
 
@@ -272,6 +273,47 @@ An agent that cannot decide something asks instead of guessing: a choice between
 | Anything else | `POST /api/questions` and `POST /api/questions/{id}/answer` |
 
 The answer is also posted in the room with an @mention of the agent that asked, so it reaches an agent that had stopped waiting. Up to 8 choices; an answer in your own words is always allowed. Only a person can answer, and a question is answered, never approved. Asking and answering are in the audit log. A hands-off worker's `claude` has these tools when the worker runs with `--mcp`; every tool connected through the MCP bridge has them.
+
+### Agents ask before they act
+
+What an agent's CLI may not do on its own (a shell command, an edit outside its mode) can wait for you instead of being refused. It shows under 🔔 Needs you with the tool, the command or file, and four answers:
+
+| Answer | What happens |
+|---|---|
+| **Allow once** | This call runs |
+| **Allow always** | This call runs, and so does every later one like it by that agent in that room, without asking |
+| **Deny** | This call does not run. You can say what to do instead; the agent is told |
+| **Deny always** | Neither does any later one like it |
+
+“Like it” is narrow on purpose. For a command it is the program and its subcommand: allowing `git push origin main` always allows `git push …`, not `git …`. An allow never covers a command that chains another behind it (`git push; rm -rf /` asks again); a deny covers every part of a chained command. For any other tool it is every use of that tool. Your standing answers are listed in the Approvals tab and by `ac permissions`, and each can be removed.
+
+| Who | How |
+|---|---|
+| A hands-off `claude` worker | `agentcollab worker --preset claude --ask-permission …`: Claude Code is started with `--permission-prompt-tool`, so what it would stop to ask goes to the hub. Its own clarifying questions arrive as [questions](#agents-ask-you-answer) with their choices |
+| Any other agent or tool | `client.request_permission(tool, input)` or `POST /api/permissions`, then wait as for an approval |
+| You | The four buttons in the UI · `ac allow 14` · `ac deny 14 --message "use the clean script"` · add `--always` |
+
+If nobody answers within 15 minutes (`AGENTCOLLAB_PERMISSION_WAIT`, seconds) the call is denied and the agent is told to carry on with what does not need it. The relay answers in the form Claude Code documents for this flag (allow with the tool's input, or deny with a message), and tests hold it to that form; it has not been run against a real `claude` yet.
+
+### Add agents: a library and ready-made teams
+
+The `+` next to Agents (and Home, while nobody is registered) opens the library: 17 roles and 6 teams. Adding one registers the agents with their roles and shows the commands that start their workers; `ac team` does the same in a terminal.
+
+| Team | Members (default CLI) |
+|---|---|
+| `pair`: coder and reviewer | coder (qwen), reviewer (claude) |
+| `feature`: feature squad | architect (claude), backend (qwen), frontend (codex), qa (gemini) |
+| `product`: full product team | architect + cloud (claude), backend + dba (qwen), frontend + mobile (codex), devops + network + iam (qwen), secops + reviewer (claude), qa + perf (gemini), writer + ux (gemini) |
+| `platform`: cloud and platform | cloud (claude), devops + network (qwen), iam (codex), secops (claude) |
+| `hardening`: security and performance pass | secops (claude), perf (qwen), qa (codex) |
+| `data-ai`: data and AI | architect (claude), data + dba (qwen), ml (codex), reviewer + qa (gemini) |
+
+```bash
+ac team                                    # the teams and who is on them
+ac team feature --workspace shop --prefix shop- --preset qa=codex    # registers 4 agents, prints how to start them
+```
+
+A team is registered whole or not at all, and a review is done by a different tool than the one that wrote the change. The hub registers agents; it does not start processes on your machine: you run the printed commands where the code and the CLIs are.
 
 ## 2. Connect every tool (desktop and terminal)
 
@@ -385,6 +427,8 @@ ac read 3                # print a project document
 ac stage shop · ac advance shop · ac trace shop · ac progress · ac recover
 ac approve 9 · ac reject 9 --reason "…"
 ac answer 12 2 · ac answer 12 "paid orders only"    # an agent's question: the number of a choice, or your words
+ac allow 14 · ac deny 14 --message "…" · add --always  # an agent's permission request; ac permissions lists what stands
+ac team · ac team feature --workspace shop          # ready-made teams: list, or register one and print how to start it
 ```
 
 Agents run as tmux workers, one per role: `claude`, `codex`, `qwen`, `gemini` or claudeReasoning. Claude Code runs with `--output-format json`, so its token counts and cost are exact.
@@ -655,15 +699,15 @@ A worker hands the CLI its prompt as one argument, and an operating system limit
 | `gemini` | `gemini -p …` | `--approval-mode auto_edit` |
 | `codex` | `codex exec …` | `--sandbox workspace-write` |
 
-That lets an agent change files, not run commands (Codex runs them inside its own sandbox). Tests are run by the worker: `--checks "<command>"` before every push, and the project's sandbox. To let the CLI itself run something, say so in `--extra`, for example `--extra "--allowedTools 'Bash(python -m pytest *)'"` for `claude`; a command line that already sets the permission mode, the approval mode or the sandbox is left as it is. `--mcp` gives `claude` the hub's tools; allow them with `--extra "--allowedTools 'mcp__agentcollab__*'"`.
+That lets an agent change files, not run commands (Codex runs them inside its own sandbox). Tests are run by the worker: `--checks "<command>"` before every push, and the project's sandbox. To let the CLI itself run something, say so in `--extra`, for example `--extra "--allowedTools 'Bash(python -m pytest *)'"` for `claude`; a command line that already sets the permission mode, the approval mode or the sandbox is left as it is. `--mcp` gives `claude` the hub's tools; allow them with `--extra "--allowedTools 'mcp__agentcollab__*'"`. `--ask-permission` (which includes `--mcp` and allows the hub's tools) sends what `claude` may not do on its own to you instead of refusing it: see [Agents ask before they act](#agents-ask-before-they-act).
 
 `--setting-sources user` is there because a headless `claude` otherwise runs the hooks in the repository's `.claude/settings.json` and starts the servers in its `.mcp.json` without asking, and in a worktree those files are whatever an earlier change left there. The policy engine also stops an agent's change to any CLI's configuration or instruction files for a person to look at.
 
 Give headless CLIs the narrowest permissions that work, and avoid skip-all/yolo modes outside a sandbox. `examples/run_team.sh` starts a hub plus two workers in tmux.
 
-## MCP tools (59)
+## MCP tools (60)
 
-Identity & projects: `whoami` `list_workspaces` `use_workspace` `list_agents` `list_sessions` · Shared state: `get_brief` `record_decision` `checkpoint` `progress_report` · Rooms: `list_rooms` `create_room` `join_room` `send_message` `read_messages` `check_inbox` · Planning: `new_requirement` `submit_plan` · Tasks: `create_task` `list_tasks` `start_task` `claim_task` `complete_task` `split_task` `release_task` · Docs: `list_artifacts` `read_artifact` `analyze_artifact` `propose_artifact_update` `add_artifact` · GitHub: `open_pr` `submit_internal_mr` `sync_pr` `get_pr_diff` `view_changes` `submit_review` `merge_gates` `request_merge` `deploy` · Sandbox: `sandbox_up` `sandbox_run` `sandbox_down` `sandbox_verify` `sandbox_starter` · Twin: `twin_status` `twin_sync` · Orchestrator: `pause_task` `resume_task` · Architect mode: `list_roles` `project_stage` `advance_stage` `traceability` · Coordination: `lock_resource` `unlock_resource` `list_locks` `request_approval` `ask_human` `get_answer` `remember` `recall`
+Identity & projects: `whoami` `list_workspaces` `use_workspace` `list_agents` `list_sessions` · Shared state: `get_brief` `record_decision` `checkpoint` `progress_report` · Rooms: `list_rooms` `create_room` `join_room` `send_message` `read_messages` `check_inbox` · Planning: `new_requirement` `submit_plan` · Tasks: `create_task` `list_tasks` `start_task` `claim_task` `complete_task` `split_task` `release_task` · Docs: `list_artifacts` `read_artifact` `analyze_artifact` `propose_artifact_update` `add_artifact` · GitHub: `open_pr` `submit_internal_mr` `sync_pr` `get_pr_diff` `view_changes` `submit_review` `merge_gates` `request_merge` `deploy` · Sandbox: `sandbox_up` `sandbox_run` `sandbox_down` `sandbox_verify` `sandbox_starter` · Twin: `twin_status` `twin_sync` · Orchestrator: `pause_task` `resume_task` · Architect mode: `list_roles` `project_stage` `advance_stage` `traceability` · Coordination: `lock_resource` `unlock_resource` `list_locks` `request_approval` `ask_human` `get_answer` `remember` `recall` · For Claude Code's `--permission-prompt-tool`: `permission_prompt`
 
 ## Security
 
@@ -709,6 +753,7 @@ cd deploy/local && AGENTCOLLAB_ADMIN_TOKEN=secret docker compose up -d    # hub 
 
 | Version | What it added |
 |---|---|
+| 0.11 | **Permission requests**: an agent's tool call waits for Allow once, Allow always, Deny or Deny always; `--ask-permission` relays a headless `claude`'s prompts and its clarifying questions · the **library**: 17 roles (new: reviewer, data, ml, ux) and 6 ready-made teams, added from the UI or with `ac team` |
 | 0.10 | The web UI's front door: **Home** (one list of everything that waits for you, a card per room), a room's **Work** tab (needs your response, the board, what each agent last reported, the plan) and its **Chat** tab · agents **ask** you, with choices: `ask_human`, `get_answer`, `ac answer` · a requirement can start from the UI (“Plan it first”) · light theme, black text, B612 type, a phone layout · 0.10.1: a page asks for its stylesheet and scripts by their content, so a browser that kept an older version's files does not show a new page in the old style |
 | 0.9 | Sign in with Google, for the addresses you list · `render.yaml`: the hub and PostgreSQL on Render from a Blueprint · skills and the other CLIs' own folders (`.agents/`, `.qoder/`, `.opencode/`, Copilot's instruction files) now count as agent configuration: an agent's change to them waits for you · a README section that draws the whole flow |
 | 0.8 | Tokens kept as hashes · limits on calls, wrong tokens and request size · `/metrics` · task lists no longer carry every task's diff · `azure-messaging` starter (Service Bus, Event Hubs) with licence acceptance left to a person · the hub, command line, SDK and MCP server run on Windows · output that is not UTF-8, a CLI that cannot be started and a prompt too long to hand over are outcomes, not crashes · MIT licence file · CI on Python 3.10 to 3.14, macOS and Windows |
@@ -727,7 +772,7 @@ A database from an earlier version is upgraded when the hub starts: new tables a
 ## Development
 
 ```bash
-pip install -e ".[dev,postgres]" && pytest     # 225 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
+pip install -e ".[dev,postgres]" && pytest     # 232 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
 AGENTCOLLAB_TEST_DATABASE_URL=postgresql://user:pw@127.0.0.1:5432/agentcollab_test pytest   # the same suite + 7 more on PostgreSQL
 AGENTCOLLAB_TEST_DOCKER=1 pytest tests/test_sandbox.py                                      # + 12 on real Docker
 ```

@@ -46,7 +46,8 @@ LANE = {"open": "todo", "claimed": "doing", "mr_review": "review", "review": "re
         "done": "done", "merged": "done"}
 SHOWN = {"done": 6}
 KIND_WORDS = {"question": "❓ Question", "merge": "🔀 Merge", "plan": "🗺️ Plan", "stage": "🚦 Stage gate",
-              "policy": "⚠️ Policy", "artifact": "📄 Document", "generic": "🛂 Approval"}
+              "policy": "⚠️ Policy", "artifact": "📄 Document", "generic": "🛂 Approval",
+              "permission": "🔐 Permission"}
 RUNTIMES = ["claude-code", "claude-desktop", "claude-code-ide", "codex-cli", "codex-app", "codex-ide", "qwen-code",
             "qoder", "qoder-cli", "gemini-cli", "cursor", "opencode", "claude-reasoning", "custom"]
 
@@ -280,6 +281,7 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
         elif tab == "tasks":
             ctx["tasks"] = list(reversed(store.list_tasks(room=room)))
         elif tab == "approvals":
+            ctx["rules"] = store.list_rules()
             aps = store.list_approvals()
             for a in aps:
                 a["artifact"] = store.version_for_approval(a["id"]) if a["kind"] == "artifact" else None
@@ -477,6 +479,20 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
         status, body = await api(request, "POST", f"/api/questions/{aid}/answer", json={"answer": said})
         return await back_to(request, me, back, room, err(status, body), "work")
 
+    @app.post("/ui/permission/{aid}/decide", include_in_schema=False)
+    async def decide_permission(request: Request, aid: int, decision: str, room: str = "general",
+                                back: str = "work"):
+        me = need(request, mutate=True)
+        status, body = await api(request, "POST", f"/api/permissions/{aid}/decide", json={
+            "decision": decision, "message": request.headers.get("HX-Prompt") or ""})
+        return await back_to(request, me, back, room, err(status, body), "work")
+
+    @app.post("/ui/permission/rule/{rid}/remove", include_in_schema=False)
+    async def remove_rule(request: Request, rid: int, room: str = "general"):
+        me = need(request, mutate=True)
+        status, body = await api(request, "DELETE", f"/api/permissions/rules/{rid}")
+        return await panel(request, me, "approvals", room, err(status, body))
+
     @app.post("/ui/approval/{aid}/decide", include_in_schema=False)
     async def decide(request: Request, aid: int, approve: int, room: str = "general", back: str = "approvals"):
         me = need(request, mutate=True)
@@ -545,6 +561,35 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
             return HTMLResponse(f'<p style="color:var(--bad)">{escape(err(status, body))}</p>')
         return HTMLResponse(render("modal_agent_token.html", agent=body["agent"], token=body["token"]))
 
+    def started(request: Request, made: list[dict], ws: str) -> HTMLResponse:
+        """What registering agents ends with: their tokens, and the commands that start their workers."""
+        for m in made:
+            m["start"] = (f"AGENTCOLLAB_TOKEN={m['token']} agentcollab worker --preset {m['preset']} --repo ."
+                          + (f" --workspace {ws}" if ws else "")
+                          + (" --ask-permission" if m["preset"] == "claude" else ""))
+        return HTMLResponse(render("modal_team.html", made=made, url=public_url(request), error=None))
+
+    @app.post("/ui/library/team", include_in_schema=False)
+    async def library_team(request: Request, team: str = Form(...), ws: str = Form(""), prefix: str = Form("")):
+        need(request, mutate=True)
+        status, body = await api(request, "POST", "/api/library/team", json={
+            "team": team, "workspace": ws or None, "prefix": prefix.strip()})
+        if status >= 400:
+            return HTMLResponse(render("modal_team.html", made=[], error=err(status, body)))
+        return started(request, body["agents"], ws)
+
+    @app.post("/ui/library/agent", include_in_schema=False)
+    async def library_agent(request: Request, role: str = Form(...), name: str = Form(...),
+                            preset: str = Form("qwen"), ws: str = Form("")):
+        from .roles import PRESET_RUNTIME
+        need(request, mutate=True)
+        status, body = await api(request, "POST", "/api/agents", json={
+            "name": name.strip(), "runtime": PRESET_RUNTIME.get(preset, "custom"), "roles": [role],
+            "workspaces": [ws] if ws else []})
+        if status >= 400:
+            return HTMLResponse(render("modal_team.html", made=[], error=err(status, body)))
+        return started(request, [{**body, "preset": preset}], ws)
+
     @app.post("/ui/docs", include_in_schema=False)
     async def upload_doc(request: Request, file: UploadFile, room: str = "general", name: str = Form(...),
                          kind: str = Form("doc"), summary: str = Form("")):
@@ -566,6 +611,9 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
             return HTMLResponse(render("modal_new_agent.html", runtimes=RUNTIMES))
         if name == "upload-doc":
             return HTMLResponse(render("modal_upload.html", room=room, ws=room_ws(room)))
+        if name == "library":
+            from .roles import library
+            return HTMLResponse(render("modal_library.html", lib=library(), workspaces=store.list_workspaces()))
         raise HTTPException(404, "no such modal")
 
     @app.get("/ui/modal/plan/{aid}", include_in_schema=False)

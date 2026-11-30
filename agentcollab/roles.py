@@ -115,7 +115,88 @@ ROLES: dict[str, dict] = {
         "prompt": "You are a technical writer. Keep README, runbooks and API docs accurate and short.",
         "done": "README quick start works; runbook covers deploy, rollback, on-call.",
     },
+    "reviewer": {
+        "title": "Code reviewer", "tier": "strong", "capabilities": ["review"],
+        "paths": [],
+        "prompt": "You are a code reviewer. Read the whole diff and the task it answers. Check that it does what "
+                  "was asked and nothing else, that the tests would fail without the change, and for security, "
+                  "error handling and names. Run it in the sandbox when there is one. Say what must change, what "
+                  "could, and end with one verdict.",
+        "done": "A verdict (approve or changes) with every required change named by file and line.",
+    },
+    "data": {
+        "title": "Data engineer", "tier": "standard", "capabilities": ["code"],
+        "paths": ["pipelines/**", "etl/**", "dbt/**", "data/**", "tests/**"],
+        "prompt": "You are a data engineer. Build pipelines that can be run again without harm, validate what comes "
+                  "in (schema, nulls, duplicates, late rows), keep transformations in version control, and write "
+                  "the checks that tell a wrong number from a right one.",
+        "done": "The pipeline can be re-run safely; data-quality checks run in CI; lineage and owners are "
+                "written down.",
+    },
+    "ml": {
+        "title": "ML / AI engineer", "tier": "strong", "capabilities": ["code", "test"],
+        "paths": ["ml/**", "evals/**", "prompts/**", "rag/**", "notebooks/**", "tests/**"],
+        "prompt": "You are an ML and AI engineer. Before changing a model, a prompt or a retrieval step, write the "
+                  "evaluation that shows whether it got better. Keep datasets, prompts and model versions pinned, "
+                  "measure cost and latency next to quality, and keep personal data out of prompts and logs.",
+        "done": "An evaluation with a baseline and the new result; versions pinned; cost and latency reported.",
+    },
+    "ux": {
+        "title": "UX designer", "tier": "standard", "capabilities": ["docs"],
+        "paths": ["docs/ux/**", "design/**"],
+        "prompt": "You are a UX designer. Write each flow as the steps a person takes, with what they see when it "
+                  "goes wrong and when there is nothing yet. Name things as that person would, cover keyboard and "
+                  "screen-reader use, and draw screens as simple wireframes in Markdown.",
+        "done": "Every flow has its empty, error and loading states; wording is final; accessibility is checked.",
+    },
 }
+
+# Ready-made teams: who is on them, and which CLI each runs on by default. The names can be prefixed, the CLI
+# changed; a review is always done by a different tool than the one that wrote the change.
+PRESET_RUNTIME = {"claude": "claude-code", "codex": "codex-cli", "qwen": "qwen-code", "gemini": "gemini-cli",
+                  "opencode": "opencode"}
+TIER_PRESET = {"strong": "claude", "standard": "qwen", "light": "gemini"}
+TEAMS: dict[str, dict] = {
+    "pair": {"title": "Coder and reviewer",
+             "about": "The smallest team that checks its own work: one writes, a different tool reviews.",
+             "members": [("coder", ["backend"], "qwen"), ("reviewer", ["reviewer"], "claude")]},
+    "feature": {"title": "Feature squad",
+                "about": "Plans a requirement, builds it front and back, and tests it.",
+                "members": [("architect", ["architect"], "claude"), ("backend", ["backend"], "qwen"),
+                            ("frontend", ["frontend"], "codex"), ("qa", ["qa"], "gemini")]},
+    "product": {"title": "Full product team",
+                "about": "Architect mode end to end: requirement, design, build, verify, release.",
+                "members": [("architect", ["architect", "cloud"], "claude"), ("backend", ["backend", "dba"], "qwen"),
+                            ("frontend", ["frontend", "mobile"], "codex"), ("devops", ["devops", "network", "iam"],
+                                                                           "qwen"),
+                            ("secops", ["secops", "reviewer"], "claude"), ("qa", ["qa", "perf"], "gemini"),
+                            ("writer", ["writer", "ux"], "gemini")]},
+    "platform": {"title": "Cloud and platform",
+                 "about": "Infrastructure as code, networks, identities and pipelines, with security review.",
+                 "members": [("cloud", ["cloud"], "claude"), ("devops", ["devops", "network"], "qwen"),
+                             ("iam", ["iam"], "codex"), ("secops", ["secops"], "claude")]},
+    "hardening": {"title": "Security and performance pass",
+                  "about": "Looks at what is already built: threat model, scans, load against the NFRs.",
+                  "members": [("secops", ["secops"], "claude"), ("perf", ["perf"], "qwen"), ("qa", ["qa"], "codex")]},
+    "data-ai": {"title": "Data and AI",
+                "about": "Pipelines, models and evaluations, on a schema somebody owns.",
+                "members": [("architect", ["architect"], "claude"), ("data", ["data", "dba"], "qwen"),
+                            ("ml", ["ml"], "codex"), ("reviewer", ["reviewer", "qa"], "gemini")]},
+}
+
+
+def library() -> dict:
+    """What an operator picks from: every role as an agent to add, and the ready-made teams."""
+    def about(prompt: str) -> str:      # what the role does: its prompt's first instruction, after "You are …"
+        said = prompt.split(". ")
+        return (said[1] if len(said) > 1 else said[0]).rstrip(".") + "."
+    agents = [{"role": k, "title": v["title"], "tier": v["tier"], "tier_hint": TIER_HINT[v["tier"]],
+               "preset": TIER_PRESET[v["tier"]], "capabilities": role_capabilities([k]),
+               "about": about(v["prompt"]), "done": v["done"]} for k, v in ROLES.items()]
+    teams = [{"key": k, "title": t["title"], "about": t["about"],
+              "members": [{"name": n, "roles": r, "preset": p, "runtime": PRESET_RUNTIME[p]}
+                          for n, r, p in t["members"]]} for k, t in TEAMS.items()]
+    return {"agents": agents, "teams": teams, "presets": PRESET_RUNTIME}
 
 # Which CLI tends to suit each tier; operators can map roles to any registered agent.
 TIER_HINT = {"strong": "claude-code / codex with the strongest model", "standard": "claude-code, codex or qwen-code",

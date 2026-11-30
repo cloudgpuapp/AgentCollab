@@ -196,6 +196,7 @@ class Worker:
     context_messages: int = 20
     poll_wait: float = 20
     mcp: bool = False
+    ask_permission: bool = False     # what the CLI may not do on its own goes to the people on the hub (claude)
     repo: str | None = None          # main clone of the project; tasks get their own worktree next to it
     workspace: str | None = None     # project scope; auto-detected from repo/cwd git remote
     parallel: int = 1                # task slots: N tasks at once, each in its own worktree
@@ -226,10 +227,15 @@ class Worker:
             self.rules = ""
         for r in self.rooms:
             self.client.join(r)
-        if self.mcp:
+        if self.mcp or self.ask_permission:
             path = mcp_config_path(self.client.url, self.client.token, self.name)
             if self.command and Path(self.command[0]).name == "claude":
                 self.command = self.command + ["--mcp-config", path]
+                if self.ask_permission and "--permission-prompt-tool" not in self.command:
+                    self.command += ["--permission-prompt-tool", "mcp__agentcollab__permission_prompt"]
+                    if not {"--allowedTools", "--allowed-tools"} & set(self.command):
+                        # the hub's own tools are not something to ask the hub's people about
+                        self.command += ["--allowedTools", "mcp__agentcollab__*"]
             self.mcp_path = path
         self.cursor_key = f"{CURSOR_KEY}:{self.workspace or '-'}"
         saved = self.client.recall(self.cursor_key)
@@ -266,6 +272,8 @@ class Worker:
         t0 = time.monotonic()
         code, out = 1, ""
         raw, usage = "", None
+        if task_id and cwd:     # the CLI's own tools (permission requests, questions) say which task they are for
+            self._task_env[cwd] = {**self._task_env.get(cwd, {}), "AGENTCOLLAB_TASK": str(task_id)}
         try:
             if self.adapter is not None:
                 code, raw, usage = self.adapter.run(prompt, cwd or self.cwd, self._env(cwd), self.timeout,

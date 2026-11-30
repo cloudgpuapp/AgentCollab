@@ -1,3 +1,6 @@
+{% if rules %}<details class="card"><summary>🔐 Standing answers to permission requests ({{ rules|length }})</summary>
+  {% for r in rules %}<div class="rule"><span class="pill {{ 'done' if r.behavior == 'allow' else 'failed' }}">{{ r.behavior }}</span> {{ r.tool }}{% if r.pattern %} “{{ r.pattern }}”{% endif %} <span class="sub">{{ r.agent }} in #{{ r.room }}, by {{ r.created_by }}, {{ r.created_at|since }}</span>
+    {% if me.kind == 'human' %}<button class="quiet" hx-post="/ui/permission/rule/{{ r.id }}/remove?room={{ room|urlencode }}" hx-target="#panel" hx-swap="outerHTML">Remove</button>{% endif %}</div>{% endfor %}</details>{% endif %}
 {% with back = 'approvals' %}{% for a in approvals %}<div class="card"><div class="title">#{{ a.id }} <span class="pill">{{ a.kind }}</span> {{ a.action }}</div>
   <span class="pill {{ a.status }}">{{ a.status }}</span> <span class="sub">{{ a.requester }} in #{{ a.room }} · {{ a.created_at|ago }}{% if a.decided_by %} · by {{ a.decided_by }}{% endif %}</span>
   {% if a.detail %}<div class="result">{{ a.detail }}</div>{% endif %}{% if a.reason %}<div class="result">{{ 'Answer' if a.kind == 'question' else 'Reason' }}: {{ a.reason }}</div>{% endif %}
