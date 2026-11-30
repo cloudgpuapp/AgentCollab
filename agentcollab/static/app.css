@@ -91,3 +91,7 @@
   form.inline { display: inline; }
   table.grid { border-collapse: collapse; width: 100%; } table.grid th, table.grid td { text-align: left; padding: 6px 10px;
     border-bottom: 1px solid var(--line, #8883); vertical-align: top; } table.grid th { font-weight: 600; }
+  /* sign-in */
+  a.btn { display: block; text-align: center; padding: 9px 12px; border-radius: 6px; text-decoration: none; border: 1px solid var(--line); }
+  a.btn.primary { background: var(--accent); color: #0b1220; border-color: var(--accent); font-weight: 600; }
+  .signin details { margin-top: 14px; } .signin summary { cursor: pointer; }

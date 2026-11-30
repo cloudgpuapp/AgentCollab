@@ -282,7 +282,11 @@ def test_an_agent_cannot_rewrite_what_instructs_the_next_agent():
     for path in (".claude/settings.json", ".claude/hooks/after.sh", "services/api/.claude/settings.local.json",
                  ".mcp.json", "CLAUDE.md", "docs/CLAUDE.md", "AGENTS.md", ".codex/config.toml",
                  ".gemini/settings.json", "GEMINI.md", ".qwen/settings.json", "QWEN.md", ".cursor/rules/style.mdc",
-                 ".cursorrules", "Claude.md", ".Claude/settings.json", "docs/agents.md"):   # case: as macOS reads it
+                 ".cursorrules", "Claude.md", ".Claude/settings.json", "docs/agents.md",    # case: as macOS reads it
+                 # a skill is a standing instruction too: where skills.sh installs them, and the other CLIs' folders
+                 ".agents/skills/react/SKILL.md", "apps/web/.agents/skills/a/SKILL.md", "skills-lock.json",
+                 ".qoder/settings.json", ".qoder/skills/x/SKILL.md", ".opencode/plugin/x.ts", "opencode.json",
+                 ".github/copilot-instructions.md", ".github/instructions/python.instructions.md"):
         assert rules(path) == [("agent_config", "block")], path
     for path in ("README.md", "src/claude.py", "claude/notes.txt", "mcp.json.example", "docs/agents-guide.md"):
         assert rules(path) == [], path

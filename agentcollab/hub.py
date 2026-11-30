@@ -22,6 +22,7 @@ from .atlassian import Confluence, Jira
 from .db import DatabaseUnavailable, is_postgres
 from .github import GitHub, GitHubError, verify_signature
 from .limits import Failures, Gate, Rate, retry_after
+from .signin import Google
 from .store import Store, StoreError
 from .twin import Twin, check_config
 
@@ -304,7 +305,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                files_dir: str | None = None, jira: Jira | None = None, confluence: Confluence | None = None,
                jira_webhook_secret: str | None = None, twin_interval: float | None = None,
                rate_limit: int | None = None, auth_failures: int | None = None, max_body_mb: int | None = None,
-               metrics_token: str | None = None) -> FastAPI:
+               metrics_token: str | None = None, google: Google | None = None) -> FastAPI:
     # a postgresql:// URL, or a SQLite file path (the zero-setup default)
     db_path = (db_path or os.environ.get("AGENTCOLLAB_DATABASE_URL")
                or os.environ.get("AGENTCOLLAB_DB", "agentcollab.db"))
@@ -452,6 +453,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
     app.state.events = events
     app.state.github = gh
     app.state.jira, app.state.confluence = jira, confluence
+    app.state.google = google or Google()     # sign-in with Google, when the operator set it up
 
     @app.exception_handler(StoreError)
     async def store_error(_: Request, exc: StoreError):

@@ -15,9 +15,12 @@ DEFAULT_POLICY: dict = {
                          "poetry.lock", "go.mod", "Cargo.toml", "pom.xml", "build.gradle*"],
     # What an agent CLI takes from the repository and acts on without asking: hooks, MCP servers, permissions
     # and standing instructions. An agent that changes these changes what the next agent does.
+    # `.agents/` is where skill installers (skills.sh) put a project's skills, and several CLIs read it.
     "agent_config": [".claude/*", "*/.claude/*", ".codex/*", "*/.codex/*", ".gemini/*", "*/.gemini/*",
-                     ".qwen/*", "*/.qwen/*", ".cursor/*", "*/.cursor/*", ".mcp.json", ".cursorrules",
-                     "CLAUDE.md", "AGENTS.md", "GEMINI.md", "QWEN.md"],
+                     ".qwen/*", "*/.qwen/*", ".cursor/*", "*/.cursor/*", ".agents/*", "*/.agents/*",
+                     ".qoder/*", "*/.qoder/*", ".opencode/*", "*/.opencode/*", "opencode.json", "opencode.jsonc",
+                     ".github/copilot-instructions.md", ".github/instructions/*", "skills-lock.json",
+                     ".mcp.json", ".cursorrules", "CLAUDE.md", "AGENTS.md", "GEMINI.md", "QWEN.md"],
     "max_tokens_per_task": 400_000,   # all runs of a task, incl. retries and fixes
     "enforce_task_paths": True,       # when a task lists paths, changes elsewhere are drift
     "max_sandbox_failures": 3,        # sandbox runs in a row that may fail before the task is paused (0 = never)

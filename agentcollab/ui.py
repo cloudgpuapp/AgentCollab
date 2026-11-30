@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -21,7 +22,10 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response, Streamin
 from jinja2 import Environment, FileSystemLoader
 from markupsafe import Markup, escape
 
+from .signin import CALLBACK, NotListed, SignInError
+
 COOKIE = "ac_token"
+SIGNIN_COOKIE = "ac_signin"     # what a sign-in remembers while the browser is away at Google
 # hub event type -> tabs whose content it changes
 TAB_EVENTS = {
     "task": ("tasks", "changes", "progress", "twin"), "approval": ("approvals", "progress"),
@@ -111,6 +115,20 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
         token = request.cookies.get(COOKIE)
         return store.agent_by_token(token) if token else None
 
+    def secure(request: Request) -> bool:
+        return request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+
+    def public_url(request: Request) -> str:
+        """The address people reach this hub at: set by the operator (or by Render), else as this request came."""
+        fixed = os.environ.get("AGENTCOLLAB_PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL")
+        if fixed:
+            return fixed.rstrip("/")
+        return f"{'https' if secure(request) else 'http'}://{request.headers.get('host') or request.url.netloc}"
+
+    def login_page(request: Request, error: str | None = None, status: int = 200) -> HTMLResponse:
+        return HTMLResponse(render("login.html", error=error, google=request.app.state.google.enabled),
+                            status_code=status)
+
     def need(request: Request, mutate: bool = False) -> dict:
         me = user(request)
         if not me:
@@ -183,7 +201,7 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
     async def index(request: Request, room: str = "general", tab: str = "tasks"):
         me = user(request)
         if not me:
-            return HTMLResponse(render("login.html", error=None))
+            return login_page(request)
         room_obj = store.get_room(room) or store.require_room("general")
         room = room_obj["name"]
         ctx = await panel_ctx(request, me, tab if tab in TABS else "tasks", room)
@@ -197,20 +215,69 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
         wait = failures.blocked(address)      # the same count as the API: wrong tokens per address
         if wait:
             request.app.state.counts[("refused", "auth")] += 1
-            return HTMLResponse(render("login.html", error=f"Too many wrong tokens from this address. Try again in "
-                                                           f"{int(wait) + 1} seconds."), status_code=429)
+            return login_page(request, f"Too many wrong tokens from this address. Try again in "
+                                       f"{int(wait) + 1} seconds.", 429)
         if not store.agent_by_token(token.strip()):
             failures.failed(address)
-            return HTMLResponse(render("login.html", error="Invalid token"), status_code=401)
+            return login_page(request, "Invalid token", 401)
         resp = RedirectResponse("/", status_code=303)
-        secure = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
-        resp.set_cookie(COOKIE, token.strip(), httponly=True, samesite="strict", secure=secure, max_age=7 * 86400)
+        resp.set_cookie(COOKIE, token.strip(), httponly=True, samesite="strict", secure=secure(request),
+                        max_age=7 * 86400)
         return resp
 
     @app.post("/ui/logout", include_in_schema=False)
-    async def logout():
+    async def logout(request: Request):
+        if request.cookies.get(COOKIE):
+            store.end_login(request.cookies[COOKIE])      # a Google sign-in ends here; a person's own token stays
         resp = RedirectResponse("/", status_code=303)
         resp.delete_cookie(COOKIE)
+        return resp
+
+    # ---------- sign in with Google ----------
+    @app.get("/ui/login/google", include_in_schema=False)
+    async def google_start(request: Request):
+        google = request.app.state.google
+        if not google.enabled:
+            raise HTTPException(404, "Google sign-in is not set up on this hub")
+        url, kept = google.begin(public_url(request) + CALLBACK)
+        resp = RedirectResponse(url, status_code=303)
+        # Lax, not Strict: the browser has to send it when Google brings the person back
+        resp.set_cookie(SIGNIN_COOKIE, base64.urlsafe_b64encode(json.dumps(kept).encode()).decode(), httponly=True,
+                        samesite="lax", secure=secure(request), max_age=600, path="/ui/login/google")
+        return resp
+
+    @app.get(CALLBACK, include_in_schema=False)
+    async def google_back(request: Request, code: str = "", state: str = "", error: str = ""):
+        google = request.app.state.google
+        if not google.enabled:
+            raise HTTPException(404, "Google sign-in is not set up on this hub")
+        try:
+            kept = json.loads(base64.urlsafe_b64decode(request.cookies.get(SIGNIN_COOKIE, "") or "e30="))
+        except ValueError:
+            kept = {}
+        try:
+            if error or not code:
+                raise SignInError("Google sign-in was cancelled." if error == "access_denied"
+                                  else "Google sign-in did not finish. Start again.")
+            who = await asyncio.to_thread(google.finish, code, state, kept)
+            known = store.identity("google", who["subject"])
+            person = store.get_agent(known["agent"]) if known else None
+            if not person or person["kind"] != "human":
+                person = store.person_for(who["wanted"], who["email"])
+            store.link_identity("google", who["subject"], who["email"], person["name"])
+            token = store.start_login(person["name"], "google", who["email"])
+        except SignInError as e:
+            if isinstance(e, NotListed):
+                store.audit("hub", "signin.refused", e.email, {"via": "google"})
+            resp = login_page(request, str(e), 403)
+            resp.delete_cookie(SIGNIN_COOKIE, path="/ui/login/google")
+            return resp
+        store.audit(person["name"], "signin", who["email"], {"via": "google"})
+        # A page, not a redirect: the session cookie is SameSite=Strict, and a browser does not send that along a
+        # chain of redirects that began at Google. From this page the next request starts here.
+        resp = HTMLResponse(render("signed_in.html", person=person["name"]))
+        resp.set_cookie(COOKIE, token, httponly=True, samesite="strict", secure=secure(request), max_age=7 * 86400)
+        resp.delete_cookie(SIGNIN_COOKIE, path="/ui/login/google")
         return resp
 
     @app.get("/ui/sidebar", include_in_schema=False)

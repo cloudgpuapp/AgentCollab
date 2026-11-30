@@ -43,6 +43,8 @@ TASK_STATUSES = ("open", "claimed", "mr_review", "review", "changes_requested", 
 FINISHED = ("done", "merged")
 LEASE_SECONDS = 15 * 60
 MAX_ATTEMPTS = 3
+LOGIN_PREFIX = "ac_login_"          # a browser session token, as opposed to an agent's or a person's own
+LOGIN_SECONDS = 7 * 86400           # how long a sign-in lasts
 
 SCHEMA = """
 create table if not exists agents(
@@ -156,6 +158,22 @@ create table if not exists sessions(            -- one row per running instance 
     host text not null default '',
     client text not null default '',
     last_seen real not null
+);
+create table if not exists logins(              -- a person's browser session, started by signing in (Google)
+    token text primary key,                       -- its hash (sha256:…), never the token itself
+    agent text not null,
+    via text not null default 'google',
+    email text not null default '',
+    created_at real not null,
+    expires_at real not null
+);
+create table if not exists identities(          -- which account at a sign-in provider is which person here
+    provider text not null,
+    subject text not null,                        -- the provider's own, stable id for the account
+    email text not null default '',
+    agent text not null,
+    created_at real not null,
+    primary key(provider, subject)
 );
 create table if not exists locks(
     resource text primary key,
@@ -470,11 +488,56 @@ class Store:
             raise StoreError(f"no agent {name!r}", 404)
         token = "ac_" + secrets.token_urlsafe(24)
         self._x("update agents set token=? where name=?", (_kept(token), name))
+        self._x("delete from logins where agent=?", (name,))     # a new token ends every browser session too
         return token
 
     def agent_by_token(self, token: str) -> dict | None:
         r = self._q("select * from agents where token=?", (_kept(token),))
+        if not r and token.startswith(LOGIN_PREFIX):              # a browser session started by signing in
+            live = self._q("select agent from logins where token=? and expires_at > ?", (_kept(token), _now()))
+            r = self._q("select * from agents where name=? and kind='human'", (live[0]["agent"],)) if live else []
         return _row(r[0]) if r else None
+
+    # ---------- sign-in: a person's browser session, and which outside account is which person ----------
+    def start_login(self, agent: str, via: str, email: str = "", seconds: float = LOGIN_SECONDS) -> str:
+        """A session token for a person who signed in through a provider. Only its hash is kept."""
+        a = self.get_agent(agent)
+        if not a or a["kind"] != "human":
+            raise StoreError(f"{agent!r} is not a person here", 403)
+        self._x("delete from logins where expires_at < ?", (_now(),))
+        token = LOGIN_PREFIX + secrets.token_urlsafe(32)
+        self._x("insert into logins(token, agent, via, email, created_at, expires_at) values(?,?,?,?,?,?)",
+                (_kept(token), agent, via, email, _now(), _now() + seconds))
+        return token
+
+    def end_login(self, token: str) -> None:
+        self._x("delete from logins where token=?", (_kept(token),))
+
+    def identity(self, provider: str, subject: str) -> dict | None:
+        r = self._q("select * from identities where provider=? and subject=?", (provider, subject))
+        return dict(r[0]) if r else None
+
+    def link_identity(self, provider: str, subject: str, email: str, agent: str) -> dict:
+        self._x("insert into identities(provider, subject, email, agent, created_at) values(?,?,?,?,?)"
+                " on conflict(provider, subject) do update set email=excluded.email, agent=excluded.agent",
+                (provider, subject, email, agent, _now()))
+        return self.identity(provider, subject)
+
+    def person_for(self, wanted: str | None, email: str) -> dict:
+        """The person a newly seen account becomes. `wanted` is the name the operator gave that address: an
+        existing person of that name is that person. Without one, a new person is made, named after the
+        address, and never an existing one: a name that happens to match is not a reason to hand over an account."""
+        if wanted:
+            a = self.get_agent(check_name(wanted, "person's name"))
+            if a and a["kind"] != "human":
+                raise StoreError(f"{wanted!r} is an agent here, not a person", 409)
+            return a or self.register_agent(wanted, runtime="web", kind="human")[0]
+        base = re.sub(r"[^A-Za-z0-9_.-]+", "-", email.split("@")[0]).strip("-.")[:56] or "person"
+        name, n = base, 1
+        while self.get_agent(name):
+            n += 1
+            name = f"{base}-{n}"
+        return self.register_agent(name, runtime="web", kind="human")[0]
 
     def get_agent(self, name: str) -> dict | None:
         r = self._q("select * from agents where name=?", (name,))

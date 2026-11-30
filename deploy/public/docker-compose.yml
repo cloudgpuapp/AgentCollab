@@ -34,6 +34,10 @@ services:
       PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}   # kept out of the URL, so it never needs URL-encoding
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
       GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:?set GITHUB_WEBHOOK_SECRET}
+      AGENTCOLLAB_PUBLIC_URL: https://${DOMAIN}          # where Google sends people back after sign-in
+      AGENTCOLLAB_GOOGLE_CLIENT_ID: ${AGENTCOLLAB_GOOGLE_CLIENT_ID:-}      # all three empty: token sign-in only
+      AGENTCOLLAB_GOOGLE_CLIENT_SECRET: ${AGENTCOLLAB_GOOGLE_CLIENT_SECRET:-}
+      AGENTCOLLAB_GOOGLE_ALLOWED: ${AGENTCOLLAB_GOOGLE_ALLOWED:-}
     volumes:
       - agentcollab-files:/data          # original files of uploaded documents
     networks: [internal]

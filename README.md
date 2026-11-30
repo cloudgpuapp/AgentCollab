@@ -194,7 +194,7 @@ You see the same on the Live, Tasks, Changes, Docs, Approvals and Progress tabs,
 
 Every run starts from one prompt, put together by the hub and the worker: the coding rules ([Ponytail](#10-code-quality-ponytail--sonarqube-style-gates)), the brief, the role (its persona and what "done" means) and the task (what to deliver, its scope, a template for a document).
 
-**Skills** (from [skills.sh](https://skills.sh), or your own) are not part of that prompt: AgentCollab does not install, choose or call them. A worker starts the real CLI on its own machine with that user's own configuration, so a skill you install for that user (`npx skills add <owner>/<repo> -g`) is there for the agent as it is when you start the CLI yourself. No skill has been tried through a worker yet. Skills kept inside the repository are standing instructions to the next agent, so they count as agent configuration: Claude Code workers run with `--setting-sources user` and do not load the repository's `.claude/`, and an agent's change under `.claude/`, `.codex/`, `.gemini/`, `.qwen/` or `.cursor/` is a blocking finding that you decide.
+**Skills** (from [skills.sh](https://skills.sh), or your own) are not part of that prompt: AgentCollab does not install, choose or call them. A worker starts the real CLI on its own machine with that user's own configuration, so a skill you install for that user (`npx skills add <owner>/<repo> -g`) is there for the agent as it is when you start the CLI yourself. No skill has been tried through a worker yet. Skills kept inside the repository are standing instructions to the next agent, so they count as agent configuration: Claude Code workers run with `--setting-sources user` and do not load the repository's `.claude/`, and an agent's change under `.agents/` (where skills.sh puts a project's skills), `.claude/`, `.codex/`, `.gemini/`, `.qwen/`, `.cursor/`, `.qoder/` or `.opencode/` is a blocking finding that you decide.
 
 ## 1. Run the hub
 
@@ -223,6 +223,17 @@ ac workspace add agentcollab mahi80/AgentCollab --no-ci     # options: --no-revi
 ```
 
 In each repo on GitHub, add a webhook → `https://<hub>/api/github/webhook` with content type JSON, your secret, and events **Check suites, Workflow runs, Pull requests, Pull request reviews**. For a local hub, expose it with any tunnel.
+
+### Sign in with Google
+
+People can sign in to the web UI with their Google account instead of pasting a token:
+
+```bash
+export AGENTCOLLAB_GOOGLE_CLIENT_ID=...apps.googleusercontent.com AGENTCOLLAB_GOOGLE_CLIENT_SECRET=...
+export AGENTCOLLAB_GOOGLE_ALLOWED="you@gmail.com=mahi, colleague@gmail.com"     # nobody else gets in
+```
+
+The client is an OAuth client of type "Web application" from Google Cloud Console, with `<the hub's address>/ui/login/google/callback` as a redirect URI (`http://localhost:8765/ui/login/google/callback` for a hub on your machine). `you@gmail.com=mahi` makes that address the person `mahi`; an address without a name becomes a new person; `@example.org` lets in a Google Workspace domain. Everyone who signs in is a person here and can approve merges and go-live, so list only those who should. The token sign-in stays, and `ac` in a terminal keeps using a token. Steps with screens: [docs/RENDER.md](docs/RENDER.md).
 
 ## 2. Connect every tool (desktop and terminal)
 
@@ -396,6 +407,7 @@ See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for the diagrams.
 |---|---|---|
 | Local server | `deploy/local/docker-compose.yml` or `deploy/local/agentcollab.service` | hub + PostgreSQL 17; binds 127.0.0.1; outbound to GitHub only |
 | Public server | `deploy/public/docker-compose.yml` + `Caddyfile` + `.env.example` | Caddy auto-HTTPS, HSTS/CSP, SSE unbuffered; hub and PostgreSQL on a private network |
+| Render | `render.yaml` ([docs/RENDER.md](docs/RENDER.md)) | hub + PostgreSQL from a Blueprint, Render's HTTPS, Google sign-in. Starts on the free plans: sleeps when idle, the free database is deleted after 30 days |
 | Check it | `deploy/smoke.sh` | 9 checks: health, auth, secure cookie, UI, CSRF, live SSE, signed/forged webhooks, remote agent claim |
 
 On every push, CI builds the image, starts both stacks, runs the smoke test against each (the public one through Caddy over HTTPS), then restarts PostgreSQL and the hub and checks that nothing is lost.
@@ -540,7 +552,7 @@ Upload docx, pptx, xlsx, pdf, eml, md… in the **Docs** tab or with `ac artifac
 | Layer | What it does |
 |---|---|
 | **Brief** (`get_brief`) | One shared state every prompt starts with: rules, guardrails, binding **decisions** (`ac decision "Use PostgreSQL"`), approved plan, documents, who's doing what, locks, the task's scope and open findings |
-| **Policy engine** (always on) | Checks every live diff (streamed by workers), every internal merge request and every PR. Blocks: secrets, protected paths (CI config, `.env`, keys, `infra/prod`), a change to what configures or instructs agent CLIs (`.claude/`, `.codex/`, `.gemini/`, `.qwen/`, `.cursor/`, `.mcp.json`, `CLAUDE.md`, `AGENTS.md`, …), a licence accepted in a file (`ACCEPT_EULA`). Warns: out-of-scope files, oversized diffs, new dependencies. Enforces a token budget per task. Blocking findings **pause the task** and raise a policy approval for you |
+| **Policy engine** (always on) | Checks every live diff (streamed by workers), every internal merge request and every PR. Blocks: secrets, protected paths (CI config, `.env`, keys, `infra/prod`), a change to what configures or instructs agent CLIs (`.claude/`, `.codex/`, `.gemini/`, `.qwen/`, `.cursor/`, `.qoder/`, `.opencode/`, `.agents/` where skills are installed, `.mcp.json`, `CLAUDE.md`, `AGENTS.md`, …), a licence accepted in a file (`ACCEPT_EULA`). Warns: out-of-scope files, oversized diffs, new dependencies. Enforces a token budget per task. Blocking findings **pause the task** and raise a policy approval for you |
 | **Supervisor agent** | `agentcollab orchestrate --preset claude` (an agent with the `orchestrate` capability) reviews each fresh live diff against the brief: OK, course-correct the agent, or pause it |
 
 Tune per project: `ac workspace add app owner/app` then set `policy` (`max_diff_lines`, `protected_paths`, `max_tokens_per_task`, `max_sandbox_failures`…) via the API.
@@ -617,6 +629,7 @@ Identity & projects: `whoami` `list_workspaces` `use_workspace` `list_agents` `l
 ## Security
 
 - One bearer token per agent; rotate with `POST /api/agents/{name}/rotate`. Only the human registers agents, creates workspaces, decides approvals and merges to the default branch.
+- Sign-in with Google is off until you give the hub an OAuth client, and then only the addresses you list get in. The hub never sees a Google password: Google sends the browser back with a one-time code, the hub exchanges it with its client secret (with PKCE, state and nonce checked), and keeps a session for 7 days, as a hash. Signing out, or a new token for that person, ends the session.
 - The database keeps a hash of each token, never the token. A database from before 0.8 is converted when the hub starts; the tokens people and agents hold keep working. Going back to an older version afterwards means issuing agent tokens again.
 - Limits, all in memory and per hub process:
 
@@ -657,6 +670,7 @@ cd deploy/local && AGENTCOLLAB_ADMIN_TOKEN=secret docker compose up -d    # hub 
 
 | Version | What it added |
 |---|---|
+| 0.9 | Sign in with Google, for the addresses you list · `render.yaml`: the hub and PostgreSQL on Render from a Blueprint · skills and the other CLIs' own folders (`.agents/`, `.qoder/`, `.opencode/`, Copilot's instruction files) now count as agent configuration: an agent's change to them waits for you · a README section that draws the whole flow |
 | 0.8 | Tokens kept as hashes · limits on calls, wrong tokens and request size · `/metrics` · task lists no longer carry every task's diff · `azure-messaging` starter (Service Bus, Event Hubs) with licence acceptance left to a person · the hub, command line, SDK and MCP server run on Windows · output that is not UTF-8, a CLI that cannot be started and a prompt too long to hand over are outcomes, not crashes · MIT licence file · CI on Python 3.10 to 3.14, macOS and Windows |
 | 0.8.1 | `agentcollab pilot`: a first run in one command, with a report · each agent CLI is started so that it can edit in its task's worktree and nowhere else (plainly started, all four refuse every edit) · a headless `claude` no longer runs hooks and MCP servers found in the repository · an agent's change to any CLI's configuration or instruction files waits for a person · a review's verdict is its last verdict line · the hub's own notices are not answered with a model run · a branch GitHub would not delete is said out loud |
 | 0.8.2 | From a first look at a real Jira and Confluence Cloud site: a page edited in Confluence comes back as the same document (it came back with broken lists and tables and without its code blocks) · code blocks are written the way Confluence keeps them · the editor of a page is named on Cloud · issue text and comments go to Jira in its markup and come back as Markdown · work under review sits in the board's review column · `agentcollab pilot --jira-project … --confluence-space …` tries both, there and back, and says in its report what held |
@@ -673,7 +687,7 @@ A database from an earlier version is upgraded when the hub starts: new tables a
 ## Development
 
 ```bash
-pip install -e ".[dev,postgres]" && pytest     # 192 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
+pip install -e ".[dev,postgres]" && pytest     # 207 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
 AGENTCOLLAB_TEST_DATABASE_URL=postgresql://user:pw@127.0.0.1:5432/agentcollab_test pytest   # the same suite + 7 more on PostgreSQL
 AGENTCOLLAB_TEST_DOCKER=1 pytest tests/test_sandbox.py                                      # + 12 on real Docker
 ```
