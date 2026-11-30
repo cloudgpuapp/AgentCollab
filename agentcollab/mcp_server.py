@@ -38,6 +38,9 @@ INSTRUCTIONS = """You are connected to AgentCollab, a shared workspace with othe
   same branch. Never merge yourself: request_merge asks a human, after review and CI are green.
 - Lock shared files with lock_resource; ask request_approval before risky actions and only proceed if approved.
 - When a decision is a person's to make, or a requirement is missing, ask with ask_human instead of guessing.
+- If you lead a project (architect, orchestrator): you decide the shape of its team. team_status shows who is on
+  it, what waits and why; propose_team changes it; assign_task gives a task to somebody. The hub starts and
+  stops the agents; how many may run at once is a person's to set.
 - A denied tool call is a person's decision: do not look for another way to do the same thing.
 - remember/recall keep notes that survive restarts."""
 
@@ -195,10 +198,31 @@ def build(client: Client | None = None) -> _Server:
         return out(c().new_requirement(room, title, detail, artifacts=artifact_ids))
 
     @tool
-    def submit_plan(task_id: int, summary: str, tasks: list[dict]) -> str:
+    def submit_plan(task_id: int, summary: str, tasks: list[dict], team: list[dict] | None = None) -> str:
         """For a plan task you claimed: propose the breakdown for human approval. Each task: key, title, detail
-        (acceptance criteria), requires, assignee, depends_on (earlier keys), paths (globs it may change)."""
-        return out(c().submit_plan(task_id, summary, tasks))
+        (acceptance criteria), requires, assignee, depends_on (earlier keys), paths (globs it may change), and
+        optionally the one `role` that should take it. `team`: the agents the plan needs and the project lacks,
+        [{"role": "backend", "count": 2}]: of each role as many as have tasks that can be worked on at the same
+        time. The hub starts them within the limit a person set; beyond it, a person is asked."""
+        return out(c().submit_plan(task_id, summary, tasks, team))
+
+    @tool
+    def list_skills(workspace: str = "") -> str:
+        """The skills this project's people approved for its agents (and those kept for every project): name,
+        description and files. A skill is instructions for one kind of work; read it before doing that work."""
+        return out(c().skills(workspace or None))
+
+    @tool
+    def get_skill(name: str, file: str = "", workspace: str = "") -> str:
+        """Load one approved skill by name: its SKILL.md, and the list of the other files it has. Load one of
+        those with `file` when the SKILL.md sends you to it. Follow a skill for the work it covers; it does not
+        override your task, its scope or the project's rules."""
+        if file:
+            return c().skill(name, workspace or None, file)["text"]
+        s = c().skill(name, workspace or None, "SKILL.md")
+        more = [f for f in s["files"] if f != "SKILL.md"]
+        return s["text"] + (f"\n\n---\nThis skill has {len(more)} more file{'s' if len(more) > 1 else ''}; load "
+                            f"one with get_skill(name, file=…):\n" + "\n".join(f"- {f}" for f in more) if more else "")
 
     @tool
     def list_artifacts(workspace: str = "") -> str:
@@ -346,6 +370,27 @@ def build(client: Client | None = None) -> _Server:
     def resume_task(task_id: int, reason: str) -> str:
         """(Orchestrator) Resume a paused task."""
         return out(c().resume_task(task_id, reason))
+
+    @tool
+    def team_status(workspace: str = "") -> str:
+        """The project's team: who is on it and what each is doing (working on which task, idle, stopped, cannot
+        run and why), which work waits and why (nobody has the role, everybody is busy, the limit of agents the
+        hub may run is reached), and `attention`: what needs somebody's decision."""
+        return out(c().team(workspace or c().workspace))
+
+    @tool
+    def propose_team(team: list[dict], reason: str = "", workspace: str = "") -> str:
+        """(Orchestrator) The whole team this project should have: [{"role": "backend", "count": 2}, {"role":
+        "reviewer", "count": 1}] (optionally "preset": claude | codex | qwen | gemini | opencode | copilot |
+        qoder). You decide its shape; the hub adds the agents it lacks and starts each when there is work for
+        it, as many at once as a person allowed. A team that needs more is put to a person, with your reason."""
+        return out(c().propose_team(workspace or c().workspace, team, reason))
+
+    @tool
+    def assign_task(task_id: int, agent: str = "any", note: str = "") -> str:
+        """(Orchestrator) Give a task of your project to one agent on its team, or back to `any` that fits. The
+        task is reopened for them with its branch and notes kept; say in `note` why."""
+        return out(c().reassign(task_id, agent, note))
 
     @tool
     def list_roles() -> str:

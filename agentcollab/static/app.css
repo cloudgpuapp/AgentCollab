@@ -52,6 +52,8 @@ a.item:hover { background: var(--well); }
 .dot.idle { opacity: .5; }
 .dot.busy { background: var(--busy); }
 .dot.new { background: var(--signal); margin-left: 6px; }
+.dot.wait { background: var(--signal); }
+.dot.bad { background: var(--bad); }
 .badge { background: var(--signal); color: #000; border-radius: 9px; padding: 0 6px; font-size: 11px; font-weight: 700; margin-left: 3px; }
 .pill { font-size: 11px; padding: 1px 7px; border-radius: 10px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
 .pill.open { color: var(--accent); border-color: var(--accent); }
@@ -133,6 +135,18 @@ details.card summary { cursor: pointer; font-weight: 700; }
 .steps { list-style: none; margin: 8px 0 0; padding: 0 0 0 10px; border-left: 2px solid var(--line); color: var(--muted); font-size: 12px; }
 .steps li { padding: 2px 0; overflow-wrap: anywhere; }
 .steps li:last-child { color: var(--text); }
+.roster { list-style: none; margin: 8px 0 0; padding: 0; }
+.roster li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 1px 8px; align-items: baseline; padding: 7px 0; border-top: 1px solid var(--line); }
+.roster .dot { align-self: center; }
+.roster .who { overflow-wrap: anywhere; }
+.roster .doing { grid-column: 2 / -1; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.roster li.working .doing { color: var(--text); }
+.roster li.cannot-run .doing, .roster li.restarting .doing { color: var(--bad); }
+.team .wait { color: var(--warn); font-weight: 700; }
+.team details.limit { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 8px; }
+.team details.limit summary { cursor: pointer; color: var(--accent); }
+.team details.limit form { margin-top: 8px; }
+input[type=number] { width: 5em; }
 .rail { list-style: none; display: flex; flex-wrap: wrap; gap: 3px; padding: 0; margin: 8px 0; }
 .rail li { flex: 1 0 auto; text-align: center; font-size: 11px; padding: 3px 7px; border-radius: 3px; background: var(--well); color: var(--muted); }
 .rail li.past { color: var(--ok); }

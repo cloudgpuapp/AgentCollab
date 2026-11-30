@@ -33,7 +33,7 @@ SIGNIN_COOKIE = "ac_signin"     # what a sign-in remembers while the browser is 
 # hub event type -> tabs whose content it changes
 TAB_EVENTS = {
     "task": ("work", "tasks", "changes", "progress", "twin"), "approval": ("work", "approvals", "progress"),
-    "artifact": ("docs", "changes", "approvals", "twin"), "diff": ("changes",), "agent": ("live",),
+    "artifact": ("docs", "changes", "approvals", "twin"), "diff": ("changes",), "agent": ("live", "work"),
     "locks": ("locks",), "audit": ("audit",), "deploy": ("progress",), "workspace": ("work", "progress", "twin"),
 }
 HOME_EVENTS = ("task", "approval", "room", "workspace", "message")     # what changes a card on the front page
@@ -47,7 +47,7 @@ LANE = {"open": "todo", "claimed": "doing", "mr_review": "review", "review": "re
 SHOWN = {"done": 6}
 KIND_WORDS = {"question": "❓ Question", "merge": "🔀 Merge", "plan": "🗺️ Plan", "stage": "🚦 Stage gate",
               "policy": "⚠️ Policy", "artifact": "📄 Document", "generic": "🛂 Approval",
-              "permission": "🔐 Permission"}
+              "permission": "🔐 Permission", "team": "👥 Team"}
 RUNTIMES = ["claude-code", "claude-desktop", "claude-code-ide", "codex-cli", "codex-app", "codex-ide", "qwen-code",
             "qoder", "qoder-cli", "gemini-cli", "copilot-cli", "cursor", "opencode", "claude-reasoning", "custom"]
 
@@ -277,7 +277,8 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
         plans = [t for t in tasks if t["kind"] == "plan"]
         return {"waiting": waiting(room), "columns": columns, "working": working, "any_tasks": bool(tasks),
                 "plan": plans[-1] if plans else None, "stage_keys": STAGE_KEYS,
-                "stage": (await api(request, "GET", f"/api/workspaces/{ws}/stage"))[1] if ws else None}
+                "stage": (await api(request, "GET", f"/api/workspaces/{ws}/stage"))[1] if ws else None,
+                "team": (await api(request, "GET", f"/api/workspaces/{ws}/team"))[1] if ws else None}
 
     async def panel_ctx(request: Request, me: dict, tab: str, room: str, error: str | None = None) -> dict:
         ws = room_ws(room)
@@ -576,6 +577,21 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
         status, body = await api(request, "POST", f"/api/workspaces/{name}/advance")
         return await back_to(request, me, back, room, err(status, body), "approvals" if status < 400 else "progress")
 
+    @app.post("/ui/workspace/{name}/staffing", include_in_schema=False)
+    async def staffing_(request: Request, name: str, room: str = "general", back: str = "work",
+                        max_agents: str = Form(""), supervise: str = Form(""), supervised: str = Form("")):
+        """How many agents the hub may run for a project at once, and whether its architect supervises."""
+        me = need(request, mutate=True)
+        change: dict = {}
+        if max_agents.strip():
+            if not max_agents.strip().isdigit():
+                return await back_to(request, me, back, room, "Give the number of agents as digits.", "work")
+            change["max_agents"] = int(max_agents)
+        if supervised:      # the form that carries the checkbox: unticked, it sends nothing for it
+            change["supervise"] = bool(supervise)
+        status, body = await api(request, "PUT", f"/api/workspaces/{quote(name, safe='')}/staffing", json=change)
+        return await back_to(request, me, back, room, err(status, body), "work")
+
     @app.post("/ui/rooms", include_in_schema=False)
     async def new_room(request: Request, name: str = Form(...), topic: str = Form("")):
         need(request, mutate=True)
@@ -616,7 +632,8 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
 
     @app.post("/ui/projects", include_in_schema=False)
     async def new_project(request: Request, name: str = Form(...), repo: str = Form(...), team: str = Form(""),
-                          start: str = Form(""), requirement: str = Form(""), ci: str = Form("")):
+                          start: str = Form(""), requirement: str = Form(""), ci: str = Form(""),
+                          max_agents: str = Form("")):
         """A project in one go: its repository and room, a team if one was picked, and what it should build."""
         from .roles import library
         need(request, mutate=True)
@@ -625,7 +642,8 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
         def again(why: str) -> HTMLResponse:
             return HTMLResponse(render(
                 "modal_new_project.html", lib=library(), error=why,
-                v={"name": name, "repo": repo, "team": team, "requirement": requirement},
+                v={"name": name, "repo": repo, "team": team, "requirement": requirement,
+                   "max_agents": max_agents},
                 machines=[m for m in store.list_machines() if m["online"]]))
         status, body = await api(request, "POST", "/api/workspaces", json={"name": name, "repo": repo,
                                                                           "ci_required": bool(ci)})
@@ -638,6 +656,12 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
             if status >= 400:       # the project is there; say what did not happen
                 return again(f"Project {name} was created, but its team was not: {err(status, body)}")
             made = body["agents"]
+        if max_agents.strip().isdigit() and int(max_agents):   # the hub staffs it: first an architect, to plan
+            status, body = await api(request, "PUT", f"/api/workspaces/{quote(name, safe='')}/staffing",
+                                     json={"max_agents": int(max_agents)})
+            if status >= 400:
+                return again(f"Project {name} was created, but the hub was not let to run its agents: "
+                             f"{err(status, body)}")
         if requirement:
             title = requirement.splitlines()[0][:80]
             await api(request, "POST", "/api/requirements", json={"room": name, "title": title,

@@ -10,9 +10,10 @@
 <script>
 const modal = document.getElementById("modal");
 const bottom = () => { const m = document.getElementById("msgs"); if (m) m.scrollTop = m.scrollHeight; };
-// A list is not redrawn under someone who is typing in it, or who has typed something and not sent it yet.
+// A list is not redrawn under someone who is typing in it, or who has typed or ticked something and not sent it yet.
 window.busy = (sel) => !!document.querySelector(sel + " :focus") ||
-  [...document.querySelectorAll(sel + " input, " + sel + " textarea")].some((e) => e.value !== e.defaultValue);
+  [...document.querySelectorAll(sel + " input, " + sel + " textarea")].some((e) =>
+    e.type === "checkbox" || e.type === "radio" ? e.checked !== e.defaultChecked : e.value !== e.defaultValue);
 document.body.addEventListener("htmx:afterSwap", (e) => {
   const d = e.detail || {}, to = (d.target || {}).id, from = (d.requestConfig || {}).elt;
   if (to === "modal-body") { if (!modal.open) modal.showModal(); }

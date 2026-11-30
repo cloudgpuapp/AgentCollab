@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import gitutil
+from . import gitutil, skills
 from . import sandbox as sandboxes
 from .sdk import Client, HubError
 
@@ -218,6 +218,7 @@ class Worker:
 
     def __post_init__(self) -> None:
         self._seen_diffs: dict[int, float] = {}
+        self._seen_matters: set[str] = set()   # what the team view already put to this orchestrator
         self._task_env: dict[str, dict] = {}   # worktree -> how to reach that task's sandbox services
         self._pool = ThreadPoolExecutor(self.parallel) if self.parallel > 1 else None
         self._running: set = set()
@@ -431,6 +432,7 @@ class Worker:
         prompt = (self.preamble(t["room"], t) + f"\nTask #{t['id']} ({t['kind']}): {t['title']}\n\n{t['detail']}\n"
                   + self.history(t) +
                   f"\nYou are in a git worktree on branch `{t['branch']}`. {what} Edit files and run tests as needed. "
+                  + self.lay_out_skills(wt, t.get("workspace"))
                   + (self.start_sandbox(t, wt, box, cfg) if box else "") + QUALITY_RULES +
                   "\nDo not push or open PRs yourself; the worker commits and pushes. End with a short summary.")
         try:
@@ -635,30 +637,67 @@ class Worker:
             return code, f"quality checks still failing after one fix attempt:\n{report}"
         return 0, out + "\n\n" + out2
 
+    def lay_out_skills(self, wt: str, workspace: str | None) -> str:
+        """The project's approved skills as folders in this task's worktree, where any agent CLI can read them
+        without reaching the hub. Git ignores the folder, so they are never part of the change. Returns what
+        the prompt says about them."""
+        root = Path(wt) / ".agentcollab" / "skills"
+        try:
+            listed = self.client.skills(workspace)
+            if not listed:
+                shutil.rmtree(root, ignore_errors=True)
+                return ""
+            gitutil.keep_out_of_git(wt, "/.agentcollab/")
+            skills.lay_out(root, listed, lambda s: self.client.skill(s["name"], workspace)["text"])
+        except (HubError, OSError, RuntimeError, skills.SkillError) as e:
+            self.log(f"[{self.name}] skills were not laid out in {wt}: {e}")
+            return ""
+        return ("The project's skills (listed above) are in `.agentcollab/skills/` here, a folder each with its "
+                "instructions in SKILL.md: " + ", ".join(f"`{skills.slug(s['name'])}`" for s in listed)
+                + ". Read a skill before doing the work it covers. Git ignores that folder. ")
+
     def do_plan(self, t: dict) -> None:
         """Planning task: draft a task breakdown for a new requirement; a human approves it before work starts."""
         agents = [a for a in self.client.agents() if a["kind"] == "agent"]
         roster = "\n".join(f"- {a['name']}: {a['runtime']} ({a['surface']}), caps {a['capabilities']}" for a in agents)
         docs = ""
         for art in self.client.artifacts(t.get("workspace"))[:10]:  # BRD, notes, emails… the plan must honour
-            if art["current_version"] is None:
+            if art["current_version"] is None or art["kind"] == "skill":      # a skill is how to work, not what
                 continue
             body = self.client.artifact_text(art["id"], limit=12000)["text"]
             docs += f"\n### {art['kind'].upper()}: {art['name']} (artifact {art['id']})\n{body}\n"
         if docs:
             roster += "\n\nProject documents:" + docs
         prompt = (self.preamble(t["room"], t) + f"\nPlan this requirement (task #{t['id']}): {t['title']}\n\n"
-                  f"{t['detail']}\n\nAgents available:\n{roster}\n\n"
+                  f"{t['detail']}\n\nAgents available:\n{roster}\n\n{self.team_note(t.get('workspace'))}"
                   "Break it into small, independently reviewable tasks (each one PR). Reply with ONLY a JSON object:\n"
                   '{"summary": "...", "tasks": [{"key": "t1", "title": "...", "detail": "acceptance criteria", '
-                  '"requires": ["code"], "assignee": "any", "depends_on": []}]}\n'
+                  '"requires": ["code"], "assignee": "any", "depends_on": []}], '
+                  '"team": [{"role": "backend", "count": 2}]}\n'
                   "depends_on lists keys of earlier tasks. Put risks and open questions in summary.")
         code, out = self.run_cli(prompt, task_id=t["id"], purpose="plan")
         plan = _extract_json(out) if code == 0 else None
         if not plan or not plan.get("tasks"):
             self.client.complete(t["id"], f"could not produce a valid plan: {out[-2000:]}", "open")
             return
-        self.client.submit_plan(t["id"], plan.get("summary", ""), plan["tasks"])
+        team = plan.get("team") if isinstance(plan.get("team"), list) else None
+        self.client.submit_plan(t["id"], plan.get("summary", ""), plan["tasks"], team or None)
+
+    def team_note(self, workspace: str | None) -> str:
+        """What a planner is told about the team: who decides its shape (it does) and who starts it."""
+        from .roles import ROLES
+        if not workspace:
+            return ""
+        try:
+            limit = self.client.team(workspace)["limit"]
+        except HubError:
+            return ""
+        starts = (f"The hub starts agents for this project by itself, {limit} at once at most"
+                  if limit else "A person is asked before the hub starts any agent for this project")
+        return (f'You decide the shape of the team. {starts}. In "team", say which roles the plan needs and how '
+                "many of each: as many as have tasks that can be worked on at the same time, no more. Leave "
+                '"team" out when the agents above are enough. A task may name the one "role" that should take it. '
+                f"Roles: {', '.join(ROLES)}.\n\n")
 
     def run_verification(self, t: dict) -> str | None:
         """Verify-stage reports come from the built-in runners (evidence), not from the model's opinion.
@@ -801,7 +840,64 @@ class Worker:
                 self.client.say(t["room"], f"🧭 @{t['claimed_by']} course correction on #{t['id']}: {m.group(2)}")
             else:
                 self.client.pause(t["id"], m.group(2) or "orchestrator: drift")
-        return acted
+        return acted + self.lead_once()
+
+    LEAD_ACTIONS = re.compile(r"^\s*(TEAM|WHY|ASSIGN|RESUME|SAY)\b[ \t]*(.*)$", re.M)
+
+    def lead_once(self) -> int:
+        """The orchestrator's other job. When the team view puts something new to it (work nobody can take, a
+        blocked task, a worker that cannot run, work held up by the limit), it decides: change the team, hand a
+        task to somebody else, reopen a blocked one with advice, or tell the people. One model run per new matter."""
+        if not self.workspace:
+            return 0
+        try:
+            view = self.client.team(self.workspace)
+        except HubError:
+            return 0
+        matters = {a["key"]: a["text"] for a in view["attention"]}
+        new = [k for k in matters if k not in self._seen_matters]
+        self._seen_matters = set(matters)
+        if not new:
+            return 0
+        people = "\n".join(
+            f"- {m['name']} [{'/'.join(m['roles']) or 'no role'}] {m['state']}"
+            + "".join(f", on #{t['id']} {t['title']}" for t in m["tasks"]) for m in view["members"])
+        limit = (f"{view['limit']} of them may run at once; a person sets that number" if view["limit"]
+                 else "the hub starts none of them; a person does, or lets the hub")
+        prompt = (
+            f"You are the ORCHESTRATOR of project {self.workspace}. You decide the shape of its team and who does "
+            f"what; the hub starts and stops the agents.\n\nTeam ({limit}):\n{people or '- nobody yet'}\n\n"
+            "Needs a decision:\n" + "\n".join(f"- {matters[k]}" for k in matters) + "\n\n"
+            "Reply with one action per line, and nothing else; `OK` when nothing should change:\n"
+            "TEAM <role>=<count> ...      the whole team you want, e.g. TEAM backend=2 frontend=1 reviewer=1\n"
+            "WHY <one sentence>           why the team should be so (a person reads it)\n"
+            "ASSIGN <task id> <agent>     give a task to one of the agents above, or to `any`\n"
+            "RESUME <task id> <advice>    reopen a blocked task, with what to do differently\n"
+            "SAY <message>                tell the people something only they can decide\n")
+        code, out = self.run_cli(prompt, purpose="lead")
+        if code != 0:
+            return 0
+        acts = self.LEAD_ACTIONS.findall(out)
+        why = next((rest.strip() for verb, rest in acts if verb == "WHY"), "")
+        done = 0
+        for verb, rest in acts:
+            words = rest.split()
+            try:
+                if verb == "TEAM":
+                    team = [{"role": r, "count": int(n)} for r, n in (w.split("=", 1) for w in words if "=" in w)]
+                    self.client.propose_team(self.workspace, team, why)
+                elif verb == "ASSIGN" and len(words) >= 2:
+                    self.client.reassign(int(words[0].lstrip("#")), words[1].lstrip("@"), "orchestrator's call")
+                elif verb == "RESUME" and len(words) >= 2:
+                    self.client.resume_task(int(words[0].lstrip("#")), " ".join(words[1:]))
+                elif verb == "SAY" and rest.strip():
+                    self.client.say(self.workspace, f"🧭 {rest.strip()}")
+                else:
+                    continue
+                done += 1
+            except (HubError, ValueError) as e:     # one refused action does not undo the others
+                self.log(f"[{self.name}] orchestrator: {verb} {rest.strip()[:80]} was not done: {e}")
+        return done
 
     # ---------- main loop ----------
     def step(self, wait: float | None = None) -> bool:

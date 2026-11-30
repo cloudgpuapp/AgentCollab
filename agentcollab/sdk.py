@@ -258,6 +258,23 @@ class Client:
         return self._call("POST", f"/api/artifacts/{artifact_id}/versions",
                           json={"summary": summary, "task_id": task_id, **self._content(path, text)})
 
+    # skills: instructions the team's agents load when the work calls for them
+    def skills(self, workspace: str | None = None) -> list[dict]:
+        """The approved skills of a project and those kept for every project: name, description, files."""
+        return self._call("GET", "/api/skills", params={"workspace": workspace} if workspace else {})
+
+    def skill(self, name: str, workspace: str | None = None, file: str | None = None) -> dict:
+        """One approved skill by name. `text` is the whole of it (its SKILL.md, then its other files, each under
+        a line that names it); with `file`, that one file of it. `files` lists what it has."""
+        from urllib.parse import quote
+        params = {**({"workspace": workspace} if workspace else {}), **({"file": file} if file else {})}
+        return self._call("GET", f"/api/skills/{quote(name, safe='')}", params=params)
+
+    def add_skill(self, text: str, workspace: str | None = None, summary: str = "") -> dict:
+        """Give a project (without one: every project) a skill: its SKILL.md, with its other files after it as
+        agentcollab.skills.bundle puts them. A person's upload counts at once; an agent's waits for approval."""
+        return self._call("POST", "/api/skills", json={"text": text, "workspace": workspace, "summary": summary})
+
     def note_artifact(self, artifact_id: int, text: str, version: int | None = None) -> dict:
         return self._call("POST", f"/api/artifacts/{artifact_id}/notes", json={"text": text, "version": version})
 
@@ -269,8 +286,10 @@ class Client:
             f.write(r.content)
         return dest
 
-    def submit_plan(self, task_id: int, summary: str, tasks: list[dict]) -> dict:
-        return self._call("POST", f"/api/tasks/{task_id}/plan", json={"summary": summary, "tasks": tasks})
+    def submit_plan(self, task_id: int, summary: str, tasks: list[dict], team: list[dict] | None = None) -> dict:
+        """The breakdown, and (optionally) the agents it needs: [{"role": "backend", "count": 2}, …]."""
+        return self._call("POST", f"/api/tasks/{task_id}/plan", json={"summary": summary, "tasks": tasks,
+                                                                     "team": team})
 
     def heartbeat(self, task_id: int, note: str | None = None, diff: str | None = None) -> dict:
         """Keep the claim alive during long work; note = checkpoint for whoever resumes after a crash;
@@ -388,9 +407,26 @@ class Client:
         kept = {k: row[k] for k in ("machine", "preset", "parallel", "ask_permission")}
         return self._call("PUT", f"/api/fleet/{agent}", json={**kept, "desired": "stop"})
 
-    def machine_heartbeat(self, name: str, host: str, version: str, repos: dict, agents: list) -> dict:
-        return self._call("POST", f"/api/machines/{name}/heartbeat", json={"host": host, "version": version,
-                                                                          "repos": repos, "agents": agents})
+    def machine_heartbeat(self, name: str, host: str, version: str, repos: dict, agents: list,
+                          clis: list[str] | None = None) -> dict:
+        return self._call("POST", f"/api/machines/{name}/heartbeat", json={
+            "host": host, "version": version, "repos": repos, "agents": agents, "clis": clis or []})
+
+    # ---------- the team: its shape is the architect's, how many may run at once is a person's ----------
+    def team(self, workspace: str) -> dict:
+        """Who is on the project and what each is doing, which work waits and why, what needs a decision."""
+        return self._call("GET", f"/api/workspaces/{workspace}/team")
+
+    def propose_team(self, workspace: str, team: list[dict], reason: str = "") -> dict:
+        """The team this project should have: [{"role": "backend", "count": 2, "preset": "qwen"}, …]. The hub
+        staffs it as far as the project's limit goes; beyond that a person is asked."""
+        return self._call("POST", f"/api/workspaces/{workspace}/team", json={"team": team, "reason": reason})
+
+    def set_staffing(self, workspace: str, max_agents: int | None = None, machine: str | None = None,
+                     supervise: bool | None = None, idle_minutes: int | None = None) -> dict:
+        """How many agents the hub may run for this project at once (operator only; 0: none)."""
+        return self._call("PUT", f"/api/workspaces/{workspace}/staffing", json={
+            "max_agents": max_agents, "machine": machine, "supervise": supervise, "idle_minutes": idle_minutes})
 
     def library(self) -> dict:
         """Every role as an agent to add, and the ready-made teams."""

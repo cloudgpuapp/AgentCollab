@@ -16,13 +16,15 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Web
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
-from . import __version__, gitutil, metrics, permissions
+from . import __version__, gitutil, metrics, permissions, skills
 from . import sandbox as sandboxes
 from .atlassian import Confluence, Jira
 from .db import DatabaseUnavailable, is_postgres
 from .github import GitHub, GitHubError, verify_signature
 from .limits import Failures, Gate, Rate, retry_after
 from .signin import Google
+from .staffing import MAX_RUNNING, Staffing, check_team, team_for
+from .staffing import words as team_words
 from .store import Store, StoreError, check_name
 from .twin import Twin, check_config
 
@@ -154,6 +156,25 @@ class RequirementIn(BaseModel):
 class PlanIn(BaseModel):
     summary: str = ""
     tasks: list[dict]
+    team: list[dict] | None = None        # the agents the plan needs: [{"role": "backend", "count": 2}]
+
+
+class StaffingIn(BaseModel):
+    max_agents: int | None = Field(default=None, ge=0, le=MAX_RUNNING)    # the hub runs this many at once; 0: none
+    machine: str | None = Field(default=None, max_length=64)              # only on this machine; "": any
+    supervise: bool | None = None         # the architect also watches the work while it is written
+    idle_minutes: int | None = Field(default=None, ge=1, le=240)
+
+
+class SkillIn(BaseModel):
+    text: str = Field(min_length=1, max_length=skills.MAX_TOTAL)   # its SKILL.md, then its files (skills.bundle)
+    workspace: str | None = None          # the project it is for; none: every project
+    summary: str = Field(default="", max_length=500)                # where it came from, what changed
+
+
+class TeamProposalIn(BaseModel):
+    team: list[dict] = Field(max_length=40)                               # [{"role", "count", "preset"?}]
+    reason: str = Field(default="", max_length=500)
 
 
 class WorkspaceSettingsIn(BaseModel):
@@ -276,6 +297,7 @@ class FleetIn(BaseModel):
     desired: str = "run"                                 # run | stop
     parallel: int = Field(default=1, ge=1, le=8)
     ask_permission: bool = False
+    managed: bool = False                                # the hub starts and stops it as the project's work needs
 
 
 class MachineIn(BaseModel):
@@ -283,6 +305,7 @@ class MachineIn(BaseModel):
     version: str = ""
     repos: dict[str, str] = Field(default_factory=dict)  # project -> where its clone is on that machine
     agents: list[dict] = Field(default_factory=list, max_length=200)    # how each worker is doing
+    clis: list[str] = Field(default_factory=list, max_length=20)        # the agent CLIs on that machine's PATH
 
 
 class TeamIn(BaseModel):
@@ -381,6 +404,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                   lease_seconds or float(os.environ.get("AGENTCOLLAB_LEASE_SECONDS", LEASE_SECONDS)),
                   max_attempts or int(os.environ.get("AGENTCOLLAB_MAX_ATTEMPTS", MAX_ATTEMPTS)))
     events = Events()
+    staffing = Staffing(store)      # who a project's team is, and which of its workers should be running
 
     def limit(given: int | None, variable: str, default: int) -> int:
         return int(given if given is not None else os.environ.get(variable, default))
@@ -428,6 +452,24 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                                      f"open again (attempt {t['attempts'] + 1} next).{note} @here")
         return changed
 
+    async def tend_projects() -> None:
+        """What a project needs done without anybody asking: its team kept in step with its work, and the next
+        stage gate put in front of a person as soon as nothing holds it up."""
+        for ws in store.list_workspaces():
+            try:
+                if staffing.config(ws)["max_agents"]:
+                    await staff(ws["name"])
+                if ws["stage"]:
+                    st = stage_status(ws["name"])
+                    if st["blockers"] or not st["next"]:
+                        continue
+                    asked = [a for a in store.list_approvals() if a["kind"] == "stage" and a["ref"] == ws["name"]
+                             and a["action"].endswith(gate_name(st))]
+                    if not asked:       # pending already, or a person said no: then it is theirs to ask for again
+                        await open_gate(st, HUB)
+            except Exception as e:      # one project's trouble is not the others'
+                print(f"tending {ws['name']}: {e!r}", flush=True)
+
     async def reconcile_github() -> int:
         """Catch up on webhooks missed while the hub was down: PR merged/closed and CI results."""
         if not gh.enabled:
@@ -465,6 +507,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         while True:
             try:
                 await recover_once()
+                await tend_projects()
                 if loop.time() - last_reconcile > reconcile_interval:
                     last_reconcile = loop.time()
                     await asyncio.to_thread(lambda: None)
@@ -496,6 +539,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
     app.add_middleware(Gate, max_body=body_mb * 1024 * 1024, counts=counts)
     app.state.failures, app.state.counts = failures, counts
     app.state.store = store
+    app.state.staffing = staffing
     app.state.events = events
     app.state.github = gh
     app.state.jira, app.state.confluence = jira, confluence
@@ -591,6 +635,87 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
     async def task_changed(t: dict) -> dict:
         await events.emit("task", t)
         return t
+
+    # ---------- staffing: the architect sizes the team, the hub runs it within the limit a person set ----------
+    def may_lead(me: dict, ws_name: str) -> None:
+        """People, and a project's own orchestrator agents, shape its team and hand out its work."""
+        if me["kind"] == "human":
+            return
+        if "orchestrate" not in me["capabilities"] or (me["workspaces"] and ws_name not in me["workspaces"]):
+            raise HTTPException(403, f"only a person or an orchestrator of {ws_name} can do this")
+
+    async def staff(ws_name: str) -> dict:
+        """One staffing round for a project, told to the people who watch it."""
+        did = staffing.round(ws_name)
+        room = ws_name if store.get_room(ws_name) else None
+
+        async def tell(text: str) -> None:
+            if room:
+                await say(room, text)
+        if did["added"]:
+            await log(HUB, "team.enlist", ws_name, {"agents": did["added"]})
+            await tell("👥 On the team now: " + ", ".join(did["added"]) + ". Each is started when there is work "
+                       "for it.")
+        for x in did["started"]:
+            await log(HUB, "team.start", x["agent"], {"machine": x["machine"], "preset": x["preset"],
+                                                      "task": x["for"]})
+            where = f" on {x['machine']}" if x["machine"] else ": waiting for a machine that runs the daemon"
+            swap = f", with {x['preset']} ({x['instead_of']} is not on that machine)" if x["instead_of"] else ""
+            await tell(f"▶️ Starting {x['agent']}" + (f" for #{x['for']}" if x["for"] else " to watch the work")
+                       + where + swap)
+        for x in did["stopped"]:
+            await log(HUB, "team.stop", x["agent"], {"why": x["why"]})
+            await tell(f"💤 Stopped {x['agent']}: {x['why']}")
+        for name in {*did["added"], *(x["agent"] for x in did["started"] + did["stopped"] + did["moved"])}:
+            await events.emit("agent", store.get_agent(name))
+        if did["held_up"]:      # work waits only because of the limit: that is a person's to raise
+            await ask_for_more(ws_name, did["held_up"])
+        return did
+
+    async def ask_for_more(ws_name: str, held_up: list[int] | tuple = ()) -> dict | None:
+        """Put to a person that the team needs more agents than the hub may run here. Asked once for a team of a
+        size: a "no" stands until the team grows. Where the hub runs nobody yet, this is how a person is asked
+        whether it should."""
+        cfg, size = staffing.config(store.require_workspace(ws_name)), staffing.size(ws_name)
+        if size <= cfg["max_agents"] or size <= cfg["declined"] or any(
+                a["kind"] == "team" and a["ref"] == ws_name for a in store.list_approvals("pending")):
+            return None
+        now, by = cfg["max_agents"], cfg["team_by"] or HUB
+        waits = (f"{len(held_up)} task{'s' if len(held_up) > 1 else ''} wait{'' if len(held_up) > 1 else 's'} "
+                 f"({', '.join(f'#{i}' for i in held_up[:8])}): {now} may run at once and "
+                 f"{'all are' if now > 1 else 'it is'} busy.") if held_up else ""
+        team = team_words(staffing.shape(ws_name)[0])
+        a = store.request_approval(
+            ws_name, by, f"Let the hub run up to {size} agent{'s' if size > 1 else ''} for {ws_name}"
+            + (f" (now {now})" if now else ""),
+            f"Team: {team}." + (f"\n{cfg['team_why']}" if cfg["team_why"] else "")
+            + (f"\n{waits}" if waits else "") + "\n\n" + (
+                f"Approve: up to {size} of the team run at once. Each still starts only when there is work for "
+                f"it, and is stopped after {cfg['idle_minutes']} min without any.\n"
+                f"Reject: {now} run at once at most, and work waits its turn." if now else
+                f"Approve: the hub adds the agents the team lacks and starts each on a machine that runs the "
+                f"daemon when there is work for it, {size} at once at most, and stops one that has had nothing to "
+                f"do for {cfg['idle_minutes']} min.\n"
+                "Reject: the hub starts nothing; you add and start agents yourself."),
+            kind="team", ref=ws_name, options=[str(size)])
+        await events.emit("approval", a)
+        await say(ws_name, f"👥 Approval #{a['id']}: " + (waits if waits else f"{by} asks for a team of "
+                                                           f"{team_words(cfg['team'])}.") + " @here")
+        return a
+
+    async def propose_team(ws_name: str, team: list[dict], by: str, why: str = "", asks: bool = True) -> dict:
+        """Keep the team somebody decided on and staff it as far as the project's limit goes. A person is asked
+        for more only when it matters: work waits at the limit, or the hub runs nobody here yet."""
+        staffing.set_team(ws_name, team, by, why)
+        await log(by, "team.set", ws_name, {"team": team_words(team), "why": why})
+        for a in store.list_approvals("pending"):       # a newer team: the question about the older one is void
+            if a["kind"] == "team" and a["ref"] == ws_name:
+                await events.emit("approval", store.decide_approval(a["id"], HUB, False, "a newer team was proposed"))
+        await staff(ws_name)
+        if asks and not staffing.config(store.require_workspace(ws_name))["max_agents"]:
+            await ask_for_more(ws_name)
+        await events.emit("workspace", store.get_workspace(ws_name))
+        return staffing.view(ws_name)
 
     # ---------- PR pipeline ----------
     def merge_blockers(t: dict, live: bool = True) -> list[str]:
@@ -698,6 +823,10 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
             return
         kids = [k for k in store.list_tasks(parent_id=parent["id"]) if k["kind"] == "work"]
         if kids and all(k["status"] in ("merged", "done") for k in kids):
+            if parent["kind"] == "plan":    # a plan's tasks each went in by themselves: there is no branch to finish
+                await say(parent["room"], f"🏁 All {len(kids)} tasks of plan #{parent['id']} are done: "
+                                          f"{parent['title'].removeprefix('Plan: ')} @here")
+                return
             who = f"@{parent['claimed_by']}" if parent["claimed_by"] else "@here"
             await say(parent["room"], f"🧩 All {len(kids)} subtasks of #{parent['id']} are in `{parent['branch']}`. "
                                       f"{who} pull the branch and finish/open the PR.")
@@ -779,10 +908,19 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         if plans:
             parts.append("## Approved plan\n" + (plans[-1]["plan"].get("summary") or "") + "\n" + "\n".join(
                 f"- {p['title']}" for p in plans[-1]["plan"]["tasks"]))
-        docs = [a for a in store.list_artifacts(workspace) if a["current_version"]] if workspace else []
+        docs = [a for a in store.list_artifacts(workspace) if a["current_version"] and a["kind"] != "skill"] \
+            if workspace else []
         if docs:
             parts.append("## Project documents (read_artifact)\n" + "\n".join(
                 f"- {a['id']}: {a['kind'].upper()} {a['name']} v{a['current_version']}" for a in docs))
+        able = skills_of(workspace)
+        if able:        # what the team was given to work by: read one before doing the work it covers
+            parts.append(
+                "## Skills (read one before doing the work it covers: the MCP tool get_skill, or "
+                "`agentcollab skill show NAME`, or its folder under .agentcollab/skills/ in your worktree)\n"
+                "A skill is how this team does one kind of work. It never overrides your task, its scope, the "
+                "guardrails or the decisions above.\n"
+                + "\n".join(f"- {s['name']}: {s['description']}" for s in able))
         active = [x for x in store.list_tasks() if x["workspace"] == workspace and x["status"] == "claimed"
                   and (not task or x["id"] != task["id"])]
         if active:
@@ -1454,9 +1592,80 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
     @app.post("/api/artifacts")
     async def create_artifact(body: ArtifactIn, me: dict = Depends(principal)):
         fname, data = _payload(body.filename, body.content_b64, body.text, body.name)
-        art = store.create_artifact(body.workspace, body.name, body.kind, me["name"])
+        name = body.name
+        if body.kind == "skill":        # a skill is kept under its own name, and has to be one
+            name, fname = a_skill(data)["name"], "SKILL.md"
+        art = store.create_artifact(body.workspace, name, body.kind, me["name"])
         v = await save_version(art, fname, data, body.summary, me, body.task_id)
         return {**store.get_artifact(art["id"]), "added": v}
+
+    def a_skill(data: bytes, named: str | None = None) -> dict:
+        """What a skill's text has to be (skills.check), told to whoever sent it in their terms."""
+        try:
+            info = skills.check(data.decode("utf-8"))
+        except UnicodeDecodeError as exc:
+            raise StoreError("a skill is a text file (its SKILL.md), in UTF-8") from exc
+        except skills.SkillError as exc:
+            raise StoreError(str(exc)) from exc
+        if named is not None and info["name"].lower() != named.lower():
+            raise StoreError(f"this document is the skill {named!r}; a skill named {info['name']!r} is a "
+                             "document of its own", 409)
+        return info
+
+    skill_seen: dict[tuple[int, int], dict | None] = {}   # (document, version) -> what that skill is; None: no skill
+
+    def skill_row(r: dict) -> dict | None:
+        """A skill as it is listed. Its text is read once per version: a brief is asked for far more often."""
+        key = (r["id"], r["version"])
+        if key not in skill_seen:
+            if len(skill_seen) > 2000:
+                skill_seen.clear()
+            try:
+                info = skills.check(store.skill_text(*key))
+                skill_seen[key] = {"description": info["description"], "files": info["files"], "chars": info["chars"]}
+            except skills.SkillError:      # kept from before a rule changed: still a document, not offered as a skill
+                skill_seen[key] = None
+        return {**r, **skill_seen[key]} if skill_seen[key] else None
+
+    def skills_of(ws_name: str | None) -> list[dict]:
+        return [row for row in map(skill_row, store.list_skills(ws_name)) if row]
+
+    @app.get("/api/skills")
+    async def skills_(workspace: str | None = None, me: dict = Depends(principal)):
+        """The approved skills of a project (and those kept for every project): name, description, files."""
+        return skills_of(workspace if workspace is not None else me.get("scope"))
+
+    @app.post("/api/skills")
+    async def add_skill(body: SkillIn, me: dict = Depends(principal)):
+        """Give a project (or every project) a skill, or a skill that is there a new version. A person's upload
+        counts at once; an agent's waits for a person's approval, like any change to a document."""
+        data = body.text.encode("utf-8")
+        info = a_skill(data)
+        art = store.artifact_by_name(body.workspace, info["name"])
+        if art and art["kind"] != "skill":
+            raise StoreError(f"a document named {info['name']!r} is there already, and it is no skill", 409)
+        art = art or store.create_artifact(body.workspace, info["name"], "skill", me["name"])
+        v = await save_version(art, "SKILL.md", data, body.summary, me, None)
+        return {"skill": info["name"], "description": info["description"], "files": info["files"],
+                "workspace": body.workspace, "artifact": art["id"], **v}
+
+    @app.get("/api/skills/{name}")
+    async def skill_(name: str, workspace: str | None = None, file: str | None = None,
+                     me: dict = Depends(principal)):
+        """One approved skill, by name. `text` is the whole of it (its SKILL.md, then each other file under a
+        line that names it); with `file`, only that file of it."""
+        ws_name = workspace if workspace is not None else me.get("scope")
+        for row in skills_of(ws_name):
+            if row["name"].lower() == name.lower() or skills.slug(row["name"]) == skills.slug(name):
+                text = store.skill_text(row["id"], row["version"])
+                if file is None:
+                    return {**row, "text": text}
+                wanted = file.strip().lstrip("./")
+                part = next((t for p, t in skills.unbundle(text) if p == wanted), None)
+                if part is None:
+                    raise HTTPException(404, f"the skill {row['name']} has no file {file!r}")
+                return {**row, "file": wanted, "text": part}
+        raise HTTPException(404, f"no approved skill {name!r}" + (f" in {ws_name}" if ws_name else ""))
 
     @app.get("/api/artifacts/{aid}")
     async def artifact(aid: int, _: dict = Depends(principal)):
@@ -1498,6 +1707,9 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
     async def add_version(aid: int, body: VersionIn, me: dict = Depends(principal)):
         art = store.require_artifact(aid)
         fname, data = _payload(body.filename, body.content_b64, body.text, art["name"])
+        if art["kind"] == "skill":
+            a_skill(data, art["name"])
+            fname = "SKILL.md"
         return await save_version(art, fname, data, body.summary, me, body.task_id)
 
     @app.post("/api/artifacts/{aid}/notes")
@@ -1636,6 +1848,14 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         lines = "\n".join(f"{x['key']}. {x['title']} → {x['assignee']}"
                           + (f" (after {', '.join(x['depends_on'])})" if x["depends_on"] else "")
                           for x in t["plan"]["tasks"])
+        if t["plan"].get("team"):       # the agents its author says the plan needs
+            lines += f"\n\n👥 Team: {team_words(t['plan']['team'])}"
+            if t["plan"].get("team_left_out"):
+                lines += "\nLeft out of the team: " + "; ".join(t["plan"]["team_left_out"])
+        elif t["workspace"] and staffing.config(store.require_workspace(t["workspace"]))["max_agents"]:
+            ws_ = store.require_workspace(t["workspace"])
+            lines += ("\n\n👥 Team, worked out from the tasks: "
+                      + team_words(team_for(t["plan"]["tasks"], ws_["review_required"])))
         a = store.request_approval(t["room"], by, f"Approve plan for: {t['title'].removeprefix('Plan: ')}",
                                    f"{t['plan'].get('summary', '')}\n\n{lines}".strip(), kind="plan",
                                    task_id=t["id"])
@@ -1652,10 +1872,14 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         if t["claimed_by"] != me["name"] and me["kind"] != "human":
             raise HTTPException(403, f"claim plan task {tid} first")
         tasks = store.validate_plan(body.tasks)
-        t = await task_changed(store.update_task(
-            tid, plan=json.dumps({"summary": body.summary, "tasks": tasks}), status="review",
-            lease_expires=None))
-        await log(me["name"], "plan.submitted", f"task:{tid}", {"tasks": len(tasks)})
+        plan: dict = {"summary": body.summary, "tasks": tasks}
+        if body.team:       # a model wrote it: what is wrong in it is left out and said, the plan is not refused
+            plan["team"], left_out = check_team(body.team, strict=False)
+            if left_out:
+                plan["team_left_out"] = left_out
+        t = await task_changed(store.update_task(tid, plan=json.dumps(plan), status="review", lease_expires=None))
+        await log(me["name"], "plan.submitted", f"task:{tid}", {"tasks": len(tasks),
+                                                                "team": team_words(plan.get("team") or [])})
         await plan_approval(t, me["name"])
         return t
 
@@ -1675,6 +1899,18 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         await task_changed(store.require_task(t["id"]))
         await say(t["room"], "✅ Plan approved → " + ", ".join(f"#{k['id']} {k['title']}" for k in created)
                   + " @here", sender=by)
+        if t["workspace"]:      # the plan's team: its author's, or (where the hub staffs) worked out from the tasks
+            ws_ = store.require_workspace(t["workspace"])
+            cfg = staffing.config(ws_)
+            if t["plan"].get("team"):
+                await propose_team(t["workspace"], t["plan"]["team"], t["claimed_by"] or by, f"For plan #{t['id']}.")
+            elif cfg["max_agents"]:
+                have = {e["role"]: e for e in cfg["team"]}
+                for e in team_for(tasks, ws_["review_required"]):      # a second plan only ever adds to the team
+                    if e["count"] > have.get(e["role"], {"count": 0})["count"]:
+                        have[e["role"]] = {**e, "preset": have.get(e["role"], e)["preset"]}
+                await propose_team(t["workspace"], list(have.values()), HUB, f"Worked out from plan #{t['id']}.",
+                                   asks=False)
         return created
 
     # ---------- architect mode: roles + SDLC stage gates ----------
@@ -1690,7 +1926,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         if body.preset not in PRESET_RUNTIME:
             raise StoreError(f"unknown CLI {body.preset!r}; known: {', '.join(PRESET_RUNTIME)}")
         row = store.set_fleet(agent, body.machine, body.preset, me["name"], body.parallel, body.ask_permission,
-                              body.desired)
+                              body.desired, managed=body.managed)
         await log(me["name"], f"fleet.{body.desired}", agent, {"machine": body.machine, "preset": body.preset})
         await events.emit("agent", store.get_agent(agent))
         return row
@@ -1707,10 +1943,45 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         """A daemon says how its workers are doing and learns which ones it should be running. It runs as the
         operator, on the operator's machine; what it is told to run is a preset's name, never a command."""
         before = {(m["name"], json.dumps(m["report"], sort_keys=True)) for m in store.list_machines() if m["online"]}
-        m = store.machine_seen(name, body.host, body.version, body.repos, body.agents[:200])
+        m = store.machine_seen(name, body.host, body.version, body.repos, body.agents[:200], body.clis)
         if (name, json.dumps(m["report"], sort_keys=True)) not in before:   # only a change is news
             await events.emit("agent", {"machine": name})
+        for ws_name in sorted(body.repos):      # the work may have changed since this machine last asked
+            ws = store.get_workspace(ws_name)
+            try:
+                if ws and staffing.config(ws)["max_agents"]:
+                    await staff(ws_name)
+            except Exception as e:      # the machine still has to learn what it should run
+                print(f"staffing {ws_name}: {e!r}", flush=True)
         return {"agents": store.list_fleet(name), "interval": 5}
+
+    @app.get("/api/workspaces/{name}/team")
+    async def team_status(name: str, _: dict = Depends(principal)):
+        """Who is on the project and what each is doing, which work waits and why, what needs a decision."""
+        return staffing.view(name)
+
+    @app.put("/api/workspaces/{name}/staffing")
+    async def set_staffing(name: str, body: StaffingIn, me: dict = Depends(human)):
+        """A person's part of staffing: how many agents the hub may run for this project at once (0: none)."""
+        staffing.configure(name, body.max_agents, body.machine, body.supervise, body.idle_minutes)
+        await log(me["name"], "team.limit", name, {k: v for k, v in body.model_dump().items() if v is not None})
+        if body.max_agents is not None:     # a person who sets the number has answered the question about it
+            for a in store.list_approvals("pending"):
+                if a["kind"] == "team" and a["ref"] == name:
+                    await events.emit("approval", store.decide_approval(
+                        a["id"], HUB, False, f"the limit was set to {body.max_agents} by {me['name']}"))
+        await staff(name)
+        await events.emit("workspace", store.get_workspace(name))
+        return staffing.view(name)
+
+    @app.post("/api/workspaces/{name}/team")
+    async def set_team(name: str, body: TeamProposalIn, me: dict = Depends(principal)):
+        """The shape of the team: which roles and how many of each. A person's word is final; an orchestrator's
+        is staffed as far as the project's limit goes, and a person is asked about the rest."""
+        store.require_workspace(name)
+        may_lead(me, name)
+        team, _ = check_team(body.team)
+        return await propose_team(name, team, me["name"], body.reason, asks=me["kind"] != "human")
 
     @app.get("/api/library")
     async def library_(_: dict = Depends(principal)):
@@ -1822,10 +2093,32 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
     async def get_stage(name: str, _: dict = Depends(principal)):
         return stage_status(name)
 
+    def gate_name(st: dict) -> str:
+        return f"{st['title']} → {st['next']}"
+
+    async def open_gate(st: dict, by: str) -> dict:
+        """Put the gate to the next stage in front of a person, with what they should know before deciding."""
+        name = st["workspace"]
+        go_live = st["next"] == "operate"
+        detail = "Deliverables: " + ", ".join(f"{k} ({v})" for k, v in st["deliverables"].items())
+        traced, gaps, what = trace_of(name), [], ""
+        if st["stage"] == "build":          # what was asked for and is not built
+            gaps, what = [r["id"] for r in traced["requirements"] if not r["built"]], "No finished task for"
+        elif st["stage"] in ("verify", "release"):      # … or is built and not shown to work
+            gaps, what = traced["gaps"], "No finished task and test evidence for"
+        if gaps:
+            detail += (f"\n⚠️ {what}: {', '.join(gaps[:20])}"
+                       + (f" and {len(gaps) - 20} more" if len(gaps) > 20 else ""))
+        a = store.request_approval(name, by, ("🚀 Production go-live" if go_live else "Stage gate")
+                                   + f": {gate_name(st)}", detail, kind="stage", ref=name)
+        await events.emit("approval", a)
+        await say(name, f"🚦 Approval #{a['id']}: gate {st['stage']} → {st['next']} is ready for review @here")
+        return a
+
     @app.post("/api/workspaces/{name}/advance")
     async def advance(name: str, me: dict = Depends(principal)):
         """Ask to move to the next stage. Needs every deliverable approved and every stage task finished,
-        then the human approves the gate."""
+        then the human approves the gate. The hub asks by itself as soon as nothing holds the gate up."""
         st = stage_status(name)
         if st["blockers"]:
             raise StoreError("stage gate closed: " + "; ".join(st["blockers"]), 409)
@@ -1834,18 +2127,14 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         pending = [a for a in store.list_approvals("pending") if a["kind"] == "stage" and a["ref"] == name]
         if pending:
             return pending[0]
-        go_live = st["next"] == "operate"
-        a = store.request_approval(name, me["name"], ("🚀 Production go-live" if go_live else "Stage gate")
-                                   + f": {st['title']} → {st['next']}",
-                                   "Deliverables: " + ", ".join(f"{k} ({v})" for k, v in st["deliverables"].items()),
-                                   kind="stage", ref=name)
-        await events.emit("approval", a)
-        await say(name, f"🚦 Approval #{a['id']}: gate {st['stage']} → {st['next']} is ready for review @here")
-        return a
+        return await open_gate(st, me["name"])
 
     @app.get("/api/workspaces/{name}/trace")
     async def trace(name: str, _: dict = Depends(principal)):
         """Requirement → tasks → PRs → test evidence, from the ids (R1, NFR-2) in the approved documents."""
+        return trace_of(name)
+
+    def trace_of(name: str) -> dict:
         from .sdlc import requirement_ids
         req_text = ""
         for doc in ("Requirement", "Requirements & NFRs"):
@@ -1884,7 +2173,17 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         return t
 
     @app.post("/api/tasks/{tid}/reassign")
-    async def reassign(tid: int, body: ReassignIn, me: dict = Depends(human)):
+    async def reassign(tid: int, body: ReassignIn, me: dict = Depends(principal)):
+        """Give a task to somebody else, or back to anyone who fits. A person may; so may the orchestrator of the
+        task's project, to an agent on that project's team."""
+        before = store.require_task(tid)
+        if me["kind"] != "human":
+            if not before["workspace"]:
+                raise HTTPException(403, "only a person hands out a task that belongs to no project")
+            may_lead(me, before["workspace"])
+            on_team = {a["name"] for a in staffing.members(before["workspace"])}
+            if body.assignee != "any" and body.assignee not in on_team:
+                raise StoreError(f"{body.assignee} is not on the team of {before['workspace']}", 409)
         t = await task_changed(store.reassign(tid, body.assignee, f"{me['name']}: {body.note}".strip(": ")))
         await log(me["name"], "task.reassign", f"task:{tid}", {"assignee": body.assignee})
         who = f"@{body.assignee}" if body.assignee != "any" else "@here"
@@ -2256,6 +2555,15 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                 await say(pt["room"], f"↩️ @{pt['claimed_by']} undo the flagged changes on task #{pt['id']}: "
                                       f"{body.reason}", sender=me["name"])
             await task_changed(pt)
+        if a["kind"] == "team" and a["ref"]:
+            size = int((a["options"] or ["0"])[0] or 0)
+            if body.approve:
+                staffing.configure(a["ref"], max_agents=min(MAX_RUNNING, size))
+                await log(me["name"], "team.limit", a["ref"], {"max_agents": min(MAX_RUNNING, size)})
+                await staff(a["ref"])
+            else:       # the same question is not put again; a bigger team is a new one
+                staffing.configure(a["ref"], declined=size)
+            await events.emit("workspace", store.get_workspace(a["ref"]))
         if a["kind"] == "artifact":
             row = store.version_for_approval(aid)
             if row:

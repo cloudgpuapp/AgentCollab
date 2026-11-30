@@ -3,6 +3,7 @@
 import json
 import sys
 import textwrap
+import time
 
 import pytest
 
@@ -63,6 +64,47 @@ def test_sdlc_stage_gates_with_one_human(hub, admin, agent):
 
     tr = admin.trace("shop")
     assert [r["id"] for r in tr["requirements"]] == ["R1", "R2", "NFR-1"] and tr["gaps"] == ["R1", "R2", "NFR-1"]
+
+
+def test_the_hub_asks_for_the_gate_as_soon_as_nothing_holds_it_up(fast_hub):
+    admin = Client(fast_hub, ADMIN)
+    admin.create_workspace("shop", "mahi80/shop")
+    arch = Client(fast_hub, admin.register("arch", "claude-code", roles=["architect"], workspaces=["shop"])["token"],
+                  workspace="shop")
+    admin.start_project("shop", "Online shop with CSV export of orders for admins.")
+
+    def gates():
+        return [a for a in admin.approvals("pending") if a["kind"] == "stage"]
+    Worker(client=arch, command=doc_writer(NFR_DOC), workspace="shop", poll_wait=0, log=lambda *_: None).step(wait=0)
+    time.sleep(0.6)                                       # a few rounds of the hub's loop
+    assert gates() == []                                  # the document is written, and nobody has approved it
+    admin.decide(next(a for a in admin.approvals("pending") if a["kind"] == "artifact")["id"], True)
+    deadline = time.time() + 10
+    while not gates() and time.time() < deadline:
+        time.sleep(0.1)
+    gate, = gates()                                       # nobody asked: the hub put the gate to the person
+    assert gate["requester"] == "agentcollab" and "Discovery & NFRs → architecture" in gate["action"]
+    assert "Requirements & NFRs (approved)" in gate["detail"] and "⚠️" not in gate["detail"]
+    admin.decide(gate["id"], False, "the NFR numbers first")
+    time.sleep(0.8)
+    assert gates() == []                                  # a "no" is not asked about again …
+    again = admin.advance("shop")                         # … until a person asks
+    assert again["requester"] == "mahi" and again["id"] != gate["id"]
+    admin.decide(again["id"], True)
+    assert admin.stage("shop")["stage"] == "architecture"
+
+
+def test_a_gate_says_what_was_asked_for_and_is_not_built(hub_app, hub, admin):
+    admin.create_workspace("shop", "mahi80/shop")
+    admin.add_artifact("Requirements & NFRs", "spec", "shop", text=NFR_DOC.replace("\\n", "\n"))
+    store = hub_app.state.store
+    store.set_stage("shop", "build")
+    done = store.create_task("shop", "CSV export", "Covers: R1", "mahi", workspace="shop", stage="build")
+    store.update_task(done["id"], status="done")
+    gate = admin.advance("shop")
+    assert "⚠️ No finished task for: R2, NFR-1" in gate["detail"]
+    admin.decide(gate["id"], True)
+    assert admin.stage("shop")["stage"] == "verify"
 
 
 FAKE_CR = textwrap.dedent('''

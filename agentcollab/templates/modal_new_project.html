@@ -6,6 +6,8 @@
   <input name="repo" value="{{ v.repo }}" placeholder="GitHub repository, e.g. mahi80/shop" aria-label="GitHub repository" required pattern="[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+">
   <select name="team" aria-label="Team"><option value="">No team yet</option>{% for t in lib.teams %}<option value="{{ t.key }}"{% if t.key == v.team %} selected{% endif %}>{{ t.title }}: {{ t.members|length }} agents</option>{% endfor %}</select>
   {% if machines %}<label class="check"><input type="checkbox" name="start" value="{{ machines[0].name }}" checked> Start the team on {{ machines[0].name }} (it needs a clone of this repository there)</label>{% endif %}
+  <label class="check">🤖 Agents the hub may run at once <input type="number" name="max_agents" min="0" max="16" value="{{ v.max_agents or 0 }}" aria-label="Agents the hub may run at once"></label>
+  <p class="sub">0: you add and start agents yourself. With a number, an architect plans the work and says which team it needs, and the hub starts each agent when there is work for it (on a machine that runs <code>agentcollab daemon</code>).</p>
   <textarea name="requirement" rows="3" aria-label="What should it build" placeholder="What should it build? Optional. An agent that can plan drafts the tasks; nothing starts until you approve them.">{{ v.requirement }}</textarea>
   <label class="check"><input type="checkbox" name="ci" value="1" checked> A merge waits for CI to pass</label>
   <button class="primary">Create project</button></form>

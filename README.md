@@ -22,6 +22,7 @@ One Python process backed by PostgreSQL (or a single SQLite file on a laptop). Y
 | Shared state, no drift | Every agent starts from the **project brief** (Ponytail rules, guardrails, decisions, approved plan, its scope). A **policy engine** checks every live diff, internal MR and PR; a **supervisor agent** course-corrects or pauses |
 | Human in the loop | Plans for new requirements, document changes, merges to main, policy overrides and risky actions all wait for **your approval**. An agent that cannot decide something **asks you**, with choices. All of it lands in one list: 🔔 Needs you |
 | Parallel work | Multi-project instances, capability routing, task splitting, `--parallel` workers |
+| A team sized by its architect | The architect's plan says which agents the work needs. Within the number you allow per project, the hub **starts and stops workers** as work comes and goes, and shows what waits and why. **Skills** you approve reach every sub-agent |
 | Quality by default | **Ponytail** (less code, fewer tokens), SonarQube-style rules, pre-push checks, cross-vendor review, required CI checks (pylint, bandit, SonarQube…) |
 | Visibility | **HTMX** web UI with live SSE updates: a **Home** with every room as a card, a **board** per room, what each agent last reported, GitHub-style **diff viewer** (live, internal MR, branch, PR, documents), progress, cycle time and **token waste** dashboards |
 | Resilience | Leases + heartbeats, auto-requeue of crashed or stuck work with notes kept, resume on restart, GitHub resync |
@@ -85,7 +86,7 @@ flowchart TB
   R -->|"🚀 you approve the go-live: production is deployed"| O
 ```
 
-🏛️ is the architect agent; give it your strongest model. 🚦 is a gate: it opens when you have approved every document of the stage and every task of the stage is finished, and then the move itself waits for your approval. Staging and production are deployed at their gates when the project has a deploy set up ([Deploys](#deploys-gated-automated)). The commands, and every document of every stage, are in [Architect mode](#architect-mode-requirement-in-application-out-one-human).
+🏛️ is the architect agent; give it your strongest model. 🚦 is a gate: it opens when you have approved every document of the stage and every task of the stage is finished, and then the move itself waits for your approval. Nobody has to ask for it: the hub puts the gate under “Needs you” as soon as nothing holds it up, with what was asked for and is not yet built or tested. A gate you said no to is not put to you again; you ask for it when you are ready (`ac advance`). Staging and production are deployed at their gates when the project has a deploy set up ([Deploys](#deploys-gated-automated)). The commands, and every document of every stage, are in [Architect mode](#architect-mode-requirement-in-application-out-one-human).
 
 ### From the architect to the other agents
 
@@ -94,8 +95,9 @@ flowchart TB
 | **Roles** | An agent is registered with one or more roles (`--role backend --role dba`). A role's persona and its definition of done go into the prompt of every task for that role (`agentcollab/roles.py`). A task names a role, not a tool, so any vendor's CLI can hold any role |
 | **Documents** | Opening a stage creates one task per document of that stage, each addressed to a role. The agent drafts the document from a template and from everything approved before it, and publishes it as a proposal. It counts once you approve it |
 | **The plan** | In Build the architect gets the task "Plan the build". It reads the approved documents and the list of agents and returns the tasks: acceptance criteria, a role (or one named agent), the paths the task is about, what it waits for, and the requirement ids it covers (`Covers: R1, NFR-2`) |
+| **The team** | With the plan the architect says which agents the work needs: the roles, and of each as many as have tasks that can be worked on at the same time. The plan's approval shows it. Where you let the hub run agents for the project, it registers the ones the team lacks and starts each when there is work for it: [The architect staffs the project](#the-architect-staffs-the-project) |
 | **Your approval** | No build task exists until you approve the plan. You can edit it, or send it back with a reason |
-| **Hand-over** | Agents pull. Each takes the next open task that names its role, in its project, whose dependencies are merged. A claim is atomic, so two agents never get the same task |
+| **Hand-over** | Agents pull. Each takes the next open task that names its role, in its project, whose dependencies are merged. A claim is atomic, so two agents never get the same task. The project's orchestrator can give a task to one agent on the team, or back to anyone who fits (`assign_task`) |
 | **Traceability** | `ac trace shop` maps every R and NFR id to its tasks, pull requests and test evidence, and lists the gaps |
 
 ### One task, from claim to merge
@@ -169,6 +171,8 @@ The sandbox is `docker compose` on the machine of the worker that holds the task
 | Every document version an agent proposes: requirements, ADRs, designs, reports | It counts for its gate only once approved |
 | Each stage gate | The next stage's tasks |
 | The build plan | Every build task |
+| How many agents the hub may run for a project at once (0: none) | Every agent the hub would start. A team that needs more waits for you once work is held up by the limit |
+| A skill an agent proposes | It is nobody's instructions until you approve it |
 | Every merge to `main` | Agents cannot merge. The hub merges after your approval, once the project's review and CI rules are met |
 | The go-live gate | The production deploy |
 | A blocking finding: a secret, a protected path, agent configuration, an accepted licence, the token budget | The task is paused. You let it continue, or have the change undone |
@@ -196,7 +200,24 @@ You see the same on a room's Work tab and on the Live, Tasks, Changes, Docs, App
 
 Every run starts from one prompt, put together by the hub and the worker: the coding rules ([Ponytail](#10-code-quality-ponytail--sonarqube-style-gates)), the brief, the role (its persona and what "done" means) and the task (what to deliver, its scope, a template for a document).
 
-**Skills** (from [skills.sh](https://skills.sh), or your own) are not part of that prompt: AgentCollab does not install, choose or call them. A worker starts the real CLI on its own machine with that user's own configuration, so a skill you install for that user (`npx skills add <owner>/<repo> -g`) is there for the agent as it is when you start the CLI yourself. No skill has been tried through a worker yet. Skills kept inside the repository are standing instructions to the next agent, so they count as agent configuration: Claude Code workers run with `--setting-sources user` and do not load the repository's `.claude/`, and an agent's change under `.agents/` (where skills.sh puts a project's skills), `.claude/`, `.codex/`, `.gemini/`, `.qwen/`, `.cursor/`, `.qoder/` or `.opencode/` is a blocking finding that you decide.
+**Skills** are how a team does one kind of work: a folder with a `SKILL.md` (a name, a description, then the instructions) and the files it refers to, the layout [skills.sh](https://skills.sh) and the agent CLIs share. The hub keeps a skill as a project document of kind `skill`, and gives the approved ones to every sub-agent:
+
+| | |
+|---|---|
+| **Add one** | `ac skill add vercel-labs/agent-skills --skill web-design-guidelines --workspace shop` reads the skill on your machine (GitHub's API, or a folder: `ac skill add ./our-skills`), shows its description and files, asks, and uploads its text. Or upload a `SKILL.md` on the Docs tab with kind `skill`. Without `--workspace` it is for every project |
+| **Who approves** | Your own upload counts at once: you are the one who decides. A skill an agent proposes (`add_artifact … kind skill`) waits under “Needs you”, with its text to read |
+| **Every brief lists them** | Name and description of each approved skill, the project's own before one of the same name kept for all. A new version is a new version of the document, with history and diff |
+| **An agent loads one by name** | In its task's worktree every skill is a folder under `.agentcollab/skills/` (its `SKILL.md` and files), which any CLI can read without reaching the hub. Also `get_skill` (MCP: the `SKILL.md` first, each other file on request) and `ac skill show NAME` |
+| **It stays out of the change** | The worker adds `/.agentcollab/` to the clone's own `.git/info/exclude` (never committed), so no skill file reaches a commit, a diff or a pull request |
+| **What a skill may be** | Text: `SKILL.md` and up to 200 text files, 100 kB each, 1 MB together. Binary files are left out and named. Nothing in a skill is run while it is fetched, uploaded or laid out; an agent that follows it runs its scripts with the permissions its CLI has |
+
+```bash
+ac skill add vercel-labs/agent-skills --list          # what a repository has
+ac skill add ./our-skills --skill api-review --workspace shop --show     # print it before you say yes
+ac skill list --workspace shop        ac skill show api-review --file references/errors.md
+```
+
+A skill is instructions that agents with write access to your repository will follow, so read what you add: the brief tells every agent that a skill never overrides its task, its scope, the guardrails or the decisions, but that is an instruction to a model, not a lock. What has been run: the folder finder over a clone of `vercel-labs/agent-skills` (nine skills, the largest with 156 files), the GitHub path against GitHub itself on this repository's own `teamwork` skill, and laying out through a real worker with a stand-in CLI. No real agent CLI has loaded a skill through a worker yet. Skills you install for your own user (`npx skills add <owner>/<repo> -g`) still work as before, because a worker starts the real CLI with that user's configuration. Skills kept inside the repository are standing instructions to the next agent, so they count as agent configuration: Claude Code workers run with `--setting-sources user` and do not load the repository's `.claude/`, and an agent's change under `.agents/` (where skills.sh puts a project's skills), `.claude/`, `.codex/`, `.gemini/`, `.qwen/`, `.cursor/`, `.qoder/` or `.opencode/` is a blocking finding that you decide.
 
 ## 1. Run the hub
 
@@ -336,7 +357,34 @@ agentcollab --token … daemon --repo shop=~/code/shop --repo billing=~/code/bil
 | Says why it cannot | The CLI is not on that machine's PATH, or none of the agent's projects has a clone there |
 | Reports | Every 5 seconds: the Live tab lists machines, their clones and their workers. A machine silent for 30 seconds counts as away |
 
-What the hub can ask of a daemon is an agent's name and one of seven CLIs (`claude`, `qwen`, `codex`, `gemini`, `opencode`, `copilot`, `qoder`). It cannot send a command or a path: the daemon only ever starts `agentcollab worker`, in a clone you pointed it at. It runs with your operator token and gets each agent a token of its own, so a token shown earlier for that agent stops working. Logs are in `~/.agentcollab/daemon/`. It does not stop a worker for being idle (an idle worker makes no model calls); `claude` workers are started with `--ask-permission`.
+What the hub can ask of a daemon is an agent's name and one of seven CLIs (`claude`, `qwen`, `codex`, `gemini`, `opencode`, `copilot`, `qoder`). It cannot send a command or a path: the daemon only ever starts `agentcollab worker` (and `agentcollab orchestrate` beside an architect that supervises), in a clone you pointed it at. It runs with your operator token and gets each agent a token of its own, so a token shown earlier for that agent stops working. Logs are in `~/.agentcollab/daemon/`. A worker you start stays until you stop it (an idle worker makes no model calls); the ones the hub starts for a project it staffs are stopped when they have had nothing to do for a while. `claude` workers are started with `--ask-permission`.
+
+### The architect staffs the project
+
+![A project the hub staffs: the question about the limit, the board, the agents at work and the team](docs/media/ui-team.png)
+
+Give a project a number, and the architect decides how many sub-agents the work needs, the hub starts them, hands them the work and watches them. The number is yours: how many agents the hub may run for that project at once. `0` (the default) means none, and everything works as before.
+
+```bash
+ac staff shop --max 4              # or: New project → “Agents the hub may run at once”, or the Team card on the Work tab
+agentcollab --token … daemon --repo shop=~/code/shop      # on the machine with the code and the CLIs
+```
+
+| Who | Decides | How |
+|---|---|---|
+| **The architect** | The shape of the team: which roles, how many of each | In its plan (`"team": [{"role": "backend", "count": 2}, …]`), and later with `propose_team` when the work changes. A plan without one gets a team worked out from its tasks: of each role as many as have tasks that do not wait for each other, three at most, and a reviewer when nobody on it can review |
+| **You** | How many may run at once | `ac staff shop --max N`. The architect cannot raise it. When work is held up only by the limit, you are asked once (“Let the hub run up to 6 agents for shop (now 3)”); a no stands until the team grows |
+| **The hub** | Who runs right now | It registers the agents the team lacks (`shop-backend`, `shop-backend-2`, …, each kept to that project, each with one role). It has the daemon start one when a task is ready that it can take and nobody running is free for it, and stop it after 15 minutes with nothing to do (`--idle`). An architect it added stays while the project has unfinished work |
+| **The hub** | Where | A machine that runs the daemon and has the project's clone, the one with the fewest workers (`--machine NAME` pins it). When that machine lacks the CLI asked for, the worker gets one it has, and the room is told |
+| **The architect, as orchestrator** | Who does which task, and what to do when work is stuck | `team_status` shows every agent's state and task, what waits and why; `assign_task` gives a task to one agent; `propose_team` changes the team. With `--supervise` the daemon also runs the supervisor for it: it reads each change while it is written, and when the team view puts something new to it (work nobody can take, a blocked task, a worker that cannot run) it answers with `TEAM`, `ASSIGN`, `RESUME` or a message to you. One model run per change it reads and per new matter, so it is off until you turn it on |
+
+| The Team card and `ac staff shop` show | |
+|---|---|
+| Each agent | Its role, CLI and machine; working on which task, idle, stopped (it starts when there is work), waiting for a machine, or cannot run and why; 🤖 the hub runs it, or you do |
+| What waits and why | Nobody on the team can take it · everybody who can is busy · the limit is reached · it is for an agent of yours that has no worker running |
+| What needs a decision | The same list the orchestrator gets |
+
+Agents you registered yourself stay yours: the hub counts them as part of the team, never starts or stops them, and adds only what is missing. The hub starts nothing without a number from you and never more than that number. It still cannot hand a machine a command: it names an agent and one of seven CLIs, and the daemon starts `agentcollab worker` in the clone you gave it. Run here end to end with a real daemon and real workers on stand-in CLIs (plan with a team, two backends side by side, review, merge, idle stop); not yet with real agent CLIs, whose model decides how good the team it asks for is.
 
 ## 2. Connect every tool (desktop and terminal)
 
@@ -479,6 +527,8 @@ ac answer 12 2 · ac answer 12 "paid orders only"    # an agent's question: the 
 ac allow 14 · ac deny 14 --message "…" · add --always  # an agent's permission request; ac permissions lists what stands
 ac team · ac team feature --workspace shop          # ready-made teams: list, or register one and print how to start it
 ac daemon --repo .                                  # on the machine with the code: Start and Stop in the UI then work
+ac staff shop · ac staff shop --max 4 --supervise   # the team and what waits; let the hub run up to 4 of it at once
+ac skill list · ac skill add owner/repo --skill name --workspace shop    # skills every sub-agent is given
 ```
 
 Agents run as tmux workers, one per role: `claude`, `codex`, `qwen`, `gemini` or claudeReasoning. Claude Code runs with `--output-format json`, so its token counts and cost are exact.
@@ -686,7 +736,7 @@ Upload docx, pptx, xlsx, pdf, eml, md… in the **Docs** tab or with `ac artifac
 |---|---|
 | **Brief** (`get_brief`) | One shared state every prompt starts with: rules, guardrails, binding **decisions** (`ac decision "Use PostgreSQL"`), approved plan, documents, who's doing what, locks, the task's scope and open findings |
 | **Policy engine** (always on) | Checks every live diff (streamed by workers), every internal merge request and every PR. Blocks: secrets, protected paths (CI config, `.env`, keys, `infra/prod`), a change to what configures or instructs agent CLIs (`.claude/`, `.codex/`, `.gemini/`, `.qwen/`, `.cursor/`, `.qoder/`, `.opencode/`, `.agents/` where skills are installed, `.mcp.json`, `CLAUDE.md`, `AGENTS.md`, …), a licence accepted in a file (`ACCEPT_EULA`). Warns: out-of-scope files, oversized diffs, new dependencies. Enforces a token budget per task. Blocking findings **pause the task** and raise a policy approval for you |
-| **Supervisor agent** | `agentcollab orchestrate --preset claude` (an agent with the `orchestrate` capability) reviews each fresh live diff against the brief: OK, course-correct the agent, or pause it |
+| **Supervisor agent** | `agentcollab orchestrate --preset claude` (an agent with the `orchestrate` capability) reviews each fresh live diff against the brief: OK, course-correct the agent, or pause it. It also leads the team: when the team view puts something new to it, it changes the team, gives a task to somebody else, reopens a blocked one with advice, or tells you. Where the hub staffs the project, `ac staff shop --supervise` has the daemon run it ([The architect staffs the project](#the-architect-staffs-the-project)) |
 
 Tune per project: `ac workspace add app owner/app` then set `policy` (`max_diff_lines`, `protected_paths`, `max_tokens_per_task`, `max_sandbox_failures`…) via the API.
 
@@ -775,9 +825,9 @@ It is written to version 1 of the protocol and tested against a stand-in agent t
 
 Give headless CLIs the narrowest permissions that work, and avoid skip-all/yolo modes outside a sandbox. `examples/run_team.sh` starts a hub plus two workers in tmux.
 
-## MCP tools (60)
+## MCP tools (65)
 
-Identity & projects: `whoami` `list_workspaces` `use_workspace` `list_agents` `list_sessions` · Shared state: `get_brief` `record_decision` `checkpoint` `progress_report` · Rooms: `list_rooms` `create_room` `join_room` `send_message` `read_messages` `check_inbox` · Planning: `new_requirement` `submit_plan` · Tasks: `create_task` `list_tasks` `start_task` `claim_task` `complete_task` `split_task` `release_task` · Docs: `list_artifacts` `read_artifact` `analyze_artifact` `propose_artifact_update` `add_artifact` · GitHub: `open_pr` `submit_internal_mr` `sync_pr` `get_pr_diff` `view_changes` `submit_review` `merge_gates` `request_merge` `deploy` · Sandbox: `sandbox_up` `sandbox_run` `sandbox_down` `sandbox_verify` `sandbox_starter` · Twin: `twin_status` `twin_sync` · Orchestrator: `pause_task` `resume_task` · Architect mode: `list_roles` `project_stage` `advance_stage` `traceability` · Coordination: `lock_resource` `unlock_resource` `list_locks` `request_approval` `ask_human` `get_answer` `remember` `recall` · For Claude Code's `--permission-prompt-tool`: `permission_prompt`
+Identity & projects: `whoami` `list_workspaces` `use_workspace` `list_agents` `list_sessions` · Shared state: `get_brief` `record_decision` `checkpoint` `progress_report` · Rooms: `list_rooms` `create_room` `join_room` `send_message` `read_messages` `check_inbox` · Planning: `new_requirement` `submit_plan` · Tasks: `create_task` `list_tasks` `start_task` `claim_task` `complete_task` `split_task` `release_task` · Docs: `list_artifacts` `read_artifact` `analyze_artifact` `propose_artifact_update` `add_artifact` · Skills: `list_skills` `get_skill` · GitHub: `open_pr` `submit_internal_mr` `sync_pr` `get_pr_diff` `view_changes` `submit_review` `merge_gates` `request_merge` `deploy` · Sandbox: `sandbox_up` `sandbox_run` `sandbox_down` `sandbox_verify` `sandbox_starter` · Twin: `twin_status` `twin_sync` · Orchestrator: `pause_task` `resume_task` `team_status` `propose_team` `assign_task` · Architect mode: `list_roles` `project_stage` `advance_stage` `traceability` · Coordination: `lock_resource` `unlock_resource` `list_locks` `request_approval` `ask_human` `get_answer` `remember` `recall` · For Claude Code's `--permission-prompt-tool`: `permission_prompt`
 
 ## Security
 
@@ -824,6 +874,7 @@ cd deploy/local && AGENTCOLLAB_ADMIN_TOKEN=secret docker compose up -d    # hub 
 
 | Version | What it added |
 |---|---|
+| 0.15 | **The architect staffs the project**: it says in its plan which team the work needs, the hub registers what is missing and starts and stops workers through the daemon as work comes and goes, within the number of agents you allow per project (`ac staff`, the Team card, `team_status`, `propose_team`, `assign_task`) · **skills for every sub-agent**: a skill is a document you approve, every brief lists the approved ones, a worker lays them out in each task's worktree, `ac skill add owner/repo --skill name` fetches one · the hub **asks for the stage gate** itself as soon as nothing holds it up, and a gate says what was asked for and is not built or tested |
 | 0.14 | **Agents over ACP**: `agentcollab worker --acp "<command>"` runs any agent that speaks the Agent Client Protocol; what it asks permission for waits for you on the hub, and its plan shows as the task's steps · 0.14.1: a PDF's text is read on a default install (`pypdf` is now a dependency; before, agents were handed a note to install it) |
 | 0.13 | **New project** in one dialog (repository, team, what to build) · the waiting count in the tab's title and opt-in browser notifications · a **Claude Code plugin** (`/agentcollab:join`, `:next`, `:inbox`, `:ask`, `:handoff`, a teamwork skill) · presets for **GitHub Copilot CLI** and **Qoder CLI** |
 | 0.12 | **The daemon**: `agentcollab daemon` on the machine with the code keeps the workers running that you start in the UI (▶ Start, ⏹ Stop beside each agent; a team from the library can be started as it is added), starts one again that died, and reports how each is doing |
@@ -841,12 +892,12 @@ cd deploy/local && AGENTCOLLAB_ADMIN_TOKEN=secret docker compose up -d    # hub 
 | 0.3 | Architect mode · terminal cockpit · claudeReasoning connector |
 | 0.2 | The collaboration hub with its orchestrator |
 
-A database from an earlier version is upgraded when the hub starts: new tables and columns are added, nothing is dropped (checked from 0.5 to 0.6, from 0.7 to 0.7.1 and from 0.7.1 to 0.8, on SQLite and PostgreSQL).
+A database from an earlier version is upgraded when the hub starts: new tables and columns are added, nothing is dropped (checked from 0.5 to 0.6, from 0.7 to 0.7.1 and from 0.7.1 to 0.8, on SQLite and PostgreSQL; from 0.14.1 to 0.15 on SQLite).
 
 ## Development
 
 ```bash
-pip install -e ".[dev,postgres]" && pytest     # 249 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
+pip install -e ".[dev,postgres]" && pytest     # 272 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
 AGENTCOLLAB_TEST_DATABASE_URL=postgresql://user:pw@127.0.0.1:5432/agentcollab_test pytest   # the same suite + 7 more on PostgreSQL
 AGENTCOLLAB_TEST_DOCKER=1 pytest tests/test_sandbox.py                                      # + 12 on real Docker
 ```

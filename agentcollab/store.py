@@ -103,6 +103,7 @@ create table if not exists workspaces(
     pre_push_review integer not null default 0,   -- internal MR: another agent approves before anything is pushed
     twin text not null default '{}',              -- mirrors in real systems: {"jira": {...}, "confluence": {...}}
     sandbox text not null default '{}',           -- per-task Docker environment: {"compose": ..., "test": [...]}
+    staffing text not null default '{}',          -- the architect's team and how many the hub may run (staffing.py)
     created_at real not null
 );
 create table if not exists tasks(
@@ -205,6 +206,9 @@ create table if not exists fleet(               -- the agents a machine's daemon
     parallel integer not null default 1,
     ask_permission integer not null default 0,
     desired text not null default 'run',          -- run | stop
+    managed integer not null default 0,           -- 1: the hub starts and stops it as the project's work needs
+    supervise integer not null default 0,         -- 1: its machine also runs the supervisor for it
+    idle_since real,                              -- a managed worker with nothing to do, since when
     updated_by text not null,
     updated_at real not null
 );
@@ -214,6 +218,7 @@ create table if not exists machines(            -- a daemon on somebody's comput
     version text not null default '',
     repos text not null default '{}',             -- project -> where its clone is on that machine
     report text not null default '[]',            -- per worker: agent, project, state, since, restarts, error
+    clis text not null default '[]',              -- the agent CLIs found on that machine's PATH
     last_seen real not null
 );
 create table if not exists permission_rules(    -- a person's standing answer to an agent's permission requests
@@ -230,7 +235,7 @@ create table if not exists artifacts(           -- project documents: BRD, revie
     id integer primary key,
     workspace text,
     name text not null,
-    kind text not null default 'doc',             -- brd | review | email | notes | slides | spec | doc | other
+    kind text not null default 'doc',             -- brd | review | email | notes | slides | spec | doc | skill | other
     current_version integer,
     created_by text not null,
     created_at real not null,
@@ -378,19 +383,20 @@ def _row(r: dict | None) -> dict[str, Any] | None:
         return None
     d = dict(r)
     for k in ("capabilities", "mentions", "depends_on", "requires", "workspaces", "required_checks", "paths",
-              "violations", "roles", "options", "report"):
+              "violations", "roles", "options", "report", "clis"):
         if k in d and isinstance(d[k], str):
             d[k] = json.loads(d[k])
     if d.get("plan"):
         d["plan"] = json.loads(d["plan"])
     if isinstance(d.get("policy"), str):
         d["policy"] = json.loads(d["policy"])
-    for k in ("deploy", "twin", "sandbox", "synced", "repos"):
+    for k in ("deploy", "twin", "sandbox", "synced", "repos", "staffing"):
         if isinstance(d.get(k), str):
             d[k] = json.loads(d[k])
     if isinstance(d.get("services"), str):
         d["services"] = json.loads(d["services"])
-    for k in ("ci_required", "review_required", "pre_push_review", "has_live_diff", "ask_permission"):
+    for k in ("ci_required", "review_required", "pre_push_review", "has_live_diff", "ask_permission", "managed",
+              "supervise"):
         if k in d:
             d[k] = bool(d[k])
     d.pop("token", None)
@@ -1121,7 +1127,7 @@ class Store:
 
     def update_workspace(self, name: str, **fields) -> dict:
         allowed = {"deploy", "pre_push_review", "merge_method", "ci_required", "review_required", "policy",
-                   "required_checks", "rules", "twin", "sandbox"}
+                   "required_checks", "rules", "twin", "sandbox", "staffing"}
         bad = set(fields) - allowed
         if bad:
             raise StoreError(f"cannot change {sorted(bad)}")
@@ -1206,7 +1212,7 @@ class Store:
         return out
 
     # ---------- artifacts ----------
-    ARTIFACT_KINDS = ("brd", "review", "email", "notes", "slides", "spec", "doc", "other")
+    ARTIFACT_KINDS = ("brd", "review", "email", "notes", "slides", "spec", "doc", "skill", "other")
 
     def create_artifact(self, workspace: str | None, name: str, kind: str, by: str) -> dict:
         if workspace:
@@ -1254,6 +1260,23 @@ class Store:
             a.pop("notes")
             out.append(a)
         return out
+
+    def list_skills(self, workspace: str | None) -> list[dict]:
+        """The approved skills an agent in this project may load: the project's own, and those kept for every
+        project (a project's own goes before one of the same name kept for all). Without their text."""
+        rows = self._q(
+            "select id, name, workspace, current_version as version from artifacts where kind = 'skill'"
+            " and current_version is not null and (workspace is null or workspace = ?) order by id", (workspace,))
+        found: dict[str, dict] = {}
+        for r in rows:
+            key = r["name"].lower()
+            if key not in found or r["workspace"]:
+                found[key] = dict(r)
+        return [found[k] for k in sorted(found)]       # the same order on every database
+
+    def skill_text(self, artifact_id: int, version: int) -> str:
+        r = self._q("select text from artifact_versions where artifact_id=? and version=?", (artifact_id, version))
+        return r[0]["text"] if r else ""
 
     def add_version(self, aid: int, filename: str, path: str, sha: str, size: int, text: str, summary: str,
                     author: str, status: str, task_id: int | None = None) -> dict:
@@ -1478,20 +1501,40 @@ class Store:
 
     # ---------- machines and the workers they keep running ----------
     MACHINE_ALIVE = 30      # seconds without a report after which a machine counts as away
+    WORKER_ALIVE = 150      # a worker asks for work at least this often; longer and it is not running
 
     def set_fleet(self, agent: str, machine: str, preset: str, by: str, parallel: int = 1,
-                  ask_permission: bool = False, desired: str = "run") -> dict:
+                  ask_permission: bool = False, desired: str = "run", managed: bool = False,
+                  supervise: bool = False) -> dict:
+        """Who should run this agent's worker. A row the hub manages may have no machine yet: the hub finds one."""
         a = self.get_agent(agent)
         if not a or a["kind"] != "agent":
             raise StoreError(f"no agent {agent!r}", 404)
         if desired not in ("run", "stop"):
             raise StoreError("desired must be run or stop")
-        check_name(machine, "machine name")
+        if machine or (desired == "run" and not managed):   # only the hub's own may wait for a machine
+            check_name(machine, "machine name")
         self._x("delete from fleet where agent=?", (agent,))
-        self._x("insert into fleet(agent, machine, preset, parallel, ask_permission, desired, updated_by, updated_at)"
-                " values(?,?,?,?,?,?,?,?)",
-                (agent, machine, preset, parallel, int(ask_permission), desired, by, _now()))
-        return _row(self._q("select * from fleet where agent=?", (agent,))[0])
+        self._x("insert into fleet(agent, machine, preset, parallel, ask_permission, desired, managed, supervise,"
+                " updated_by, updated_at) values(?,?,?,?,?,?,?,?,?,?)",
+                (agent, machine, preset, parallel, int(ask_permission), desired, int(managed), int(supervise), by,
+                 _now()))
+        return self.get_fleet(agent)
+
+    def get_fleet(self, agent: str) -> dict | None:
+        r = self._q("select * from fleet where agent=?", (agent,))
+        return _row(r[0]) if r else None
+
+    def update_fleet(self, agent: str, by: str, **fields) -> dict:
+        """Change part of what is wanted of a worker; the hub's staffing does, as the project's work changes."""
+        bad = set(fields) - {"machine", "preset", "desired", "supervise", "idle_since", "ask_permission"}
+        if bad:
+            raise StoreError(f"cannot change {sorted(bad)}")
+        fields = {k: int(v) if isinstance(v, bool) else v for k, v in fields.items()}
+        cols = ", ".join(f"{k}=?" for k in fields)      # column names checked against the list above
+        self._x(f"update fleet set {cols}, updated_by=?, updated_at=? where agent=?",  # noqa: S608 # nosec B608
+                (*fields.values(), by, _now(), agent))
+        return self.get_fleet(agent)
 
     def list_fleet(self, machine: str | None = None) -> list[dict]:
         rows = self._q("select * from fleet where machine=? order by agent", (machine,)) if machine else \
@@ -1501,11 +1544,13 @@ class Store:
     def remove_fleet(self, agent: str) -> None:
         self._x("delete from fleet where agent=?", (agent,))
 
-    def machine_seen(self, name: str, host: str, version: str, repos: dict, report: list) -> dict:
+    def machine_seen(self, name: str, host: str, version: str, repos: dict, report: list,
+                     clis: list[str] | None = None) -> dict:
         check_name(name, "machine name")
         self._x("delete from machines where name=?", (name,))
-        self._x("insert into machines(name, host, version, repos, report, last_seen) values(?,?,?,?,?,?)",
-                (name, host[:200], version[:40], json.dumps(repos), json.dumps(report), _now()))
+        self._x("insert into machines(name, host, version, repos, report, clis, last_seen) values(?,?,?,?,?,?,?)",
+                (name, host[:200], version[:40], json.dumps(repos), json.dumps(report),
+                 json.dumps(sorted({str(c)[:40] for c in clis or []})), _now()))
         return self.list_machines()[[m["name"] for m in self.list_machines()].index(name)]
 
     def list_machines(self) -> list[dict]:
@@ -1517,16 +1562,62 @@ class Store:
     def fleet_view(self) -> dict:
         """Who is asked to run where, and how each worker is doing as its machine last said."""
         machines = self.list_machines()
-        said = {(m["name"], w.get("agent")): w for m in machines for w in m["report"] if m["online"]}
+        said: dict[tuple, dict] = {}
+        watching: dict[tuple, dict] = {}        # the supervisor a machine runs beside an orchestrator's worker
+        for m in machines:
+            for w in m["report"] if m["online"] else []:
+                (watching if w.get("command") == "orchestrate" else said)[(m["name"], w.get("agent"))] = w
         agents = []
         for f in self.list_fleet():
             w = said.get((f["machine"], f["agent"]))
             online = any(m["name"] == f["machine"] and m["online"] for m in machines)
-            state = (w or {}).get("state") or ("waiting for the machine" if not online else
-                                               "stopped" if f["desired"] == "stop" else "starting")
+            state = (w or {}).get("state") or (
+                "waiting for a machine" if f["desired"] == "run" and not f["machine"] else
+                "waiting for the machine" if not online and (f["desired"] == "run" or not f["managed"]) else
+                "stopped" if f["desired"] == "stop" else "starting")
             agents.append({**f, "state": state, "error": (w or {}).get("error", ""),
-                           "restarts": (w or {}).get("restarts", 0), "since": (w or {}).get("since")})
+                           "restarts": (w or {}).get("restarts", 0), "since": (w or {}).get("since"),
+                           "supervisor": (watching.get((f["machine"], f["agent"])) or {}).get("state", "")
+                           if f["supervise"] else ""})
         return {"machines": machines, "agents": agents}
+
+    # ---------- what staffing needs to know (staffing.py decides; these only read) ----------
+    def working_agents(self) -> dict[str, set]:
+        """agent -> the projects in which a worker of its own is asking for work right now (None: any project)."""
+        rows = self._q("select agent, workspace from sessions where last_seen > ? and client like ?",
+                       (_now() - self.WORKER_ALIVE, "worker:%"))
+        out: dict[str, set] = {}
+        for r in rows:
+            out.setdefault(r["agent"], set()).add(r["workspace"])
+        return out
+
+    def held_by(self) -> dict[str, list[dict]]:
+        """agent -> the tasks it is working on (claimed, not finished)."""
+        out: dict[str, list[dict]] = {}
+        for r in self._q(_TASKS + " where status='claimed' and claimed_by is not null order by id"):
+            out.setdefault(r["claimed_by"], []).append(_row(r))
+        return out
+
+    def ready_tasks(self, workspace: str) -> list[dict]:
+        """A project's open tasks that could be started now, in the order they are handed out."""
+        rows = self._q(_TASKS + " where status='open' and workspace=?"
+                       " order by case kind when 'fix' then 0 when 'review' then 1 else 2 end, id", (workspace,))
+        return [t for t in (_row(r) for r in rows) if self._deps_done(t)]
+
+    def unfinished(self, workspace: str) -> int:
+        """How many of a project's tasks are not done yet, whatever holds them up."""
+        return self._q("select count(*) as n from tasks where workspace=? and status not in ('done', 'merged')",
+                       (workspace,))[0]["n"]
+
+    def why_not(self, task: dict, agent: dict) -> str | None:
+        """Why this agent cannot take the task; None when it can."""
+        return self._can_take(task, agent)
+
+    def set_runtime(self, name: str, runtime: str) -> dict:
+        """The tool an agent runs on changed (its worker was started with another CLI than it was registered for)."""
+        vendor, surface = RUNTIMES.get(runtime, ("custom", "terminal"))
+        self._x("update agents set runtime=?, vendor=?, surface=? where name=?", (runtime, vendor, surface, name))
+        return self.get_agent(name)
 
     # ---------- permissions ----------
     def find_rule(self, agent: str, room: str, tool: str, command: str) -> dict | None:

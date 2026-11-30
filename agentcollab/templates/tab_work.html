@@ -19,7 +19,7 @@
     {% if t.steps %}<ul class="steps">{% for line in t.steps %}<li>{{ line }}</li>{% endfor %}</ul>{% endif %}
     {% if t.branch or t.live_diff_at %}<div class="acts"><button hx-get="/ui/diff/task/{{ t.id }}" hx-target="#modal-body">🔍 View changes</button></div>{% endif %}</article>
   {% else %}<p class="sub">Nobody is working in #{{ room }} right now.</p>{% endfor %}</div>
-<div><h3>Plan</h3>
+<div>{% if team %}<h3>👥 Team</h3>{% include "team.html" %}{% endif %}<h3>Plan</h3>
   {% if stage and stage.stage %}{% set cur = stage_keys.index(stage.stage) %}<article class="card"><header><b>🚦 Stage: {{ stage.title }}</b></header>
     <ol class="rail">{% for k in stage_keys %}<li class="{{ 'past' if loop.index0 < cur else 'on' if loop.index0 == cur else '' }}">{{ k }}</li>{% endfor %}</ol>
     {% if stage.blockers %}<p class="sub">Before the next gate:</p><ul class="sub todo">{% for b in stage.blockers[:4] %}<li>{{ b }}</li>{% endfor %}{% if stage.blockers|length > 4 %}<li>and {{ stage.blockers|length - 4 }} more, under Progress</li>{% endif %}</ul>

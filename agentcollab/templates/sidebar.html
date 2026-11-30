@@ -6,8 +6,9 @@
 {% if side_error %}<p class="error">⚠️ {{ side_error }}</p>{% endif %}
 {% for a in agents %}{% set f = fleet_of.get(a.name) %}<div class="item who" title="{{ a.capabilities|join(', ') }}"><span class="dot {{ a.status }}"></span>
   <div>{{ a.name }}<div class="sub">{{ a.runtime }}, {{ a.status }}</div>
-  {% if f %}<div class="sub">{{ '⚠️ ' if f.state in ('restarting', 'cannot run') else '' }}{{ f.state }} on {{ f.machine }}{% if f.error %}: {{ f.error|truncate(110) }}{% endif %}</div>{% endif %}
-  {% if me.kind == 'human' and a.kind == 'agent' and (f or machines_online) %}{% if f and f.desired == 'run' %}<button class="quiet" hx-post="/ui/fleet/{{ a.name|urlencode }}/stop?room={{ room|urlencode }}" hx-target="#sidebar" hx-swap="innerHTML">⏹ Stop</button>{% else %}<button class="quiet" hx-post="/ui/fleet/{{ a.name|urlencode }}/start?room={{ room|urlencode }}" hx-target="#sidebar" hx-swap="innerHTML">▶ Start{% if machines_online|length == 1 %} on {{ machines_online[0].name }}{% endif %}</button>{% endif %}{% endif %}</div></div>{% endfor %}
+  {% if f %}<div class="sub">{{ '⚠️ ' if f.state in ('restarting', 'cannot run') else '' }}{{ f.state }}{% if f.machine %} on {{ f.machine }}{% endif %}{% if f.error %}: {{ f.error|truncate(110) }}{% endif %}</div>{% endif %}
+  {% if f and f.managed %}<div class="sub" title="The hub starts it when its project has work for it. Change the limit on the project's Work tab.">🤖 run by the hub</div>
+  {% elif me.kind == 'human' and a.kind == 'agent' and (f or machines_online) %}{% if f and f.desired == 'run' %}<button class="quiet" hx-post="/ui/fleet/{{ a.name|urlencode }}/stop?room={{ room|urlencode }}" hx-target="#sidebar" hx-swap="innerHTML">⏹ Stop</button>{% else %}<button class="quiet" hx-post="/ui/fleet/{{ a.name|urlencode }}/start?room={{ room|urlencode }}" hx-target="#sidebar" hx-swap="innerHTML">▶ Start{% if machines_online|length == 1 %} on {{ machines_online[0].name }}{% endif %}</button>{% endif %}{% endif %}</div></div>{% endfor %}
 <h2>You</h2><div class="item who"><span class="dot online"></span><div>{{ me.name }}
   <form class="inline" method="post" action="/ui/logout"><button class="quiet">Sign out</button></form>
   <button class="quiet notify hidden" onclick="Notification.requestPermission().then(() => this.classList.add('hidden'))">🔔 Notify me</button></div></div>

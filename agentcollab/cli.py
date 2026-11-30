@@ -641,6 +641,110 @@ def cmd_team(args) -> None:
     print("wait")
 
 
+def cmd_staff(args) -> None:
+    """A project's team: its shape (the architect's, or yours here), and how many of it the hub may run at once."""
+    c = _client(args)
+    changes = {"max_agents": args.max, "supervise": args.supervise, "idle_minutes": args.idle,
+               "machine": "" if args.any_machine else args.machine}
+    if any(v is not None for v in changes.values()):
+        c.set_staffing(args.project, **changes)
+    if args.team:
+        try:
+            team = [{"role": r, "count": int(n or 1)} for r, _, n in (t.partition("=") for t in args.team)]
+        except ValueError:
+            sys.exit("a team is given as ROLE=COUNT, e.g. --team backend=2 reviewer=1")
+        c.propose_team(args.project, team, args.why)
+    v = c.team(args.project)
+    asked = ", ".join(f"{e['count']} {e['role']}" for e in v["team"]) or "nobody"
+    where = f"on {v['machine']}" if v["machine"] else "on any machine with its clone"
+    limit = (f"the hub runs up to {v['limit']} at once ({v['running']} now), {where}" if v["limit"]
+             else "the hub starts nobody here: you do (give it a limit with --max N)")
+    print(f"{BOLD}{v['workspace']}{RESET}: {limit}")
+    print(f"team: {asked}" + (f"  {DIM}{v['team_by']}: {v['team_why']}{RESET}" if v["team_why"] else ""))
+    wide = max([len(m["name"]) for m in v["members"]] + [4])
+    for m in v["members"]:
+        doing = "".join(f" #{t['id']} {t['title']}" for t in m["tasks"])
+        colour = {"working": GREEN, "idle": CYAN, "cannot run": RED, "restarting": RED}.get(m["state"], DIM)
+        print(f"  {m['name']:{wide}}  {'/'.join(m['roles']) or '-':10} {m['preset'] or m['runtime']:11} "
+              f"{colour}{m['state']}{RESET}{doing}" + (f"  {DIM}run by the hub{RESET}" if m["managed"] else "")
+              + (f"  {DIM}supervisor {m['supervisor']}{RESET}" if m["supervisor"] else ""))
+    why = {"limit": "the limit is reached", "busy": "everybody who can take it is busy",
+           "away": "no worker is running that can take it", "nobody": "nobody on the team can take it"}
+    for w in v["waiting"]:
+        print(f"  {YELLOW}waits{RESET} #{w['id']} {w['title']} ({w['needs']}): {why[w['why']]}")
+    for a in v["attention"]:
+        print(f"{YELLOW}!{RESET} {a['text']}")
+    if v["ask"]:
+        print(f"{YELLOW}!{RESET} approval #{v['ask']} asks you to raise the limit: agentcollab approve {v['ask']}")
+
+
+def cmd_skill(args) -> None:
+    """Skills for the team's agents. `add` reads a skill on this machine (from GitHub or a folder), shows what
+    it is, and uploads its text to the hub: nothing in it is run here or there."""
+    from . import skills
+    c = _client(args)
+    ws = args.workspace
+    whose = ws or "every project"
+    if args.action == "list":
+        found = c.skills(ws)
+        for s in found:
+            print(f"{BOLD}{s['name']}{RESET}  v{s['version']}  {DIM}{s['workspace'] or 'every project'}, "
+                  f"{len(s['files'])} file{'s' if len(s['files']) > 1 else ''}{RESET}\n    {s['description']}")
+        if not found:
+            print(f"no skills for {whose} yet: agentcollab skill add OWNER/REPO --skill NAME"
+                  + (f" --workspace {ws}" if ws else ""))
+        return
+    if not args.source:
+        sys.exit("which skill? agentcollab skill show NAME" if args.action == "show" else
+                 "from where? agentcollab skill add OWNER/REPO | GITHUB-URL | FOLDER [--skill NAME]")
+    if args.action == "show":         # the whole skill, or with --file one file of it
+        print(c.skill(args.source, ws, args.file)["text"])
+        return
+    try:
+        src = skills.parse_source(args.source)
+        found = (skills.find_local(src["path"]) if src["kind"] == "local" else skills.find_github(
+            src["owner"], src["repo"], src["ref"], src["under"], args.skill,
+            os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""))
+    except skills.SkillError as e:
+        sys.exit(str(e))
+    wanted = {w.lower() for w in args.skill or []}
+    if wanted:
+        found = [f for f in found if {f["name"].lower(), f["folder"].lower()} & wanted]
+    if not found:
+        sys.exit(f"no skill found in {args.source}" + (f" named {', '.join(args.skill)}" if args.skill else "")
+                 + ": a skill is a folder with a SKILL.md that starts with a name and a description")
+    if args.list or (len(found) > 1 and not wanted and not args.all):
+        for f in found:
+            print(f"{BOLD}{f['name']}{RESET}  {DIM}{f['origin']}{RESET}\n    {f['description']}")
+        if not args.list:
+            print(f"\n{len(found)} skills there: name the ones you want with --skill NAME, or take all with --all")
+        return
+    for f in found:
+        text = skills.bundle(f["files"])
+        print(f"{BOLD}{f['name']}{RESET}  {DIM}{f['origin']}{RESET}\n    {f['description']}\n"
+              f"    files: {', '.join(f['files'])} ({len(text):,} characters)")
+        for x in f["left_out"]:
+            print(f"    {YELLOW}left out{RESET} {x}")
+        if args.show:
+            print(text)
+        if not args.yes:
+            try:
+                said = input(f"Give it to the agents of {whose}? They will follow what it says. [y/N] ")
+            except EOFError:
+                said = ""
+            if said.strip().lower() not in ("y", "yes"):
+                print("    not added (answer y, or pass --yes)")
+                continue
+        try:
+            got = c.add_skill(text, ws, f"from {f['origin']}")
+        except HubError as e:
+            print(f"    {RED}not added{RESET}: {e}")
+            continue
+        print(f"    {GREEN}added{RESET} v{got['version']}: " + (
+            f"agents of {whose} see it in their brief from now on" if got["status"] == "current"
+            else "it waits for a person's approval on the hub"))
+
+
 def cmd_permit(args, allow: bool) -> None:
     decision = ("allow" if allow else "deny") + ("_always" if args.always else "_once")
     a = _client(args).decide_permission(args.id, decision, args.message)
@@ -1015,6 +1119,30 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--prefix", default="", help="put before each agent's name, e.g. shop-")
     s.add_argument("--preset", action="append", metavar="MEMBER=CLI", help="run a member on another CLI")
     s.set_defaults(fn=cmd_team)
+    s = sub.add_parser("skill", help="skills for the team's agents: list them, show one, or add one from a "
+                                     "skills.sh repository (OWNER/REPO), a GitHub URL or a folder")
+    s.add_argument("action", choices=["list", "show", "add"])
+    s.add_argument("source", nargs="?", help="add: OWNER/REPO, a GitHub URL or a folder; show: the skill's name")
+    s.add_argument("--skill", action="append", metavar="NAME", help="add: this skill of the source (repeatable)")
+    s.add_argument("--all", action="store_true", help="add: every skill the source has")
+    s.add_argument("--list", action="store_true", help="add: only list what the source has")
+    s.add_argument("--workspace", help="the project the skill is for (default: every project)")
+    s.add_argument("--show", action="store_true", help="add: print the skill's whole text before asking")
+    s.add_argument("--file", metavar="PATH", help="show: only this file of the skill, e.g. references/errors.md")
+    s.add_argument("--yes", action="store_true", help="add: upload without asking")
+    s.set_defaults(fn=cmd_skill)
+    s = sub.add_parser("staff", help="a project's team: who is on it and what each does; --max N lets the hub run "
+                                     "up to N of it at once, as the architect's plan needs them")
+    s.add_argument("project")
+    s.add_argument("--max", type=int, metavar="N", help="agents the hub may run at once for this project (0: none)")
+    s.add_argument("--team", nargs="+", metavar="ROLE=COUNT", help="the team's shape, e.g. backend=2 reviewer=1")
+    s.add_argument("--why", default="", help="with --team: the reason, kept with it")
+    s.add_argument("--machine", help="only start its agents on this machine")
+    s.add_argument("--any-machine", action="store_true", help="start its agents on any machine that has its clone")
+    s.add_argument("--supervise", action=argparse.BooleanOptionalAction, default=None,
+                   help="the architect also reads each change while it is written, and decides when work is stuck")
+    s.add_argument("--idle", type=int, metavar="MINUTES", help="stop a worker with nothing to do after this long")
+    s.set_defaults(fn=cmd_staff)
     for verb, val in (("allow", True), ("deny", False)):
         s = sub.add_parser(verb, help=f"{verb} an agent's permission request (listed by `approvals`)")
         s.add_argument("id", type=int)

@@ -75,6 +75,18 @@ def prepare_worktree(repo: str, branch: str, base: str, root: str | None = None)
     return str(wt)
 
 
+def keep_out_of_git(wt: str, pattern: str) -> None:
+    """Have git ignore a path in this clone and all its worktrees, without changing a file anybody tracks: a
+    line in the clone's own info/exclude (never committed, never pushed)."""
+    common = Path(git("rev-parse", "--git-common-dir", cwd=wt))
+    exclude = (common if common.is_absolute() else Path(wt) / common) / "info" / "exclude"
+    have = exclude.read_text(encoding="utf-8", errors="replace") if exclude.exists() else ""
+    if pattern not in have.splitlines():
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        exclude.write_text(have + ("" if not have or have.endswith("\n") else "\n") + pattern + "\n",
+                           encoding="utf-8")
+
+
 def merge_base(wt: str, base: str) -> str | None:
     """The commit this branch started from on origin/base (what an internal merge request's diff applies to)."""
     return git("merge-base", f"origin/{base}", "HEAD", cwd=wt, check=False) or None

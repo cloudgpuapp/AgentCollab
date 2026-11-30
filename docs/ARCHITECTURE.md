@@ -22,6 +22,8 @@ flowchart LR
     SDLC["Architect mode<br/>roles · stage gates · traceability"]
     PIPE["Git pipeline<br/>internal MR · PR · review · sync · merge · cherry-pick"]
     REC["Recovery<br/>leases · heartbeats · resync"]
+    STAFF["Staffing<br/>the architect's team · a limit a person sets · start and stop through the daemon"]
+    SKILLS["Skills<br/>approved documents · listed in every brief"]
     VER["Verify runners<br/>locust/k6 · Playwright · bandit · pip-audit · Trivy · ZAP"]
     DEP["Deployments<br/>GitHub Actions dispatch · local command"]
     TWIN["Twin<br/>reconciles tasks ↔ issues, documents ↔ pages"]
@@ -108,6 +110,17 @@ flowchart LR
   V -->|gate| Rel[Release<br/>IaC · pipelines · runbook]
   Rel -->|go-live gate = production deploy| O[Operate]
 ```
+
+### The team, the gate and skills
+
+| | Who decides | What the hub does (module) |
+|---|---|---|
+| The shape of the team (roles, how many of each) | The architect: in its plan, later with `propose_team` | Keeps it with the project; works one out from a plan's tasks when the plan names none (`staffing.py`) |
+| How many agents may run for the project at once | A person; 0 by default | Never starts more. When work is held up only by that number, it asks the person once |
+| Which agent runs now | The hub | One round per machine heartbeat (every 5 s) and on every change of team or limit: it starts a worker it manages when a ready task has nobody free to take it, and stops one idle for 15 minutes. A daemon is told an agent's name and one of seven CLIs, never a command |
+| Who does a task | Agents pull by role; the project's orchestrator may reassign | `assign_task`; the supervisor (`agentcollab orchestrate`) decides on what the team view puts to it: `TEAM`, `ASSIGN`, `RESUME`, or a message to the person |
+| The stage gate | A person | The hub requests it as soon as the stage has no blockers, with the requirement ids that have no finished task (leaving Build) or no test evidence (leaving Verify, Release). A rejected gate is not requested again by the hub |
+| Skills | A person approves each | A skill is a document of kind `skill` (its `SKILL.md`, then its text files under marker lines). The brief lists approved skills; a worker lays them out under `.agentcollab/skills/` in the task's worktree, which git is told to ignore (`skills.py`) |
 
 ## 4. A twin of the delivery process
 
@@ -275,6 +288,9 @@ health · token required · session cookie flags · UI served · CSRF refusal ·
 | An agent over ACP (`--acp`): the handshake, a prompt, permission requests relayed to the hub, the plan as steps, an agent that needs a login, dies, refuses or does not finish | CI on every push, against a stand-in agent that speaks version 1 of the protocol. Not tried: a real ACP agent (Gemini CLI, Copilot CLI, OpenCode) |
 | The Claude Code plugin; the `copilot` and `qoder` presets | CI: the plugin's files parse and name only tools the hub has; the presets' flags are as their vendors document them. Not tried: any of the three in the real tool |
 | The daemon: start, stop, a change of what is wanted, a worker that keeps dying (longer waits each time), what cannot run and why | CI on every push, with real child processes in place of workers. By hand, once: it started a real `agentcollab worker`, which claimed a task and ran a stand-in CLI in the task's worktree. Not tried: the real agent CLIs under it, Windows |
+| Staffing: a team in a plan or worked out from it, the limit, starting on demand, stopping when idle, a machine without the CLI, an agent a person runs beside the hub's, the question about the limit, the orchestrator's decisions | CI on every push, with a daemon whose workers are real child processes and a stand-in CLI for the orchestrator. By hand, once (0.15): a real daemon and real `agentcollab worker` processes on stand-in CLIs took a requirement through plan with a team, two backends side by side, review, merge and idle stop. Not tried: real agent CLIs, whose model decides how good the team it asks for is; more than one machine |
+| The hub requesting a stage gate; what a gate says is not built or tested | CI on every push |
+| Skills: what counts as one, a person's upload and an agent's proposal, the brief, loading by name and by file, laying out in a worktree without reaching a commit, finding them on GitHub and in a folder | CI on every push, against a stand-in for GitHub's API and real git. By hand, once (0.15): the folder finder over a clone of `vercel-labs/agent-skills` (9 skills, the largest 156 files), and the GitHub path against GitHub itself on this repository's own `teamwork` skill. Not tried: a real agent CLI following a skill |
 | Permission requests: what “always” reaches, standing answers, the answer Claude Code's `--permission-prompt-tool` reads | CI on every push, against the documented form of that answer. Not tried: a real `claude` started with `--ask-permission` |
 | Limits, token hashing, metrics, lean task rows | CI on every push (SQLite, PostgreSQL 15 and 18); a 0.7.1 database upgraded by hand on both |
 | Python 3.10 to 3.14 on Linux; macOS and Windows on 3.13 | CI on every push: the whole suite with stand-ins for docker and the agent CLIs. No file or child process is read in the machine's own text encoding (a test checks the source for it) |

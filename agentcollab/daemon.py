@@ -1,8 +1,10 @@
-"""The daemon: on the machine that has the code and the agent CLIs, it keeps running the workers that the hub's
-people asked for (Start and Stop in the web UI), starts one again that died, and tells the hub how each is doing.
+"""The daemon: on the machine that has the code and the agent CLIs, it keeps running the workers the hub asks
+for (a person's Start and Stop in the web UI, or the hub's own staffing of a project within the limit a person
+set), starts one again that died, and tells the hub how each is doing and which CLIs this machine has.
 
-It starts nothing but `agentcollab worker` with a preset from a fixed list, in a clone it was pointed at when it
-was started. The hub names an agent and a preset; it cannot hand this machine a command or a path."""
+It starts nothing but `agentcollab worker` (and, for an architect that supervises, `agentcollab orchestrate`)
+with a preset from a fixed list, in a clone it was pointed at when it was started. The hub names an agent and a
+preset; it cannot hand this machine a command or a path."""
 
 from __future__ import annotations
 
@@ -31,6 +33,7 @@ class Running:
     agent: str
     workspace: str
     want: tuple                     # (preset, parallel, ask_permission): a change restarts the worker
+    command: str = "worker"         # or "orchestrate": the supervisor beside an architect's worker
     proc: subprocess.Popen | None = None
     since: float = 0.0
     restarts: int = 0               # in a row, without a steady run in between
@@ -49,20 +52,26 @@ class Daemon:
     log: object = print
 
     def __post_init__(self) -> None:
-        self.running: dict[tuple[str, str], Running] = {}
+        self.running: dict[tuple, Running] = {}     # (agent, project); a supervisor: (agent, project, "orchestrate")
         self.tokens: dict[str, str] = {}
         self.notes: dict[str, dict] = {}        # an agent that cannot run here, and why
         self.log_dir.mkdir(parents=True, exist_ok=True)
 
     # ----- what is started -----
-    def argv(self, want: dict, workspace: str) -> list[str]:
-        argv = [sys.executable, "-m", "agentcollab.cli", "worker", "--preset", want["preset"],
+    def argv(self, want: dict, workspace: str, command: str = "worker") -> list[str]:
+        argv = [sys.executable, "-m", "agentcollab.cli", command, "--preset", want["preset"],
                 "--repo", self.repos[workspace], "--workspace", workspace]
+        if command != "worker":         # the supervisor reads what the others write; it changes no files
+            return argv
         if want["parallel"] > 1:
             argv += ["--parallel", str(want["parallel"])]
         if want["ask_permission"] and want["preset"] == "claude":
             argv.append("--ask-permission")
         return argv
+
+    def clis(self) -> list[str]:
+        """The agent CLIs this machine has: what the hub picks from for a worker it places here."""
+        return [p for p in KNOWN if shutil.which(PRESETS[p][0])]
 
     def spawn(self, argv: list[str], env: dict, log_path: Path) -> subprocess.Popen:
         with open(log_path, "ab") as out:       # the child keeps its own handle
@@ -73,12 +82,14 @@ class Daemon:
         if r.agent not in self.tokens:          # its own token for this machine: nobody else holds it
             self.tokens[r.agent] = self.client.rotate_token(r.agent)
         env = {**os.environ, "AGENTCOLLAB_URL": self.client.url, "AGENTCOLLAB_TOKEN": self.tokens[r.agent]}
-        r.proc = self.spawn(self.argv(want, r.workspace), env, self.log_path(r))
+        r.proc = self.spawn(self.argv(want, r.workspace, r.command), env, self.log_path(r))
         r.since, r.state = self.clock(), "running"
-        self.log(f"[{self.name}] started {r.agent} in {r.workspace} ({want['preset']}), pid {r.proc.pid}")
+        what = "" if r.command == "worker" else " as supervisor"
+        self.log(f"[{self.name}] started {r.agent}{what} in {r.workspace} ({want['preset']}), pid {r.proc.pid}")
 
     def log_path(self, r: Running) -> Path:
-        return self.log_dir / f"{r.agent}.{r.workspace}.log"
+        part = "" if r.command == "worker" else f".{r.command}"
+        return self.log_dir / f"{r.agent}.{r.workspace}{part}.log"
 
     def last_lines(self, r: Running, n: int = 400) -> str:
         try:
@@ -93,7 +104,8 @@ class Daemon:
                 r.proc.wait(10)
             except subprocess.TimeoutExpired:
                 r.proc.kill()
-            self.log(f"[{self.name}] stopped {r.agent} in {r.workspace}")
+            what = "" if r.command == "worker" else " (supervisor)"
+            self.log(f"[{self.name}] stopped {r.agent}{what} in {r.workspace}")
         r.proc, r.state = None, why
 
     # ----- one round: report, learn what is wanted, make it so -----
@@ -114,15 +126,18 @@ class Daemon:
                 self.notes[name] = {"state": "cannot run", "error": why}
                 continue
             for ws in projects:
-                key, shape = (name, ws), (want["preset"], want["parallel"], want["ask_permission"])
-                keep.add(key)
-                r = self.running.get(key)
-                if r and r.want != shape:       # asked for differently: start it over as asked
-                    self.stop(r)
-                    r = None
-                if r is None:
-                    r = self.running[key] = Running(name, ws, shape)
-                self.tend(r, want)
+                shapes = {(name, ws): (want["preset"], want["parallel"], want["ask_permission"])}
+                if want.get("supervise"):       # an architect that also watches the others' work as it is written
+                    shapes[(name, ws, "orchestrate")] = (want["preset"],)
+                for key, shape in shapes.items():
+                    keep.add(key)
+                    r = self.running.get(key)
+                    if r and r.want != shape:       # asked for differently: start it over as asked
+                        self.stop(r)
+                        r = None
+                    if r is None:
+                        r = self.running[key] = Running(name, ws, shape, key[2] if len(key) > 2 else "worker")
+                    self.tend(r, want)
         for key in [k for k in self.running if k not in keep]:
             self.stop(self.running.pop(key))
 
@@ -154,15 +169,17 @@ class Daemon:
                 r.next_try = now + min(LONGEST_WAIT, 2 ** r.restarts)
 
     def report(self) -> list[dict]:
-        said = [{"agent": r.agent, "workspace": r.workspace, "state": r.state, "restarts": r.restarts,
+        said = [{"agent": r.agent, "workspace": r.workspace, "command": r.command, "state": r.state,
+                 "restarts": r.restarts,
                  "error": r.error if r.state != "running" or r.restarts else "",
                  "since": time.time() - (self.clock() - r.since) if r.proc else None,
                  "pid": r.proc.pid if r.proc else None} for r in self.running.values()]
-        return said + [{"agent": a, "workspace": "", "restarts": 0, "since": None, "pid": None, **n}
-                       for a, n in self.notes.items()]
+        return said + [{"agent": a, "workspace": "", "command": "worker", "restarts": 0, "since": None, "pid": None,
+                        **n} for a, n in self.notes.items()]
 
     def step(self) -> float:
-        got = self.client.machine_heartbeat(self.name, socket.gethostname(), __version__, self.repos, self.report())
+        got = self.client.machine_heartbeat(self.name, socket.gethostname(), __version__, self.repos, self.report(),
+                                            self.clis())
         self.reconcile(got["agents"], {a["name"]: a for a in self.client.agents()})
         return float(got.get("interval", 5))
 
@@ -189,6 +206,7 @@ class Daemon:
         for r in self.running.values():
             self.stop(r)
         try:
-            self.client.machine_heartbeat(self.name, socket.gethostname(), __version__, self.repos, self.report())
+            self.client.machine_heartbeat(self.name, socket.gethostname(), __version__, self.repos, self.report(),
+                                          self.clis())
         except (HubError, OSError):
             pass
