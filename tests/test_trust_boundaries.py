@@ -269,3 +269,64 @@ def test_a_push_keeps_a_pause(hub, admin, agent, fake_github):
     admin.resume_task(t["id"], "legal is fine")
     admin.merge(t["id"])
     assert fake_github.merged == [1]
+
+
+def test_what_one_reader_saw_is_not_another_readers_approval(hub, admin, agent, fake_github):
+    """The reviewer reads A; the author pushes B and reads the same review task. The reviewer's approval is still
+    for A, and A is no longer the head: refused."""
+    admin.create_workspace("app", "mahi80/app")
+    author = agent("author", "claude-code", ["code"], workspaces=["app"])
+    reviewer = agent("reviewer", "qwen-code", ["review"], workspaces=["app"])
+    t = admin.create_task("app", "Add CSV export", requires=["code"])
+    author.claim(task_id=t["id"])
+    author.open_pr(t["id"])
+    review = next(x for x in admin.tasks() if x["kind"] == "review")
+    reviewer.claim(task_id=review["id"])
+    a = reviewer.diff(review["id"])["head_sha"]
+    b = fake_github.push(1)
+    assert author.diff(review["id"])["head_sha"] == b                    # the author reads B on the review task
+    with pytest.raises(HubError, match="moved on since you read it"):
+        reviewer.review(review["id"], "approve", "LGTM")
+    with pytest.raises(HubError, match=f"you read {a[:7]}, not {b[:7]}"):
+        reviewer.review(review["id"], "approve", "LGTM", sha=b)           # naming B is not reading it
+    assert admin.task(t["id"])["review_verdict"] is None
+    reviewer.diff(review["id"])
+    reviewer.review(review["id"], "approve", "B read and fine")
+    assert admin.task(t["id"])["reviewed_sha"] == b
+
+
+def test_the_websocket_gives_an_agent_no_audit_of_another_project(hub, admin, agent):
+    import json as _json
+
+    from websockets.sync.client import connect
+    alpha_only = two_projects(admin, agent)
+    with connect(hub.replace("http://", "ws://") + f"/ws?token={alpha_only.token}") as sock:
+        admin.create_task("beta", "Acquire Initech quietly", assignee="any")
+        alpha_only.create_task("alpha", "Alpha chore")
+        got = []
+        while True:
+            try:
+                got.append(_json.loads(sock.recv(timeout=1.5)))
+            except TimeoutError:
+                break
+    audits = [e["data"] for e in got if e["type"] == "audit"]
+    assert "Initech" not in _json.dumps(got)
+    assert audits and all(a["actor"] == "alpha-only" for a in audits)     # what it did itself still comes
+
+
+def test_githubs_changes_requested_keeps_a_pause(hub, admin, agent, fake_github):
+    t, _, _ = approved_pr(hub, admin, agent, fake_github)
+    admin.pause(t["id"], "legal wants to look first")
+    hook(hub, "pull_request_review", {"action": "submitted", "repository": {"full_name": "mahi80/app"},
+                                      "pull_request": {"number": 1},
+                                      "review": {"state": "changes_requested", "user": {"login": "sam"},
+                                                 "body": "rename it"}})
+    assert admin.task(t["id"])["status"] == "blocked"
+    hook(hub, "pull_request_review", {"action": "submitted", "repository": {"full_name": "mahi80/app"},
+                                      "pull_request": {"number": 1},
+                                      "review": {"state": "approved", "user": {"login": "sam"},
+                                                 "commit_id": fake_github.prs[1]["head"]["sha"]}})
+    assert admin.task(t["id"])["status"] == "blocked"
+    with pytest.raises(HubError, match="paused or blocked"):
+        admin.merge(t["id"])
+    assert fake_github.merged == []

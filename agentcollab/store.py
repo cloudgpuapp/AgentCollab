@@ -156,6 +156,7 @@ create table if not exists tasks(
     ci_url text,
     review_verdict text,                          -- approve | changes
     reviewed_sha text,                            -- the PR head the approving review saw
+    read_by text not null default '{}',           -- review tasks: who read which PR head ({reader: sha})
     claimed_instance text,                        -- which running copy holds it
     lease_expires real,                           -- claim expires unless the holder heartbeats
     attempts integer not null default 0,
@@ -412,7 +413,7 @@ def _row(r: dict | None) -> dict[str, Any] | None:
         return None
     d = dict(r)
     for k in ("capabilities", "mentions", "depends_on", "requires", "workspaces", "required_checks", "paths",
-              "violations", "roles", "options", "report", "clis", "accept_in"):
+              "violations", "roles", "options", "report", "clis", "accept_in", "read_by"):
         if k in d and isinstance(d[k], str):
             d[k] = json.loads(d[k])
     if d.get("plan"):

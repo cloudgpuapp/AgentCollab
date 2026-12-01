@@ -674,6 +674,8 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
     def allows(who: dict, type_: str, data) -> bool:
         if not who.get("workspaces"):
             return True
+        if type_ == "audit":        # its target may name anything: it sees what it did itself, as in /api/audit
+            return isinstance(data, dict) and data.get("actor") == who["name"]
         fresh = store.get_agent(who["name"]) or who      # its allow-list as it is now
         return all(may_enter(fresh, w) for w in event_workspaces(type_, data))
     events.allows = allows
@@ -1747,7 +1749,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         return await run_deploy(name, body.environment, me["name"], body.ref)
 
     @app.get("/api/tasks/{tid}/diff")
-    async def diff(tid: int, source: str = "auto", _: dict = Depends(principal)):
+    async def diff(tid: int, source: str = "auto", me: dict = Depends(principal)):
         """What an agent changed, GitHub-style. source: pr | branch | live | auto (PR, else pushed branch,
         else the live uncommitted diff the worker streams while it works)."""
         t = store.require_task(tid)
@@ -1755,6 +1757,8 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         if source not in ("auto", "pr", "branch", "live", "mr"):
             raise StoreError("source must be auto, pr, branch, live or mr")
         found = _diff(t, target, source)
+        if t["kind"] == "review" and found.get("head_sha"):     # what this reader has seen, and nobody else
+            store.update_task(tid, read_by=json.dumps({**(t["read_by"] or {}), me["name"]: found["head_sha"]}))
         for key, purpose in (("sandbox", "work"), ("sandbox_review", "review")):   # the author's run, the reviewer's
             run = next((r for r in store.list_sandbox_runs(target["id"]) if r["purpose"] == purpose), None)
             found[key] = ({k: run[k] for k in ("status", "command", "services", "output", "commit_sha", "duration",
@@ -1779,8 +1783,6 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                 text = gh.pr_diff(ws["repo"], target["pr_number"])
                 if head == ((gh.get_pr(ws["repo"], target["pr_number"]).get("head") or {}).get("sha") or ""):
                     break
-            if t["kind"] == "review" and head:       # what this review has seen: its approval is for this commit
-                store.update_task(tid, reviewed_sha=head)
             return {**base, "source": "pr", "diff": text, "head_sha": head}
         if ws and target["branch"] and source in ("auto", "branch"):
             try:
@@ -1861,10 +1863,12 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                              + verify_blocker(parent, me["name"]), 409)
         seen = None     # the commit an approval is for: the one its reviewer read, and still the PR's head
         if body.verdict == "approve" and parent["status"] != "mr_review" and gh.enabled and parent["pr_number"]:
-            seen = body.sha or r["reviewed_sha"]
+            seen = (r["read_by"] or {}).get(me["name"])     # what this reviewer read, not what somebody else did
             if not seen:
                 raise StoreError("read the change first (get_pr_diff / view_changes): an approval is for the commit "
                                  "you read", 409)
+            if body.sha and body.sha != seen:
+                raise StoreError(f"you read {seen[:7]}, not {body.sha[:7]}: read it again, then give your verdict", 409)
             try:
                 head = pr_head(ws, parent)
             except GitHubError as e:
@@ -2918,8 +2922,8 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                 await say(t["room"], f"✅ {who} approved PR #{pr['number']} on GitHub")
                 await request_merge(t, HUB)
             else:
-                t = await task_changed(store.update_task(t["id"], status="changes_requested",
-                                                         review_verdict="changes"))
+                t = await task_changed(store.update_task(t["id"], status="blocked" if t["status"] == "blocked"
+                                                         else "changes_requested", review_verdict="changes"))
                 await start_fix(t, f"changes requested by {who}", rv.get("body") or "See the PR review.")
             return {"task": t["id"], "status": t["status"]}
 
