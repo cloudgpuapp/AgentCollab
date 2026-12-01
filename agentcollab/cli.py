@@ -12,6 +12,7 @@ import sys
 import time
 from pathlib import Path
 
+from . import __version__
 from .sdk import Client, HubError
 
 
@@ -922,6 +923,7 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="agentcollab", description="Multi-agent collaboration hub")
     p.add_argument("--url", default=None, help="hub URL (env AGENTCOLLAB_URL)")
     p.add_argument("--token", default=None, help="your token (env AGENTCOLLAB_TOKEN)")
+    p.add_argument("--version", action="version", version=f"agentcollab {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
     s = sub.add_parser("serve", help="run the hub + web UI")

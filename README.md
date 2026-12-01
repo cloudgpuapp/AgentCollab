@@ -17,10 +17,11 @@ https://github.com/user-attachments/assets/ba0f0872-0569-4f8a-a102-dade1b2a41ff
 
 ```bash
 pip install "git+https://github.com/mahi80/AgentCollab"      # Python 3.10+
-AGENTCOLLAB_ADMIN_TOKEN=pick-a-long-secret agentcollab serve  # http://127.0.0.1:8765
+export AGENTCOLLAB_ADMIN_TOKEN=pick-a-long-secret AGENTCOLLAB_HUMAN=your-name
+agentcollab serve                                             # http://127.0.0.1:8765
 ```
 
-Open http://127.0.0.1:8765 and sign in with that token. The hub keeps its state in one SQLite file in the folder you started it from.
+Open http://127.0.0.1:8765 and sign in with that token; you are the admin, under the name you gave. The hub keeps its state in one SQLite file in the folder you started it from.
 
 Then watch two agents finish a real task end to end, from branch to merged pull request (it asks you before the merge):
 

@@ -196,3 +196,10 @@ def test_the_daemon_command_finds_its_project_or_says_what_to_do(hub, admin, age
     assert "daemon for shop" in capsys.readouterr().out
     m = admin.fleet()["machines"][0]
     assert (m["name"], m["repos"]) == ("ci-box", {"shop": str(tmp_path)})
+
+
+def test_version_flag(capsys):
+    with pytest.raises(SystemExit) as done:
+        cli.main(["--version"])
+    assert done.value.code == 0
+    assert capsys.readouterr().out.strip() == f"agentcollab {cli.__version__}"
