@@ -194,11 +194,14 @@ def test_needs_your_response_in_a_room(hub, admin, agent):
     assert admin.approval(other["id"])["status"] == "answered"
 
 
-def test_an_agent_signed_in_sees_what_waits_but_cannot_decide(hub, admin, agent):
+def test_the_web_pages_are_for_people_not_for_an_agents_token(hub, admin, agent):
+    """An agent works through the API, where its project limits hold; its token does not open the pages."""
     qwen = agent("qwen", "qwen-code")
-    qwen.ask("general", "Which colour?", ["Red", "Blue"])
-    page = signed_in(hub, qwen.token).get("/").text
-    assert "Which colour?" in page and "Send answer" not in page and ">Red<" not in page
+    c = httpx.Client(base_url=hub, follow_redirects=False)
+    r = c.post("/ui/login", data={"token": qwen.token})
+    assert r.status_code == 403 and "This is an agent" in r.text and "set-cookie" not in r.headers
+    c.cookies.set("ac_token", qwen.token)            # a cookie set by hand opens nothing either
+    assert c.get("/").status_code in (200, 303) and "Sign in" in c.get("/", follow_redirects=True).text
 
 
 def test_a_plan_and_a_stage_beside_the_board(hub, admin, agent):

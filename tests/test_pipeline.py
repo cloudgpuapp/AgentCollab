@@ -116,6 +116,7 @@ def test_full_pr_pipeline(hub, admin, agent, fake_github):
     rereview = [x for x in admin.tasks() if x["kind"] == "review" and x["status"] == "open"][0]
     assert rereview["assignee"] == "qwen"            # same reviewer re-checks
     qwen.claim(task_id=rereview["id"])
+    qwen.diff(rereview["id"])          # an approval is for the commit read
     assert qwen.review(rereview["id"], "approve", "LGTM")["status"] == "approved"
     gates = author.gates(t["id"])
     assert gates["blockers"] == ["CI is pending"]
@@ -248,6 +249,7 @@ def test_loop_in_more_instances_mid_task(hub, admin, agent, fake_github):
         rv = [x for x in admin.tasks(status="open") if x["kind"] == "review"][0]
         reviewer = qwen if rv["exclude_agent"] != "qwen" else lead
         reviewer.claim(task_id=rv["id"])
+        reviewer.diff(rv["id"])          # an approval is for the commit read
         reviewer.review(rv["id"], "approve", "ok")
     assert {admin.task(k["id"])["status"] for k in kids} == {"merged"}
     assert admin.approvals("pending") == []           # no human gate for merges into the feature branch

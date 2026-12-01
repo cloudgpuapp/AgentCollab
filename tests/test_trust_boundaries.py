@@ -75,6 +75,7 @@ def approved_pr(hub, admin, agent, fake_github):
     author.open_pr(t["id"])
     review = next(x for x in admin.tasks() if x["kind"] == "review")
     reviewer.claim(task_id=review["id"])
+    reviewer.diff(review["id"])          # an approval is for the commit read
     reviewer.review(review["id"], "approve", "LGTM")
     fake_github.ci[branch] = fake_github.ci["abc12345"] = "success"
     hook(hub, "check_suite", suite("mahi80/app", branch, "success"))
@@ -103,6 +104,7 @@ def test_an_approval_is_for_one_commit(hub, admin, agent, fake_github):
         admin.merge(t["id"])
     again = next(x for x in admin.tasks() if x["kind"] == "review" and x["status"] == "open")
     reviewer.claim(task_id=again["id"])
+    reviewer.diff(again["id"])          # an approval is for the commit read
     reviewer.review(again["id"], "approve", "the new commit is fine too")
     assert admin.task(t["id"])["reviewed_sha"] == new
     admin.merge(t["id"])
@@ -192,3 +194,78 @@ def test_the_overview_pages_show_an_agent_limited_to_one_project_only_that_proje
     assert "beta-dev" not in alpha_only.tokens()["agents"] and "beta-dev" in admin.tokens()["agents"]
     assert all(e["actor"] == "alpha-only" for e in alpha_only.audit())
     assert admin.progress()["total"] == 2                   # a person still sees every project
+
+
+def test_the_websocket_gives_an_agent_only_its_projects_events(hub, admin, agent):
+    import json as _json
+
+    from websockets.sync.client import connect
+    alpha_only = two_projects(admin, agent)
+    url = hub.replace("http://", "ws://") + f"/ws?token={alpha_only.token}"
+    with connect(url) as sock:
+        admin.say("beta", "beta's private plans")
+        admin.create_task("beta", "Beta secret task")
+        admin.say("alpha", "alpha news")
+        got = []
+        while True:
+            try:
+                got.append(_json.loads(sock.recv(timeout=1.5)))
+            except TimeoutError:
+                break
+    said = [e["data"]["text"] for e in got if e["type"] == "message"]
+    assert "alpha news" in said and "beta's private plans" not in said
+    assert not any(e["type"] == "task" and e["data"].get("workspace") == "beta" for e in got)
+
+
+def test_a_task_body_cannot_name_another_project(hub, admin, agent):
+    alpha_only = two_projects(admin, agent)
+    for call in (lambda: alpha_only.create_task("general", "Foreign task", workspace="beta"),
+                 lambda: alpha_only.claim(workspace="beta"),
+                 lambda: alpha_only.new_requirement("beta", "Foreign requirement")):
+        with pytest.raises(HubError, match="not allowed in workspace beta"):
+            call()
+    assert not [t for t in admin.tasks() if t["workspace"] == "beta"]
+
+
+def test_a_review_approves_the_commit_its_reviewer_read(hub, admin, agent, fake_github):
+    admin.create_workspace("app", "mahi80/app")
+    author = agent("author", "claude-code", ["code"], workspaces=["app"])
+    reviewer = agent("reviewer", "qwen-code", ["review"], workspaces=["app"])
+    t = admin.create_task("app", "Add CSV export", requires=["code"])
+    author.claim(task_id=t["id"])
+    author.open_pr(t["id"])
+    review = next(x for x in admin.tasks() if x["kind"] == "review")
+    reviewer.claim(task_id=review["id"])
+    with pytest.raises(HubError, match="read the change first"):
+        reviewer.review(review["id"], "approve", "LGTM")               # nothing read: nothing to approve
+    read = reviewer.diff(review["id"])["head_sha"]
+    fake_github.push(1)                                                  # B lands while A is being read
+    with pytest.raises(HubError, match="moved on since you read it"):
+        reviewer.review(review["id"], "approve", "LGTM")
+    assert admin.task(t["id"])["review_verdict"] is None
+    with pytest.raises(HubError, match="moved on since you read it"):
+        reviewer.review(review["id"], "approve", "LGTM", sha=read)       # naming A does not pass B either
+    now = reviewer.diff(review["id"])["head_sha"]
+    assert now != read
+    reviewer.review(review["id"], "approve", "B is fine too")
+    assert admin.task(t["id"])["reviewed_sha"] == now
+
+
+def test_a_push_keeps_a_pause(hub, admin, agent, fake_github):
+    t, _, reviewer = approved_pr(hub, admin, agent, fake_github)
+    admin.pause(t["id"], "legal wants to look first")
+    new = fake_github.push(1)
+    synchronize(hub, 1, new)
+    cur = admin.task(t["id"])
+    assert cur["status"] == "blocked" and cur["review_verdict"] is None and cur["reviewed_sha"] is None
+    again = next(x for x in admin.tasks() if x["kind"] == "review" and x["status"] == "open")
+    reviewer.claim(task_id=again["id"])
+    reviewer.diff(again["id"])
+    reviewer.review(again["id"], "approve", "fine")
+    assert admin.task(t["id"])["status"] == "blocked"                   # a review does not lift a pause
+    with pytest.raises(HubError, match="paused or blocked"):
+        admin.merge(t["id"])
+    assert fake_github.merged == []
+    admin.resume_task(t["id"], "legal is fine")
+    admin.merge(t["id"])
+    assert fake_github.merged == [1]

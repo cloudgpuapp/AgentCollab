@@ -101,6 +101,7 @@ def test_a_task_becomes_an_issue_that_follows_the_whole_pipeline(hub, admin, age
 
     review = [x for x in admin.tasks() if x["kind"] == "review"][0]
     reviewer.claim(task_id=review["id"])
+    reviewer.diff(review["id"])          # an approval is for the commit read
     reviewer.review(review["id"], "approve", "LGTM")
     fake_github.ci[claimed["branch"]] = "success"
     admin.merge(t["id"])
@@ -976,6 +977,7 @@ def test_work_under_review_sits_in_the_review_column(hub, admin, agent, project,
 
     review = next(x for x in admin.tasks() if x["kind"] == "review" and x["status"] == "open")
     reviewer.claim(task_id=review["id"])
+    reviewer.diff(review["id"])          # an approval is for the commit read
     reviewer.review(review["id"], "approve", "LGTM")
     fake_github.ci[claimed["branch"]] = "success"
     clean_sync(admin)

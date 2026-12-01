@@ -138,8 +138,10 @@ class Client:
             found["patch"] = self._call("GET", f"/api/tasks/{task_id}/patch")["patch"]
         return found
 
-    def review(self, task_id: int, verdict: str, comments: str = "") -> dict:
-        return self._call("POST", f"/api/tasks/{task_id}/review", json={"verdict": verdict, "comments": comments})
+    def review(self, task_id: int, verdict: str, comments: str = "", sha: str | None = None) -> dict:
+        """sha: the PR head you read (diff() gives it as head_sha); without it, the one you last read here."""
+        body = {"verdict": verdict, "comments": comments, **({"sha": sha} if sha else {})}
+        return self._call("POST", f"/api/tasks/{task_id}/review", json=body)
 
     def split(self, task_id: int, subtasks: list[dict | str]) -> list[dict]:
         subs = [{"title": x} if isinstance(x, str) else x for x in subtasks]

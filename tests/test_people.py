@@ -196,8 +196,10 @@ def test_four_eyes_on_a_change(hub, admin, fake_github):
     coder.open_pr(t["id"], "Orders API")
     review = next(x for x in admin.tasks(room="shop") if x["kind"] == "review")
     # the person whose agent wrote a change is not the one who passes it; they can still send it back to it
+    ravi.diff(review["id"])          # an approval is for the commit read
     refused(lambda: ravi.review(review["id"], "approve", "looks fine to me"),
             "ravi-qwen is your agent: somebody else approves what it wrote")
+    sam.diff(review["id"])          # an approval is for the commit read
     assert sam.review(review["id"], "approve", "reads well")["status"] in ("approved", "review", "claimed", "done")
     merge = next(a for a in lena.approvals("pending") if a["kind"] == "merge")
     refused(lambda: sam.decide(merge["id"], True), "a lead or an admin decides this")

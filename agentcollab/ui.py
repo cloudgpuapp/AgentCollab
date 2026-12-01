@@ -225,6 +225,8 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
         admin, which agents are theirs (people.py says what follows from each)."""
         token = request.cookies.get(COOKIE)
         me = store.agent_by_token(token) if token else None
+        if me and me["kind"] != "human":    # the pages are for people; an agent uses the API, fenced to its projects
+            me = None
         if me:
             me["decides"], me["admin"] = decides(me), is_admin(me)
             me["mine"] = {a["name"] for a in store.list_agents()
@@ -440,9 +442,13 @@ def mount_ui(app: FastAPI, store, events) -> None:  # noqa: C901 - one router, m
             request.app.state.counts[("refused", "auth")] += 1
             return login_page(request, f"Too many wrong tokens from this address. Try again in "
                                        f"{int(wait) + 1} seconds.", 429)
-        if not store.agent_by_token(token.strip()):
+        who = store.agent_by_token(token.strip())
+        if not who:
             failures.failed(address)
             return login_page(request, "Invalid token", 401)
+        if who["kind"] != "human":
+            return login_page(request, "This is an agent's token. Sign in with your own token: an admin gives you "
+                                       "one (agentcollab people --invite), or create one under 🔑 Tokens.", 403)
         resp = RedirectResponse("/", status_code=303)
         resp.set_cookie(COOKIE, token.strip(), httponly=True, samesite="strict", secure=secure(request),
                         max_age=7 * 86400)

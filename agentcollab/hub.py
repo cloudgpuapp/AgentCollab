@@ -284,6 +284,7 @@ class SplitIn(BaseModel):
 class ReviewIn(BaseModel):
     verdict: str  # approve | changes
     comments: str = ""
+    sha: str | None = None      # the PR head the reviewer read (the diff gave it); else the one it last read here
 
 
 class LockIn(BaseModel):
@@ -364,7 +365,8 @@ class StatusIn(BaseModel):
 # ---------- live events ----------
 class Events:
     def __init__(self) -> None:
-        self.sockets: set[WebSocket] = set()
+        self.sockets: dict[WebSocket, dict] = {}         # each socket, and who holds it
+        self.allows = lambda who, type_, data: True      # set by the hub: may this holder see this event?
         self.queues: set[asyncio.Queue] = set()  # HTMX UI server-sent-event clients
         self.changed = asyncio.Condition()
         self.listeners: list = []                # called with the event type (the twin wakes up on changes)
@@ -374,13 +376,14 @@ class Events:
             listener(type_)
         payload = json.dumps({"type": type_, "data": data})
         dead = []
-        for ws in list(self.sockets):
+        for ws, who in list(self.sockets.items()):
             try:
-                await ws.send_text(payload)
+                if self.allows(who, type_, data):
+                    await ws.send_text(payload)
             except Exception:
                 dead.append(ws)
         for ws in dead:
-            self.sockets.discard(ws)
+            self.sockets.pop(ws, None)
         for q in list(self.queues):
             with contextlib.suppress(asyncio.QueueFull):
                 q.put_nowait((type_, data))
@@ -649,6 +652,31 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
     def may_enter(me: dict, workspace: str | None) -> bool:
         """An agent with an allow-list reaches only those projects (and the rooms of no project)."""
         return not workspace or not me.get("workspaces") or workspace in me["workspaces"]
+
+    def event_workspaces(type_: str, data) -> set[str | None]:
+        """The projects an event is about, as far as it says: its room's, its task's, its document's."""
+        out: set[str | None] = set()
+        if not isinstance(data, dict):
+            return out
+        if type_ == "workspace":
+            out.add(data.get("name"))
+        if "workspace" in data:
+            out.add(data["workspace"])
+        if isinstance(data.get("room"), str):
+            out.add(workspace_of_room(data["room"]))
+        for tid_ in (data.get("task_id"), data.get("task") if isinstance(data.get("task"), int) else None,
+                     data.get("id") if type_ == "task" else None):
+            t = store.get_task(tid_) if isinstance(tid_, int) else None
+            if t:
+                out |= {t["workspace"], workspace_of_room(t["room"])}
+        return out
+
+    def allows(who: dict, type_: str, data) -> bool:
+        if not who.get("workspaces"):
+            return True
+        fresh = store.get_agent(who["name"]) or who      # its allow-list as it is now
+        return all(may_enter(fresh, w) for w in event_workspaces(type_, data))
+    events.allows = allows
 
     def one_of_mine(me: dict, workspace: str | None) -> str | None:
         """A report over every project is for those who may see every project: an agent limited to some names
@@ -1423,6 +1451,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
 
     @app.post("/api/rooms/{room}/tasks")
     async def create_task(room: str, body: TaskIn, me: dict = Depends(principal)):
+        fence(me, body.workspace)
         t = store.create_task(room, body.title, body.detail, me["name"], body.assignee, body.depends_on,
                               body.requires, body.workspace, paths=body.paths)
         await log(me["name"], "task.create", f"task:{t['id']}", {"title": t["title"], "assignee": t["assignee"]})
@@ -1434,6 +1463,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
 
     @app.post("/api/tasks/claim")
     async def claim(body: ClaimIn, me: dict = Depends(principal)):
+        fence(me, body.workspace, workspace_of_room(body.room))
         scoped = me["scoped"] or body.workspace is not None
         workspace = body.workspace if body.workspace is not None else me["scope"]
         if body.workspace:
@@ -1743,7 +1773,15 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
             return {**base, "source": "live", "at": t["live_diff_at"], "diff": store.live_diff(tid)}
         ws = store.get_workspace(target["workspace"]) if target["workspace"] else None
         if ws and target["pr_number"] and source in ("auto", "pr"):
-            return {**base, "source": "pr", "diff": gh.pr_diff(ws["repo"], target["pr_number"])}
+            # the head before and after reading: a push in between, and the diff is read again
+            for _ in range(3):
+                head = (gh.get_pr(ws["repo"], target["pr_number"]).get("head") or {}).get("sha") or ""
+                text = gh.pr_diff(ws["repo"], target["pr_number"])
+                if head == ((gh.get_pr(ws["repo"], target["pr_number"]).get("head") or {}).get("sha") or ""):
+                    break
+            if t["kind"] == "review" and head:       # what this review has seen: its approval is for this commit
+                store.update_task(tid, reviewed_sha=head)
+            return {**base, "source": "pr", "diff": text, "head_sha": head}
         if ws and target["branch"] and source in ("auto", "branch"):
             try:
                 return {**base, "source": "branch",
@@ -1821,13 +1859,20 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         if body.verdict == "approve" and not decides(me) and verify_blocker(parent, me["name"]):
             raise StoreError("in this project the reviewer runs the change in a sandbox before approving: "
                              + verify_blocker(parent, me["name"]), 409)
-        seen = None     # the commit an approval is for: a later push needs a review of its own
+        seen = None     # the commit an approval is for: the one its reviewer read, and still the PR's head
         if body.verdict == "approve" and parent["status"] != "mr_review" and gh.enabled and parent["pr_number"]:
+            seen = body.sha or r["reviewed_sha"]
+            if not seen:
+                raise StoreError("read the change first (get_pr_diff / view_changes): an approval is for the commit "
+                                 "you read", 409)
             try:
-                seen = pr_head(ws, parent)
+                head = pr_head(ws, parent)
             except GitHubError as e:
                 raise StoreError(f"cannot read the PR's head commit from GitHub ({str(e)[:200]}): "
                                  "the verdict was not recorded, try again", 503) from e
+            if head != seen:
+                raise StoreError(f"the PR moved on since you read it ({seen[:7]} → {head[:7]}): read it again, "
+                                 "then give your verdict", 409)
         store.complete_task(tid, r["claimed_by"] or me["name"], f"{body.verdict}: {body.comments}", "done",
                             is_human=True)
         await task_changed(store.require_task(tid))
@@ -1852,12 +1897,14 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         await say(parent["room"], f"{icon} on PR #{parent['pr_number']} by {me['name']} @{parent['claimed_by']}"
                                   + (f"\n{body.comments}" if body.comments else ""), sender=me["name"])
         if body.verdict == "approve":
-            parent = await task_changed(store.update_task(parent["id"], status="approved", review_verdict="approve",
-                                                          reviewed_sha=seen))
+            held = parent["status"] == "blocked"       # a verdict does not lift a pause: somebody resumes it
+            parent = await task_changed(store.update_task(parent["id"], status="blocked" if held else "approved",
+                                                          review_verdict="approve", reviewed_sha=seen))
             await request_merge(parent, me["name"])
         else:
-            parent = await task_changed(store.update_task(parent["id"], status="changes_requested",
-                                                          review_verdict="changes"))
+            parent = await task_changed(store.update_task(
+                parent["id"], status="blocked" if parent["status"] == "blocked" else "changes_requested",
+                review_verdict="changes"))
             await start_fix(parent, "review changes", body.comments or "See review comments on the PR.")
         return store.require_task(parent["id"])
 
@@ -1975,6 +2022,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
     async def add_skill(body: SkillIn, me: dict = Depends(principal)):
         """Give a project (or every project) a skill, or a skill that is there a new version. A person's upload
         counts at once; an agent's waits for a person's approval, like any change to a document."""
+        fence(me, body.workspace)
         data = body.text.encode("utf-8")
         info = a_skill(data)
         art = store.artifact_by_name(body.workspace, info["name"])
@@ -2071,6 +2119,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
             arts = [store.require_artifact(a) for a in body.artifacts]
             detail += "\n\nSource documents (read them first: read_artifact):\n" + "\n".join(
                 f"- artifact {a['id']}: {a['kind'].upper()} “{a['name']}”" for a in arts)
+        fence(me, body.workspace, workspace_of_room(body.room))
         return await add_requirement(body.room, body.title, detail, body.workspace, body.planner, me["name"])
 
     async def add_requirement(room: str, title: str, detail: str, workspace: str | None, planner: str,
@@ -2666,6 +2715,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
     async def add_decision(body: DecisionIn, me: dict = Depends(principal)):
         if not decides(me) and (is_person(me) or "orchestrate" not in me["capabilities"]):
             raise HTTPException(403, "only a lead, an admin or an orchestrator agent records a decision")
+        fence(me, body.workspace)
         d = store.add_decision(body.workspace, body.text, me["name"])
         await log(me["name"], "decision", f"decision:{d['id']}", {"text": body.text[:200]})
         await say(body.workspace or "general", f"📌 Decision D{d['id']}: {body.text}", sender=me["name"])
@@ -2695,7 +2745,10 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         if t["status"] != "blocked":
             raise StoreError(f"task {tid} is {t['status']}, not blocked", 409)
         store.note(tid, f"{me['name']} resumed: {body.reason}")
-        status = "claimed" if t["claimed_by"] else "open"
+        if t["pr_number"]:      # a PR goes back to where its review left it
+            status = "approved" if t["review_verdict"] == "approve" else "review"
+        else:
+            status = "claimed" if t["claimed_by"] else "open"
         t = await task_changed(store.update_task(tid, status=status, lease_expires=store_lease()
                                                  if status == "claimed" else None))
         await say(t["room"], f"▶️ Task #{tid} resumed by {me['name']} @{t['claimed_by'] or 'here'}: {body.reason}",
@@ -2838,8 +2891,9 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
             head = (pr.get("head") or {}).get("sha")
             if not t or t["status"] == "merged" or t["review_verdict"] != "approve" or head == t["reviewed_sha"]:
                 return {"ignored": True}
-            t = await task_changed(store.update_task(t["id"], status="review", review_verdict=None,
-                                                     ci_status="pending"))
+            t = await task_changed(store.update_task(          # a pause holds until somebody resumes it
+                t["id"], status="blocked" if t["status"] == "blocked" else "review", review_verdict=None,
+                reviewed_sha=None, ci_status="pending"))
             waiting = store.pending_merge_approval(t["id"])
             if waiting:
                 await events.emit("approval", store.decide_approval(waiting["id"], HUB, False,
@@ -2858,7 +2912,8 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                 return {"ignored": True}
             who = (rv.get("user") or {}).get("login", "github")
             if state == "approved":
-                t = await task_changed(store.update_task(t["id"], status="approved", review_verdict="approve",
+                t = await task_changed(store.update_task(t["id"], status="blocked" if t["status"] == "blocked"
+                                                         else "approved", review_verdict="approve",
                                                          reviewed_sha=rv.get("commit_id")))
                 await say(t["room"], f"✅ {who} approved PR #{pr['number']} on GitHub")
                 await request_merge(t, HUB)
@@ -3111,7 +3166,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
             await websocket.close(code=4401)
             return
         await websocket.accept()
-        events.sockets.add(websocket)
+        events.sockets[websocket] = agent
         store.touch(agent["name"])
         await events.emit("agent", store.get_agent(agent["name"]))
         try:
@@ -3121,6 +3176,6 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         except WebSocketDisconnect:
             pass
         finally:
-            events.sockets.discard(websocket)
+            events.sockets.pop(websocket, None)
 
     return app
