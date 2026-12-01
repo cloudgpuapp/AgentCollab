@@ -155,6 +155,7 @@ create table if not exists tasks(
     ci_sha text,
     ci_url text,
     review_verdict text,                          -- approve | changes
+    reviewed_sha text,                            -- the PR head the approving review saw
     claimed_instance text,                        -- which running copy holds it
     lease_expires real,                           -- claim expires unless the holder heartbeats
     attempts integer not null default 0,
@@ -759,13 +760,14 @@ class Store:
             self._x("update agents set status='offline' where name=?", (n,))
         return names
 
-    def pick_reviewer(self, author: str) -> str:
-        """Best reviewer for an author's PR: an agent with the 'review' capability, preferring one that belongs
-        to another person than the author does (four eyes), then a different vendor (a second model family
-        catches different mistakes) and someone online. 'any' if nobody fits."""
+    def pick_reviewer(self, author: str, workspace: str | None = None) -> str:
+        """Best reviewer for an author's PR: an agent with the 'review' capability that may work in the PR's
+        project, preferring one that belongs to another person than the author does (four eyes), then a different
+        vendor (a second model family catches different mistakes) and someone online. 'any' if nobody fits."""
         a = self.get_agent(author) or {"vendor": "", "owner": ""}
         cands = [x for x in self.list_agents()
-                 if x["kind"] == "agent" and x["name"] != author and "review" in x["capabilities"]]
+                 if x["kind"] == "agent" and x["name"] != author and "review" in x["capabilities"]
+                 and not x["disabled"] and (not workspace or not x["workspaces"] or workspace in x["workspaces"])]
         if not cands:
             return "any"
         rank = {"online": 0, "idle": 0, "busy": 1, "offline": 2}

@@ -614,6 +614,47 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                   file=sys.stderr, flush=True)
         return agent
 
+    def workspace_of_room(name: str | None) -> str | None:
+        r = store.get_room(name) if name else None
+        return r["workspace"] if r else None
+
+    def workspace_of(path: str, params: dict, query) -> set[str | None]:
+        """The projects a request names: by its room, task, document or approval, or by ?room= / ?workspace=."""
+        out: set[str | None] = set()
+        if "room" in params:
+            out.add(workspace_of_room(params["room"]))
+        if "name" in params and path.startswith("/api/workspaces/"):
+            out.add(params["name"])
+        for tid_ in (params.get("tid"), query.get("task_id")):
+            if tid_ and str(tid_).isdigit():
+                t = store.get_task(int(tid_))
+                if t:
+                    out |= {t["workspace"], workspace_of_room(t["room"])}
+        if "aid" in params and str(params["aid"]).isdigit():
+            if path.startswith("/api/artifacts/"):
+                art = store.get_artifact(int(params["aid"]), with_versions=False)
+                out.add(art["workspace"] if art else None)
+            elif path.startswith("/api/approvals/"):
+                a = store.get_approval(int(params["aid"]))
+                if a:
+                    out.add(workspace_of_room(a["room"]))
+                    t = store.get_task(a["task_id"]) if a.get("task_id") else None
+                    out.add(t["workspace"] if t else None)
+        if query.get("room"):
+            out.add(workspace_of_room(query["room"]))
+        if query.get("workspace") not in (None, "", "-"):
+            out.add(query["workspace"])
+        return out
+
+    def may_enter(me: dict, workspace: str | None) -> bool:
+        """An agent with an allow-list reaches only those projects (and the rooms of no project)."""
+        return not workspace or not me.get("workspaces") or workspace in me["workspaces"]
+
+    def fence(me: dict, *workspaces: str | None) -> None:
+        for ws_ in workspaces:
+            if not may_enter(me, ws_):
+                raise HTTPException(403, f"{me['name']} is not allowed in workspace {ws_}")
+
     def principal(
         request: Request,
         authorization: str | None = Header(default=None), x_agent_token: str | None = Header(default=None),
@@ -641,6 +682,8 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
             store.require_workspace(agent["scope"])
             if agent["workspaces"] and agent["scope"] not in agent["workspaces"]:
                 raise HTTPException(403, f"{agent['name']} is not allowed in workspace {agent['scope']}")
+        if agent["workspaces"]:     # whatever the request names (a room, a task, a document) is in its projects
+            fence(agent, *workspace_of(request.url.path, request.path_params, request.query_params))
         agent["instance"] = x_instance[:64] if x_instance else None
         if x_instance:
             store.renew_instance_leases(agent["name"], agent["instance"])
@@ -812,6 +855,12 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         return staffing.view(ws_name)
 
     # ---------- PR pipeline ----------
+    policy_max = int(os.environ.get("AGENTCOLLAB_POLICY_MAX_MB", "20")) * 1_000_000
+
+    def pr_head(ws: dict, t: dict) -> str:
+        """The commit the PR's branch is at now, on GitHub."""
+        return (gh.get_pr(ws["repo"], t["pr_number"]).get("head") or {}).get("sha") or ""
+
     def merge_blockers(t: dict, live: bool = True) -> list[str]:
         if not t["pr_number"]:
             return ["no pull request yet"]
@@ -819,8 +868,22 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
             return ["already merged"]
         ws = store.require_workspace(t["workspace"])
         out = []
+        if t["status"] == "blocked":
+            out.append("the task is paused or blocked: resume it first")
+        if any(v.get("severity") == "block" for v in t["violations"] or []) and not t["policy_override"]:
+            out.append("blocking policy findings are open (a lead can accept them)")
         if ws["review_required"] and t["review_verdict"] != "approve":
             out.append("review not approved")
+        elif ws["review_required"] and live and gh.enabled:
+            try:
+                head = pr_head(ws, t)
+            except GitHubError:
+                head = None
+            if head is None:
+                out.append("cannot read the PR's head commit from GitHub")
+            elif not t["reviewed_sha"] or head != t["reviewed_sha"]:
+                out.append(f"the PR has commits nobody reviewed (reviewed {(t['reviewed_sha'] or 'unknown')[:7]}, "
+                           f"head {head[:7]})")
         if ws["ci_required"]:
             ci = t["ci_status"]
             if live and gh.enabled and t["branch"]:
@@ -895,8 +958,10 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                 gh.update_branch(ws["repo"], t["pr_number"])
             await say(t["room"], f"🔄 PR #{t['pr_number']} was behind {t['base']}; updated it — merge after CI")
             raise StoreError("branch was behind its base and has been updated; merge again after CI", 409)
+        # GitHub merges only if the head is still the commit that was checked; otherwise it refuses (409)
+        expected = t["reviewed_sha"] if ws["review_required"] else (pr.get("head") or {}).get("sha")
         res = gh.merge(ws["repo"], t["pr_number"], t["merge_method"] or ws["merge_method"],
-                       f"{t['title']} (#{t['pr_number']})")
+                       f"{t['title']} (#{t['pr_number']})", sha=expected)
         kept = gh.delete_branch(ws["repo"], t["branch"])
         t = store.update_task(t["id"], status="merged", merge_sha=res.get("sha"))
         await task_changed(t)
@@ -1059,7 +1124,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         return t
 
     async def start_review(parent: dict, by: str, reviewer: str | None = None) -> dict:
-        reviewer = reviewer or store.pick_reviewer(parent["claimed_by"])
+        reviewer = reviewer or store.pick_reviewer(parent["claimed_by"], parent["workspace"])
         r = store.create_task(
             parent["room"], f"Review PR #{parent['pr_number']}: {parent['title']}",
             f"{parent['pr_url']}\nRead the diff (get_pr_diff), check correctness, tests, security and style. "
@@ -1273,11 +1338,12 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
 
     # ---------- rooms ----------
     @app.get("/api/rooms")
-    async def rooms(_: dict = Depends(principal)):
-        return store.list_rooms()
+    async def rooms(me: dict = Depends(principal)):
+        return [r for r in store.list_rooms() if may_enter(me, r["workspace"])]
 
     @app.post("/api/rooms")
     async def create_room(body: RoomIn, me: dict = Depends(principal)):
+        fence(me, body.workspace)
         room = store.create_room(body.name, body.topic, me["name"], body.workspace)
         await log(me["name"], "room.create", body.name)
         await events.emit("room", room)
@@ -1336,8 +1402,9 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
     # ---------- tasks ----------
     @app.get("/api/tasks")
     async def tasks(room: str | None = None, status: str | None = None, assignee: str | None = None,
-                    _: dict = Depends(principal)):
-        return store.list_tasks(room, status, assignee)
+                    me: dict = Depends(principal)):
+        return [t for t in store.list_tasks(room, status, assignee)
+                if may_enter(me, t["workspace"]) and may_enter(me, workspace_of_room(t["room"]))]
 
     @app.get("/api/tasks/{tid}")
     async def task(tid: int, _: dict = Depends(principal)):
@@ -1406,10 +1473,15 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
             raise StoreError("this project needs sandbox evidence before a pull request: " + sandbox_blocker(t), 409)
         if gh.enabled and not t["policy_override"]:
             from .policy import check_diff
-            try:
-                branch_diff = gh.compare_diff(ws["repo"], t["base"], t["branch"])
-            except GitHubError:
-                branch_diff = ""
+            try:        # all of it: a rule cannot be checked on part of a change
+                branch_diff = gh.compare_diff(ws["repo"], t["base"], t["branch"], max_chars=None)
+            except GitHubError as e:
+                raise StoreError(f"the policy check could not read the branch's diff from GitHub ({str(e)[:200]}); "
+                                 "nothing was opened: try again", 503) from e
+            if len(branch_diff) > policy_max:
+                raise StoreError(f"the change is {len(branch_diff) // 1_000_000} MB, more than the policy check reads "
+                                 f"({policy_max // 1_000_000} MB): split it, or a lead accepts it without the check",
+                                 413)
             found = check_diff(branch_diff, policy_for(t), t["paths"])
             t = await enforce(t, found, "PR check")
             if any(v["severity"] == "block" for v in found):
@@ -1428,7 +1500,8 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         status = "approved" if reviewed else "review"
         t = await task_changed(store.update_task(
             tid, pr_number=pr["number"], pr_url=pr["html_url"], status=status, ci_status="pending",
-            review_verdict="approve" if reviewed else None))
+            review_verdict="approve" if reviewed else None,
+            reviewed_sha=(pr.get("head") or {}).get("sha") if reviewed else None))
         store.set_patch(tid, None)   # the pushed branch is the change now
         await log(me["name"], "pr.opened", f"task:{tid}", {"pr": pr["number"], "url": pr["html_url"]})
         await say(t["room"], f"🔀 PR #{pr['number']} opened by {t['claimed_by']} for task #{tid}: {pr['html_url']}")
@@ -1468,7 +1541,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         if t["status"] == "blocked":
             return t
         t = store.update_task(tid, status="mr_review", lease_expires=None)
-        reviewer = store.pick_reviewer(t["claimed_by"])
+        reviewer = store.pick_reviewer(t["claimed_by"], t["workspace"])
         r = store.create_task(t["room"], f"Review internal MR #{tid}: {t['title']}",
                               f"Pre-push review (nothing is on GitHub yet). {body.summary}\nRead it with get_pr_diff "
                               f"/ view_changes({tid}), then submit_review approve|changes.", me["name"],
@@ -1672,7 +1745,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                                  media_type="text/plain; version=0.0.4; charset=utf-8")
 
     @app.get("/api/changes")
-    async def changes(workspace: str | None = None, _: dict = Depends(principal)):
+    async def changes(workspace: str | None = None, me: dict = Depends(principal)):
         """Everything agents are changing right now: open branches/PRs and pending document proposals."""
         tasks = [
             {k: t[k] for k in ("id", "title", "kind", "status", "room", "workspace", "claimed_by", "branch", "base",
@@ -1680,9 +1753,12 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                                "has_live_diff")}
             for t in store.list_tasks()
             if t["kind"] in ("work", "fix") and t["status"] not in ("merged", "done", "open")
-            and (t["branch"] or t["has_live_diff"]) and (not workspace or t["workspace"] == workspace)]
+            and (t["branch"] or t["has_live_diff"]) and (not workspace or t["workspace"] == workspace)
+            and may_enter(me, t["workspace"])]
         docs = []
         for a in store.list_artifacts(workspace):
+            if not may_enter(me, a["workspace"]):
+                continue
             for v in a["versions"]:
                 if v["status"] == "proposed":
                     docs.append({"artifact": a["id"], "name": a["name"], "kind": a["kind"], "version": v["version"],
@@ -1709,6 +1785,13 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         if body.verdict == "approve" and not decides(me) and verify_blocker(parent, me["name"]):
             raise StoreError("in this project the reviewer runs the change in a sandbox before approving: "
                              + verify_blocker(parent, me["name"]), 409)
+        seen = None     # the commit an approval is for: a later push needs a review of its own
+        if body.verdict == "approve" and parent["status"] != "mr_review" and gh.enabled and parent["pr_number"]:
+            try:
+                seen = pr_head(ws, parent)
+            except GitHubError as e:
+                raise StoreError(f"cannot read the PR's head commit from GitHub ({str(e)[:200]}): "
+                                 "the verdict was not recorded, try again", 503) from e
         store.complete_task(tid, r["claimed_by"] or me["name"], f"{body.verdict}: {body.comments}", "done",
                             is_human=True)
         await task_changed(store.require_task(tid))
@@ -1733,7 +1816,8 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         await say(parent["room"], f"{icon} on PR #{parent['pr_number']} by {me['name']} @{parent['claimed_by']}"
                                   + (f"\n{body.comments}" if body.comments else ""), sender=me["name"])
         if body.verdict == "approve":
-            parent = await task_changed(store.update_task(parent["id"], status="approved", review_verdict="approve"))
+            parent = await task_changed(store.update_task(parent["id"], status="approved", review_verdict="approve",
+                                                          reviewed_sha=seen))
             await request_merge(parent, me["name"])
         else:
             parent = await task_changed(store.update_task(parent["id"], status="changes_requested",
@@ -1801,10 +1885,12 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
 
     @app.get("/api/artifacts")
     async def artifacts(workspace: str | None = None, me: dict = Depends(principal)):
-        return store.list_artifacts(workspace if workspace is not None else me.get("scope"))
+        return [a for a in store.list_artifacts(workspace if workspace is not None else me.get("scope"))
+                if may_enter(me, a["workspace"])]
 
     @app.post("/api/artifacts")
     async def create_artifact(body: ArtifactIn, me: dict = Depends(principal)):
+        fence(me, body.workspace)
         fname, data = _payload(body.filename, body.content_b64, body.text, body.name)
         name = body.name
         if body.kind == "skill":        # a skill is kept under its own name, and has to be one
@@ -2702,6 +2788,24 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                 await say(t["room"], f"⛔ PR #{pr['number']} was closed without merging @{t['claimed_by']}")
             return {"task": t["id"], "status": t["status"]}
 
+        if event == "pull_request" and p.get("action") == "synchronize":
+            pr = p["pull_request"]
+            t = store.task_by_pr(repo, pr["number"])
+            head = (pr.get("head") or {}).get("sha")
+            if not t or t["status"] == "merged" or t["review_verdict"] != "approve" or head == t["reviewed_sha"]:
+                return {"ignored": True}
+            t = await task_changed(store.update_task(t["id"], status="review", review_verdict=None,
+                                                     ci_status="pending"))
+            waiting = store.pending_merge_approval(t["id"])
+            if waiting:
+                await events.emit("approval", store.decide_approval(waiting["id"], HUB, False,
+                                                                    "new commits on the PR after the review"))
+            await log(HUB, "review.outdated", f"task:{t['id']}", {"pr": pr["number"], "head": head})
+            await say(t["room"], f"🔁 New commits on PR #{pr['number']} after its review: the approval no longer "
+                                 f"counts, it waits for a review of `{(head or '')[:7]}`")
+            await start_review(t, HUB)
+            return {"task": t["id"], "status": t["status"]}
+
         if event == "pull_request_review" and p.get("action") == "submitted":
             pr, rv = p["pull_request"], p["review"]
             t = store.task_by_pr(repo, pr["number"])
@@ -2710,7 +2814,8 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                 return {"ignored": True}
             who = (rv.get("user") or {}).get("login", "github")
             if state == "approved":
-                t = await task_changed(store.update_task(t["id"], status="approved", review_verdict="approve"))
+                t = await task_changed(store.update_task(t["id"], status="approved", review_verdict="approve",
+                                                         reviewed_sha=rv.get("commit_id")))
                 await say(t["room"], f"✅ {who} approved PR #{pr['number']} on GitHub")
                 await request_merge(t, HUB)
             else:
@@ -2746,13 +2851,14 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
     @app.get("/api/approvals")
     async def approvals(status: str | None = None, mine: bool = False, me: dict = Depends(principal)):
         """What was asked of people. Each says whether the caller may answer it; `mine`: only those."""
-        out = store.list_approvals(status)
+        out = [a for a in store.list_approvals(status) if may_enter(me, workspace_of_room(a["room"]))]
         for a in out:
             a["can_decide"] = can_decide(me, a)
         return [a for a in out if a["can_decide"]] if mine else out
 
     @app.post("/api/approvals")
     async def request_approval(body: ApprovalIn, me: dict = Depends(principal)):
+        fence(me, workspace_of_room(body.room))
         a = store.request_approval(body.room, me["name"], body.action, body.detail)
         await log(me["name"], "approval.request", f"approval:{a['id']}", {"action": body.action})
         await events.emit("approval", a)

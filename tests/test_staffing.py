@@ -179,7 +179,7 @@ def test_a_team_beyond_the_limit_is_put_to_a_person_once(admin, agent, hub):
     team = [{"role": "backend", "count": 2}, {"role": "qa"}]
     with pytest.raises(HubError, match="only a lead, an admin or an orchestrator of shop"):
         coder.propose_team("shop", team)
-    with pytest.raises(HubError, match="only a lead, an admin or an orchestrator of blog"):
+    with pytest.raises(HubError, match="lead is not allowed in workspace blog"):     # not its project at all
         lead.propose_team("blog", team)
     with pytest.raises(HubError, match="no role 'wizard'"):
         lead.propose_team("shop", [{"role": "wizard"}])

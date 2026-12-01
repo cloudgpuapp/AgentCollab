@@ -96,11 +96,13 @@ class GitHub:
                          headers={"Accept": "application/vnd.github.diff"}).text
         return text if len(text) <= max_chars else text[:max_chars] + f"\n… diff truncated ({len(text)} chars)"
 
-    def compare_diff(self, repo: str, base: str, head: str, max_chars: int = 200000) -> str:
-        """Diff of a pushed branch against its base (before a PR exists)."""
+    def compare_diff(self, repo: str, base: str, head: str, max_chars: int | None = 200000) -> str:
+        """Diff of a pushed branch against its base (before a PR exists). max_chars=None: all of it."""
         text = self._req("GET", f"/repos/{repo}/compare/{base}...{head}",
                          headers={"Accept": "application/vnd.github.diff"}).text
-        return text if len(text) <= max_chars else text[:max_chars] + f"\n… diff truncated ({len(text)} chars)"
+        if max_chars is None or len(text) <= max_chars:
+            return text
+        return text[:max_chars] + f"\n… diff truncated ({len(text)} chars)"
 
     def comment(self, repo: str, number: int, body: str) -> dict:
         return self._req("POST", f"/repos/{repo}/issues/{number}/comments", json={"body": body}).json()
@@ -133,10 +135,14 @@ class GitHub:
             return "pending"
         return "success"
 
-    def merge(self, repo: str, number: int, method: str = "squash", title: str | None = None) -> dict:
+    def merge(self, repo: str, number: int, method: str = "squash", title: str | None = None,
+              sha: str | None = None) -> dict:
+        """sha: merge only if the PR's head is still this commit (GitHub answers 409 otherwise)."""
         body = {"merge_method": method}
         if title:
             body["commit_title"] = title
+        if sha:
+            body["sha"] = sha
         return self._req("PUT", f"/repos/{repo}/pulls/{number}/merge", json=body).json()
 
     def update_branch(self, repo: str, number: int) -> dict:

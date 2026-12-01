@@ -52,10 +52,22 @@ class FakeGitHub:
         self.merge_methods, self.updated, self.dispatches = [], [], []
         self.keeps_branches = ""    # set to a reason: GitHub then refuses to delete a branch
         self.refuses_prs = ""       # set to a reason: GitHub then refuses to open a pull request
+        self.down: dict[str, int] = {}  # a path fragment -> the status GitHub answers it with (an outage)
+        self.merge_bodies: list[dict] = []
+        self.before_merge = None    # called just before a merge is done (a push at the last moment)
+
+    def push(self, n: int) -> str:
+        """Somebody pushes a new commit to PR n's branch; returns its sha."""
+        old = self.prs[n]["head"]["sha"]
+        self.prs[n]["head"]["sha"] = f"{int(old[:7]) + 1000:07d}" + "b" * 33
+        return self.prs[n]["head"]["sha"]
 
     def handler(self, req: httpx.Request) -> httpx.Response:
         path, m = req.url.path, req.method
         parts = path.strip("/").split("/")  # repos/o/r/...
+        for fragment, status in self.down.items():
+            if fragment in path:
+                return httpx.Response(status, json={"message": "Service Unavailable"})
         if m == "GET" and "/compare/" in path:
             return httpx.Response(200, text=self.compare_text)
         if m == "POST" and path.endswith("/pulls"):
@@ -63,12 +75,13 @@ class FakeGitHub:
                 return httpx.Response(403, json={"message": self.refuses_prs})
             body = json.loads(req.content)
             for pr in self.prs.values():
-                if pr["head"] == body["head"] and pr["state"] == "open":
+                if pr["head"]["ref"] == body["head"] and pr["state"] == "open":
                     return httpx.Response(422, json={"message": "Validation Failed",
                                                      "errors": [{"message": "A pull request already exists"}]})
             self.n += 1
             pr = {"number": self.n, "html_url": f"https://github.com/{parts[1]}/{parts[2]}/pull/{self.n}",
-                  "head": body["head"], "base": body["base"], "title": body["title"], "body": body["body"],
+                  "head": {"ref": body["head"], "sha": f"{self.n:07d}" + "a" * 33}, "base": body["base"],
+                  "title": body["title"], "body": body["body"],
                   "state": "open"}
             self.prs[self.n] = pr
             return httpx.Response(201, json=pr)
@@ -90,6 +103,13 @@ class FakeGitHub:
             return httpx.Response(200, json={"state": "pending", "statuses": []})
         if m == "PUT" and path.endswith("/merge"):
             n = int(parts[-2])
+            if self.before_merge:
+                self.before_merge(n)
+            self.merge_bodies.append(json.loads(req.content))
+            want = json.loads(req.content).get("sha")
+            if want and want != self.prs[n]["head"]["sha"]:      # as GitHub: the head moved since it was checked
+                return httpx.Response(409, json={"message": "Head branch was modified. Review and try the merge "
+                                                            "again."})
             self.prs[n]["state"] = "closed"
             self.merged.append(n)
             self.merge_methods.append(json.loads(req.content).get("merge_method"))
