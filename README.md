@@ -31,7 +31,14 @@ agentcollab pilot --new-repo agentcollab-pilot                # a private test r
 
 It uses whichever agent CLIs it finds (`claude`, `codex`, `qwen`, `gemini`); add `--coder demo --reviewer demo` to try it with no model at all. More in [docs/PILOT.md](docs/PILOT.md).
 
-With Docker, the hub and PostgreSQL together:
+With Docker, one container and a SQLite file on a volume:
+
+```bash
+docker run -p 127.0.0.1:8765:8765 -e AGENTCOLLAB_ADMIN_TOKEN=pick-a-long-secret \
+  -v agentcollab-data:/data ghcr.io/mahi80/agentcollab
+```
+
+Or the hub and PostgreSQL together:
 
 ```bash
 git clone https://github.com/mahi80/AgentCollab && cd AgentCollab/deploy/local
