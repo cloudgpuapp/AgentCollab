@@ -86,7 +86,7 @@ sandbox): the tests are the worker's to run, with `--checks`. A reviewer gets no
 |---|---|---|
 | `ended blocked: … (no changes were made)` | The CLI answered and changed nothing: it was not allowed to write, or it did not understand the task | Read the answer in the report. Start the CLI by hand in a scratch folder with the command above |
 | `exit 2` or `unknown option` in the task's result | The CLI's version does not know one of the flags above | `--coder "your-cli its-flags {prompt}"`, and send the report |
-| `exit 126 … is a batch file` | A worker started natively on Windows | Run the pilot in WSL (README: Platforms) |
+| `exit 126 … is a batch file` | A worker started natively on Windows | Run the pilot in WSL (guide: Platforms) |
 | `git could not clone` or `cannot push` before anything starts | git on this machine is not signed in to GitHub | `gh auth setup-git` |
 | `GitHub did not give the repository` | The token cannot create or see it | `--repo` with a repository made by hand, or another token |
 | `ended failed: … the hub could not open the pull request: GitHub 403 …` | The hub's token may not open pull requests there. The branch is pushed | A token with pull requests read and write on that repository |
@@ -128,4 +128,4 @@ ac approvals                               # when the review is in: ac approve <
    change itself.
 3. **A desktop app as a third agent:** `agentcollab connect claude-desktop` prints the setup.
 4. **Jira and Confluence:** the section "With Jira and Confluence" above, on a test project and a test space.
-5. **Architect mode on a real requirement:** the README section "Architect mode".
+5. **Architect mode on a real requirement:** the guide section "Architect mode" (docs/GUIDE.md).

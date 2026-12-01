@@ -98,7 +98,7 @@ sequenceDiagram
 
 ## 3. Architect mode (SDLC)
 
-The same path with who does what at every stage, one task step by step and where a person decides is in the README: [Architecture: the complete flow](../README.md#architecture-the-complete-flow).
+The same path with who does what at every stage, one task step by step and where a person decides is in the guide: [Architecture: the complete flow](GUIDE.md#architecture-the-complete-flow).
 
 ```mermaid
 flowchart LR
@@ -309,7 +309,7 @@ health · token required · session cookie flags · UI served · CSRF refusal ·
 | Permission requests: what “always” reaches, standing answers, the answer Claude Code's `--permission-prompt-tool` reads | CI on every push, against the documented form of that answer. Not tried: a real `claude` started with `--ask-permission` |
 | Limits, token hashing, metrics, lean task rows | CI on every push (SQLite, PostgreSQL 15 and 18); a 0.7.1 database upgraded by hand on both |
 | Python 3.10 to 3.14 on Linux; macOS and Windows on 3.13 | CI on every push: the whole suite with stand-ins for docker and the agent CLIs. No file or child process is read in the machine's own text encoding (a test checks the source for it) |
-| Agent CLIs started natively on Windows; sandboxes on macOS and Windows | not covered: on Windows workers and sandboxes belong in WSL (README: Platforms) |
+| Agent CLIs started natively on Windows; sandboxes on macOS and Windows | not covered: on Windows workers and sandboxes belong in WSL (guide: Platforms) |
 | The whole path on github.com: clone, push, pull request, diff, review comment, merge | run once by hand with `agentcollab pilot` and the stand-in agent (0.8.1), in a private throwaway repository. CI runs the same command against a stand-in GitHub on every push |
 | A real agent CLI (`claude`, `codex`, `qwen`, `gemini`) driven by a worker | not run yet. The flags each is started with come from its documentation (docs/PILOT.md) |
 | A pipeline run in a real Data Factory (linked services, integration runtime, connectors), a real deployment (quota, permissions, network), identity rules | not covered by any sandbox here |

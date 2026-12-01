@@ -348,7 +348,7 @@ def cmd_twin(args) -> None:
     for name in ("jira", "confluence"):
         cfg = (s["config"].get(name) or {})
         where = cfg.get("project") or cfg.get("space") or "not set for this project"
-        print(f"{name:<11} {s[name]['site'] or 'not connected (see README: Twin)':<40} {where}")
+        print(f"{name:<11} {s[name]['site'] or 'not connected (see docs/GUIDE.md: Twin)':<40} {where}")
     if args.sync:
         r = s["report"]
         print(f"sync: {r.get('created', 0)} created, {r.get('updated', 0)} updated, {r.get('imported', 0)} imported"
