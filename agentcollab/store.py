@@ -166,6 +166,7 @@ create table if not exists tasks(
     violations text not null default '[]',        -- current orchestrator policy findings
     policy_override integer not null default 0,   -- a human accepted the blocking findings
     mr_approved integer not null default 0,       -- internal (pre-push) MR approved by a reviewer agent
+    mr_digest text,                               -- what that MR changes: blobs by path (JSON), or "lines:<sha256>"
     merge_method text,                            -- per-PR override: merge | squash | rebase
     merge_sha text,                               -- commit created by the merge (for cherry-picks)
     source_sha text,                              -- cherry-pick tasks: the commit to apply

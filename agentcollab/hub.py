@@ -650,6 +650,17 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         """An agent with an allow-list reaches only those projects (and the rooms of no project)."""
         return not workspace or not me.get("workspaces") or workspace in me["workspaces"]
 
+    def one_of_mine(me: dict, workspace: str | None) -> str | None:
+        """A report over every project is for those who may see every project: an agent limited to some names
+        one (the one it works in, when it does not)."""
+        if workspace or not me.get("workspaces"):
+            return workspace
+        if me.get("scope"):
+            return me["scope"]
+        if len(me["workspaces"]) == 1:
+            return me["workspaces"][0]
+        raise HTTPException(403, f"{me['name']} works in {', '.join(me['workspaces'])}: name one of them")
+
     def fence(me: dict, *workspaces: str | None) -> None:
         for ws_ in workspaces:
             if not may_enter(me, ws_):
@@ -1234,9 +1245,9 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         return a
 
     @app.get("/api/sessions")
-    async def sessions(_: dict = Depends(principal)):
+    async def sessions(me: dict = Depends(principal)):
         """Running instances: which copy of which agent is working in which project."""
-        return store.list_sessions()
+        return [s for s in store.list_sessions() if may_enter(me, s["workspace"])]
 
     @app.post("/api/agents/{name}/rotate")
     async def rotate(name: str, me: dict = Depends(human)):
@@ -1458,6 +1469,25 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
                 await start_review(parent, HUB, prev[-1]["claimed_by"] if prev and prev[-1]["claimed_by"] else None)
         return t
 
+    def pushed_as_approved(ws: dict, t: dict, branch_diff: str | None) -> bool:
+        """An internal MR approved one change: is the pushed branch that change? Asked of GitHub, file by file
+        (each file's blob) when the MR came as a patch, otherwise line by line. If it cannot be told, it is not."""
+        digest = t.get("mr_digest") or ""
+        try:
+            if digest.startswith("{"):
+                same = gh.compare_files(ws["repo"], t["base"], t["branch"]) == json.loads(digest)
+            elif digest.startswith("lines:"):
+                if branch_diff is None:
+                    branch_diff = gh.compare_diff(ws["repo"], t["base"], t["branch"], max_chars=None)
+                same = digest == "lines:" + gitutil.changed_lines(branch_diff)
+            else:
+                same = False
+        except GitHubError:
+            same = False
+        if not same:
+            store.note(t["id"], "the pushed branch is not the change the internal MR approved: it is reviewed again")
+        return same
+
     @app.post("/api/tasks/{tid}/pr")
     async def open_pr(tid: int, body: PrIn, me: dict = Depends(principal)):
         """Open (or register) the pull request for a task's branch. The agent must have pushed the branch."""
@@ -1471,6 +1501,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         ws = store.require_workspace(t["workspace"])
         if sandbox_blocker(t):
             raise StoreError("this project needs sandbox evidence before a pull request: " + sandbox_blocker(t), 409)
+        branch_diff = None
         if gh.enabled and not t["policy_override"]:
             from .policy import check_diff
             try:        # all of it: a rule cannot be checked on part of a change
@@ -1496,7 +1527,7 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
             if t.get("jira_key") and t["jira_key"] not in title:
                 title = f"{t['jira_key']} {title}"     # Jira's GitHub integration links PRs by issue key
             pr = gh.create_pr(ws["repo"], t["branch"], t["base"], title, pr_body, body.draft)
-        reviewed = not ws["review_required"] or bool(t["mr_approved"])  # internal MR already reviewed it
+        reviewed = not ws["review_required"] or (bool(t["mr_approved"]) and pushed_as_approved(ws, t, branch_diff))
         status = "approved" if reviewed else "review"
         t = await task_changed(store.update_task(
             tid, pr_number=pr["number"], pr_url=pr["html_url"], status=status, ci_status="pending",
@@ -1506,6 +1537,9 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         await log(me["name"], "pr.opened", f"task:{tid}", {"pr": pr["number"], "url": pr["html_url"]})
         await say(t["room"], f"🔀 PR #{pr['number']} opened by {t['claimed_by']} for task #{tid}: {pr['html_url']}")
         if not reviewed:
+            if t["mr_approved"]:
+                await say(t["room"], f"⚠️ The branch pushed for #{tid} is not the change its internal MR approved: "
+                                     f"PR #{pr['number']} gets a review of its own @{t['claimed_by']}")
             await start_review(t, me["name"])
         else:
             await request_merge(t, me["name"])
@@ -1535,8 +1569,10 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
 
         from .policy import check_diff
         store.set_patch(tid, body.patch, body.base_sha)   # each round replaces the last; no patch removes the old one
+        blobs = gitutil.changed_blobs(gitutil.decode_patch(body.patch)) if body.patch else None
+        digest = json.dumps(blobs, sort_keys=True) if blobs else "lines:" + gitutil.changed_lines(diff)
         t = store.update_task(tid, live_diff=diff[:300000], live_diff_at=_t.time(), mr_approved=0,
-                              mr_base=body.base_sha)
+                              mr_base=body.base_sha, mr_digest=digest)
         t = await enforce(t, check_diff(diff, policy_for(t), t["paths"]), "internal MR")   # pauses a claimed task
         if t["status"] == "blocked":
             return t
@@ -2667,17 +2703,25 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
         return t
 
     @app.get("/api/tokens")
-    async def tokens(workspace: str | None = None, _: dict = Depends(principal)):
-        return store.token_report(workspace)
+    async def tokens(workspace: str | None = None, me: dict = Depends(principal)):
+        return store.token_report(one_of_mine(me, workspace))
 
     @app.get("/api/progress")
-    async def progress(workspace: str | None = None, _: dict = Depends(principal)):
+    async def progress(workspace: str | None = None, me: dict = Depends(principal)):
+        workspace = one_of_mine(me, workspace)
         return {**store.progress(workspace), "sandbox": store.sandbox_summary(workspace)}
 
     @app.get("/api/recovery")
-    async def recovery(_: dict = Depends(principal)):
+    async def recovery(me: dict = Depends(principal)):
         """Things that need attention: stuck/held tasks, blocked or failed work, stalled PRs, locks."""
-        return store.recovery_report()
+        report = store.recovery_report()
+        if me.get("workspaces"):        # an agent limited to some projects sees theirs
+            for k, items in report.items():
+                if k == "pending_approvals":
+                    report[k] = [a for a in items if may_enter(me, workspace_of_room(a["room"]))]
+                elif isinstance(items, list) and items and "workspace" in items[0]:
+                    report[k] = [t for t in items if may_enter(me, t["workspace"])]
+        return report
 
     @app.post("/api/recovery/run")
     async def recovery_run(me: dict = Depends(lead)):
@@ -3045,7 +3089,10 @@ def create_app(db_path: str | None = None, admin_token: str | None = None, human
     @app.get("/api/audit")
     async def audit(limit: int = Query(200, le=1000), me: dict = Depends(principal)):
         """What was done here, by whom. Who signed in and who was invited (their addresses) is for an admin."""
-        return audit_for(me, store.list_audit(limit=limit))
+        entries = store.list_audit(limit=limit)
+        if me.get("workspaces"):        # an agent limited to some projects: what it did itself
+            entries = [e for e in entries if e["actor"] == me["name"]]
+        return audit_for(me, entries)
 
     def audit_for(me: dict, entries: list[dict]) -> list[dict]:
         if is_admin(me):

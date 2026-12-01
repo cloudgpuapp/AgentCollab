@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 import re
 import shutil
 import subprocess  # nosec B404
@@ -156,6 +157,60 @@ def readable(patch: bytes) -> str:
         elif not hidden:
             out.append(line)
     return "\n".join(out)
+
+
+def _path_of(block: list[str]) -> str | None:
+    """The path a file block of a diff ends up at."""
+    for line in block:
+        if line.startswith("rename to "):
+            return line[len("rename to "):]
+    for line in block:
+        if line.startswith("+++ b/"):
+            return line[len("+++ b/"):]
+    for line in block:
+        if line.startswith("--- a/"):
+            return line[len("--- a/"):]
+    rest = block[0][len("diff --git a/"):]
+    half = (len(rest) - 3) // 2                     # "P b/P": the same path twice
+    return rest[:half] if rest[half:half + 3] == " b/" and rest[:half] == rest[half + 3:] else None
+
+
+def _blocks(text: str) -> list[list[str]]:
+    out: list[list[str]] = []
+    for line in text.split("\n"):
+        if line.startswith("diff --git a/"):
+            out.append([line])
+        elif out:
+            out[-1].append(line)
+    return out
+
+
+def changed_blobs(patch: bytes) -> dict[str, str] | None:
+    """Each file a patch changes, with the blob it leaves there ("deleted" for a removed file): what git, and
+    GitHub's compare, say of the same change, binary files included. None when the patch does not name every
+    blob (a file only renamed, or a patch made without --full-index)."""
+    out: dict[str, str] = {}
+    for block in _blocks(patch.decode("utf-8", "replace")):
+        path = _path_of(block)
+        index = next((x.split()[1] for x in block if x.startswith("index ") and ".." in x), None)
+        if not path or not index:
+            return None
+        new = index.split("..")[1]
+        if len(new) != 40:
+            return None
+        out[path] = "deleted" if set(new) == {"0"} or any(x.startswith("deleted file mode") for x in block) else new
+    return out or None
+
+
+def changed_lines(diff: str) -> str:
+    """A diff as text, reduced to what it changes: each file's path and its added and removed lines, files in
+    order. Two diffs of the same change agree on this whatever their context lines or index lines say."""
+    import hashlib
+    parts = []
+    for block in _blocks(diff):
+        lines = [x for x in block if x[:1] in ("+", "-") and not x.startswith(("+++ ", "--- "))]
+        parts.append((_path_of(block) or block[0], lines))
+    return hashlib.sha256(json.dumps(sorted(parts)).encode()).hexdigest()
 
 
 def encode_patch(patch: bytes) -> str:

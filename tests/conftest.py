@@ -1,6 +1,7 @@
 import json
 import os
 import socket
+import subprocess
 import threading
 import time
 import uuid
@@ -49,6 +50,8 @@ class FakeGitHub:
         self.ci: dict[str, str] = {}  # branch -> success | failure | pending
         self.n = 0
         self.compare_text = ""  # what /compare/ returns (branch diff before a PR)
+        self.compare_files: list[dict] = []     # ...and as JSON: [{"filename", "status", "sha"}]
+        self.git_dir = None     # a bare repository the agents push to: then /compare/ answers from it, as GitHub would
         self.merge_methods, self.updated, self.dispatches = [], [], []
         self.keeps_branches = ""    # set to a reason: GitHub then refuses to delete a branch
         self.refuses_prs = ""       # set to a reason: GitHub then refuses to open a pull request
@@ -68,8 +71,23 @@ class FakeGitHub:
         for fragment, status in self.down.items():
             if fragment in path:
                 return httpx.Response(status, json={"message": "Service Unavailable"})
+        if m == "GET" and "/compare/" in path and self.git_dir:
+            span = path.split("/compare/", 1)[1]
+            raw = subprocess.run(["git", "diff", "--raw", "--no-abbrev", "--no-renames", span], cwd=self.git_dir,
+                                 capture_output=True, text=True, check=True).stdout
+            files = []
+            for line in raw.splitlines():
+                meta, name = line.split("\t", 1)
+                _, _, _, new, state = meta.split()
+                files.append({"filename": name, "status": "removed" if state == "D" else "modified", "sha": new})
+            if req.headers.get("accept") == "application/vnd.github.diff":
+                out = subprocess.run(["git", "diff", span], cwd=self.git_dir, capture_output=True, check=True).stdout
+                return httpx.Response(200, text=out.decode("utf-8", "replace"))
+            return httpx.Response(200, json={"files": files})
         if m == "GET" and "/compare/" in path:
-            return httpx.Response(200, text=self.compare_text)
+            if req.headers.get("accept") == "application/vnd.github.diff":
+                return httpx.Response(200, text=self.compare_text)
+            return httpx.Response(200, json={"files": self.compare_files})
         if m == "POST" and path.endswith("/pulls"):
             if self.refuses_prs:
                 return httpx.Response(403, json={"message": self.refuses_prs})

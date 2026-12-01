@@ -171,3 +171,24 @@ def test_the_policy_check_reads_a_large_change_to_its_end(admin, agent, fake_git
     with pytest.raises(HubError, match="orchestrator blocked this PR"):
         dev.open_pr(t["id"])
     assert fake_github.prs == {}
+
+
+def test_the_overview_pages_show_an_agent_limited_to_one_project_only_that_project(hub, admin, agent):
+    alpha_only = two_projects(admin, agent)
+    beta_task = admin.create_task("beta", "Beta work")
+    mine = admin.create_task("alpha", "Alpha work")
+    other = agent("beta-dev", "codex-cli", ["code"], workspaces=["beta"])
+    other.claim(task_id=beta_task["id"])
+    admin.pause(beta_task["id"], "waiting on legal")
+    admin.pause(mine["id"], "waiting on design")
+    other.record_run(beta_task["id"], "work", 5000, 900, 30, 0)
+    admin.request_approval("beta", "Ship beta?")
+    blocked = alpha_only.recovery()["blocked"]
+    assert [t["id"] for t in blocked] == [mine["id"]]
+    assert all(a["room"] != "beta" for a in alpha_only.recovery()["pending_approvals"])
+    assert alpha_only.progress()["total"] == 1              # alpha's one task, not both projects'
+    with pytest.raises(HubError, match="not allowed in workspace beta"):
+        alpha_only.progress("beta")
+    assert "beta-dev" not in alpha_only.tokens()["agents"] and "beta-dev" in admin.tokens()["agents"]
+    assert all(e["actor"] == "alpha-only" for e in alpha_only.audit())
+    assert admin.progress()["total"] == 2                   # a person still sees every project

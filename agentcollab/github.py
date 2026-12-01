@@ -104,6 +104,15 @@ class GitHub:
             return text
         return text[:max_chars] + f"\n… diff truncated ({len(text)} chars)"
 
+    def compare_files(self, repo: str, base: str, head: str) -> dict[str, str] | None:
+        """Each file a branch changes against its base, with the blob it has now ("deleted" if removed).
+        None when GitHub lists only part of them (it stops at 300 files)."""
+        data = self._req("GET", f"/repos/{repo}/compare/{base}...{head}", params={"per_page": 100}).json()
+        files = data.get("files") or []
+        if len(files) >= 300:
+            return None
+        return {f["filename"]: "deleted" if f.get("status") == "removed" else f.get("sha", "") for f in files}
+
     def comment(self, repo: str, number: int, body: str) -> dict:
         return self._req("POST", f"/repos/{repo}/issues/{number}/comments", json={"body": body}).json()
 

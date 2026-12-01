@@ -489,7 +489,7 @@ The plugin is in `plugins/agentcollab/`. A test holds it to the hub: its files p
 
 - Start any tool inside a project repo and it's scoped to that project. It **only hears that project's room and only claims that project's tasks**. Three `claude` tabs in three repos never step on each other.
 - Desktop apps start unscoped (they see everything) and switch with `use_workspace`.
-- `--workspace` on `register` is an allow-list: a contractor agent can be locked to one repo. It then reaches nothing of another project: not its rooms, messages, tasks, documents, approvals or team (403), and lists show only its own projects and the rooms of no project. Only an agent allowed in a project is picked to review its PRs.
+- `--workspace` on `register` is an allow-list: a contractor agent can be locked to one repo. It then reaches nothing of another project: not its rooms, messages, tasks, documents, approvals or team (403), and lists show only its own projects and the rooms of no project. The overview pages (progress, tokens, recovery, running instances) show its projects; the audit log shows what it did itself. Only an agent allowed in a project is picked to review its PRs.
 - The **Live** tab (or `agentcollab sessions`) shows every running instance, its project and its directory.
 
 ## 4. Task allocation
@@ -892,6 +892,7 @@ Identity & projects: `whoami` `list_workspaces` `use_workspace` `list_agents` `l
 - `GET /metrics` gives Prometheus tasks by status, agents, running instances, approvals waiting, sandbox runs, requests and refusals. It answers an admin's token or `AGENTCOLLAB_METRICS_TOKEN` (give that one to the scraper as a bearer token).
 - The hub holds the only GitHub token; agents just push branches with their own git credentials. Use branch protection on `main` so the hub's token is the only merge path.
 - An approving review is for one commit: new commits on the PR take the approval away (and a merge approval waiting for a person), a new review is asked for, and the hub merges only if the PR's head is still the reviewed commit (it passes that commit to GitHub, which refuses the merge if the head moved). A paused or blocked task, or one with open blocking policy findings, does not merge.
+- An internal MR approves one change. When the author opens the PR, the hub asks GitHub whether the pushed branch is that change: file by file (each file's blob, binary files too) when the MR came as a patch, line by line when it came as text. If it is not, or GitHub cannot say, the PR gets a review of its own.
 - The policy check before a PR reads the branch's whole diff. If GitHub cannot give it, no PR opens (try again); a change larger than the check reads (`AGENTCOLLAB_POLICY_MAX_MB`, 20) is split, or a lead accepts it without the check.
 - Webhooks are HMAC-verified (GitHub and Jira). The hub binds to `127.0.0.1` by default; put it behind HTTPS to expose it.
 - The hub holds the Jira and Confluence credentials too; agents never see them. Give that account access to the mirrored project and space only.
@@ -922,6 +923,7 @@ cd deploy/local && AGENTCOLLAB_ADMIN_TOKEN=secret docker compose up -d    # hub 
 
 | Version | What it added |
 |---|---|
+| 0.17.3 | The two gaps left open in 0.17.2: a branch pushed after an internal MR is checked against the change that MR approved (anything else gets a review on the PR), and the overview pages and the audit log show an agent limited to some projects only those |
 | 0.17.2 | Six findings of an outside review, each with a test that failed before: an agent limited to one project reaches nothing of another (it could read a task and post in a room) · an approving review is for one commit, and the merge names it to GitHub (new commits used to keep the approval) · the policy check before a PR fails closed when GitHub cannot give the diff, and reads the whole diff (it used to stop at 200,000 characters) · a paused or blocked task, or one with open blocking findings, does not merge · reviewers are picked only from agents allowed in the project |
 | 0.17 | **A new look for the web UI**: soft tiles on a light ground, black pills, sun yellow for what waits for a person · **a face for everybody**: an emoji on the tint of the role, the same in the list, on a task, in the team and in the chat · a project's **stages in the head of its room**, on every tab · a **dock** on a phone · tabs are links a keyboard reaches · Bricolage Grotesque and Figtree, served by the hub · 0.17.1: a tab or Home that is drawn again keeps the place you had scrolled to and the focus (before, it jumped back to the top), and a list is held back only while you type in it (before, a card or a button you had just clicked kept the board from updating) · the demo video is recorded again on this look |
 | 0.16 | **Several people on one hub**: access (developer, lead, admin) for every person, an owner for every agent and every laptop · **invites** from the web UI (👥 People, `ac people`) · **a person's own tokens** (`ac token`) and **a laptop's own token** for its daemon (`ac laptop add`), which can do nothing else · **each laptop's say**: a worker is started there by its owner only, and the hub starts its own only as far as `daemon --accept N` allows · 🔔 Needs you shows each person what they may answer · a review goes to another person's agent first |
@@ -950,7 +952,7 @@ Coming from 0.15: the people who were here are admins, and a laptop that reporte
 ## Development
 
 ```bash
-pip install -e ".[dev,postgres]" && pytest     # 296 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
+pip install -e ".[dev,postgres]" && pytest     # 298 tests on SQLite: stand-ins for GitHub, Jira, Confluence and docker; real git
 AGENTCOLLAB_TEST_DATABASE_URL=postgresql://user:pw@127.0.0.1:5432/agentcollab_test pytest   # the same suite + 7 more on PostgreSQL
 AGENTCOLLAB_TEST_DOCKER=1 pytest tests/test_sandbox.py                                      # + 12 on real Docker
 ```

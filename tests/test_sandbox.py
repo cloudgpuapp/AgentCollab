@@ -426,9 +426,9 @@ def test_a_reviewer_that_cannot_run_the_sandbox_does_not_approve(tmp_path, monke
 
 
 def test_the_reviewer_tests_an_internal_merge_request_before_anything_is_pushed(tmp_path, monkeypatch, admin, agent,
-                                                                                docker):
+                                                                                docker, fake_github):
     main = git_project(tmp_path, monkeypatch, {"compose.sandbox.yml": json.dumps(COMPOSE)})
-    remote = tmp_path / "remote.git"
+    remote = fake_github.git_dir = tmp_path / "remote.git"
     admin.create_workspace("app", "mahi80/app", ci_required=False)
     admin.workspace_settings("app", pre_push_review=True, sandbox={"test": WHERE, "required": True, "verify": True})
     coder = agent("qwen", "qwen-code", ["code"], workspaces=["app"])
@@ -474,10 +474,11 @@ def digests(files: dict) -> str:
 
 
 def test_the_reviewer_runs_exactly_the_authors_files_picture_and_crlf_included(tmp_path, monkeypatch, admin, agent,
-                                                                              docker):
+                                                                              docker, fake_github):
     """As text (v0.7) this change never reached the reviewer's sandbox: a picture, CRLF line ends, text that is not
     UTF-8 and a hunk whose last line is blank each made `git apply` refuse it."""
     main = git_project(tmp_path, monkeypatch, {"compose.sandbox.yml": json.dumps(COMPOSE), "app.py": "a\nb\nc\n\n"})
+    fake_github.git_dir = tmp_path / "remote.git"
     admin.create_workspace("app", "mahi80/app", ci_required=False)
     admin.workspace_settings("app", pre_push_review=True, sandbox={"test": DIGEST, "required": True, "verify": True})
     coder = agent("qwen", "qwen-code", ["code"], workspaces=["app"])
