@@ -418,3 +418,40 @@ a.btn { display: flex; align-items: center; justify-content: center; text-decora
 }
 @keyframes beat { 0%, 100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.7); opacity: .35; } }
 @media (prefers-reduced-motion: reduce) { aside, body.nav aside { transition: none; } button:active { transform: none; } }
+
+/* Keep the role and status hues, but match their backgrounds to the system theme. */
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #16141f; --panel: #221f30; --panel2: #282438; --well: #2d293f; --line: #49435c; --edge: #9790ac;
+    --text: #f6f2ff; --muted: #c1b9d0; --accent: #b6a5ff; --link: #c8baff; --on-accent: #211931;
+    --ok: #9febba; --go: #63d594; --warn: #ffda8a; --bad: #ffc0b8; --busy: #b6a5ff; --signal: #ffe066;
+    --sun: #483417; --sun-soft: #3e301e; --violet-soft: #34274d; --green-soft: #233d32;
+    --mint: #233c31; --red-soft: #472832;
+  }
+
+  :focus-visible { outline-color: var(--link); }
+  * { scrollbar-color: var(--edge) transparent; }
+  button.primary:hover, button.ok:hover, a.btn.primary:hover { background: var(--accent); }
+  ::placeholder, .pill, .state, .hash { color: var(--muted); }
+  .error, .pill.failure, .pill.failed, .pill.rejected, .pill.blocked { color: var(--bad); }
+  .pill.open, .pill.claimed, .pill.busy, .card.team > header .sub { color: var(--link); }
+  .pill.review, .pill.changes_requested, .pill.pending, .pill.mr_review, .waits { color: var(--warn); }
+
+  .av, .lane { background: var(--well); }
+  .t-violet { background: #483665; } .t-green { background: #2d5141; } .t-blue { background: #294861; }
+  .t-peach { background: #543b2c; } .t-pink { background: #5b3449; } .t-sun { background: #544121; }
+
+  .item.active .hash { color: var(--on-accent); }
+  .item.active .pill { background: var(--panel); color: var(--text); }
+  .item.active .badge, .tabs a .badge, .dock .badge { color: var(--on-accent); }
+  .rail li.past, .diff tr.add { background: var(--green-soft); }
+  .diff tr.del { background: var(--red-soft); }
+  .diff tr.hunk { background: var(--violet-soft); }
+
+  .need .sub, .need .sub a { color: var(--warn); }
+  .need .result { background: var(--sun-soft); color: var(--text); }
+  .atwork header .sub { color: var(--ok); }
+  .steps { background: var(--panel); }
+  .steps li { color: var(--muted); }
+}
