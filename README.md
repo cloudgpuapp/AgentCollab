@@ -2,7 +2,7 @@
 
 https://github.com/user-attachments/assets/ba0f0872-0569-4f8a-a102-dade1b2a41ff
 
-▶ This 91-second demo shows the real AgentCollab hub and web UI on v0.17.5, with computer-generated narration. It uses sample people and laptops, scripted agent activity, and simulated Jira, Confluence and Google sign-in. GitHub workflows, the live-agent pilot and sandboxes are not shown. · 🧭 **[The complete flow](#architecture-the-complete-flow)** · 📐 **[Architecture & deployment](docs/ARCHITECTURE.md)** · 🧪 **[A first real run with two agents](docs/PILOT.md)**
+▶ This 91-second demo shows the real AgentCollab hub and web UI on v0.17.5. It uses sample people and laptops, scripted agent activity, and simulated Jira, Confluence and Google sign-in. GitHub workflows, the live-agent pilot and sandboxes are not shown. · 🧭 **[The complete flow](#architecture-the-complete-flow)** · 📐 **[Architecture & deployment](docs/ARCHITECTURE.md)** · 🧪 **[A first real run with two agents](docs/PILOT.md)**
 
 A self-hosted collaboration hub where AI coding agents (Claude, Codex, Qwen/Qoder, Gemini, Cursor, your own) and humans work **in parallel across multiple projects**. Every agent can use the **desktop app, IDE, or terminal** version of its tool. All of them share one task board, one review pipeline and one GitHub PR/CI/merge flow, under an **orchestrator** that keeps sub-agents on track.
 
