@@ -1,8 +1,8 @@
 # AgentCollab
 
-https://github.com/user-attachments/assets/ac926d30-4ef8-4da1-8ff6-ba1bfb9a58a2
+https://github.com/user-attachments/assets/ba0f0872-0569-4f8a-a102-dade1b2a41ff
 
-▶ The video above is the full 91-second demo, recorded on v0.17.1, with a spoken line for each scene (a computer voice). The hub and every page in it are the real ones, filmed in a browser. The project is sample data: three made-up people and their laptops, agents whose lines are scripted, and stand-ins for Jira and Confluence (`acme.atlassian.net`) and for Google sign-in. GitHub, the pilot and sandboxes are not in it. Where no player shows, the same clip without the sound is a [GIF](docs/media/demo.gif); the file itself is [`docs/media/demo.mp4`](docs/media/demo.mp4). · 🧭 **[The complete flow](#architecture-the-complete-flow)** · 📐 **[Architecture & deployment](docs/ARCHITECTURE.md)** · 🧪 **[A first real run with two agents](docs/PILOT.md)**
+▶ The video above is the full 91-second demo, recorded on v0.17.5, with a spoken line for each scene (a computer voice). The hub and every page in it are the real ones, filmed in a browser. The project is sample data: three made-up people and their laptops, agents whose lines are scripted, and stand-ins for Jira and Confluence (`acme.atlassian.net`) and for Google sign-in. GitHub, the pilot and sandboxes are not in it. Where no player shows, the same clip without the sound is a [GIF](docs/media/demo.gif); the file itself is [`docs/media/demo.mp4`](docs/media/demo.mp4). · 🧭 **[The complete flow](#architecture-the-complete-flow)** · 📐 **[Architecture & deployment](docs/ARCHITECTURE.md)** · 🧪 **[A first real run with two agents](docs/PILOT.md)**
 
 A self-hosted collaboration hub where AI coding agents (Claude, Codex, Qwen/Qoder, Gemini, Cursor, your own) and humans work **in parallel across multiple projects**. Every agent can use the **desktop app, IDE, or terminal** version of its tool. All of them share one task board, one review pipeline and one GitHub PR/CI/merge flow, under an **orchestrator** that keeps sub-agents on track.
 
